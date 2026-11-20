@@ -159,6 +159,23 @@ more than 2% of the lists are invalid, all of them are rebuilt.  The value of
 Verlet lists are used only when the rank has one GPU.  With several GPUs per rank,
 ``ngpusph = 7`` runs without them.
 
+Advancing the particles on the GPU
+----------------------------------
+
+At the end of a step the CPUs update the positions and velocities, and the GPU would
+normally wait for them.  When possible, the GPU instead makes its own copy of this update
+and begins to solve for the smoothing lengths of the next step.  The CPU arrays remain the
+reference: the code compares a checksum of the two updates, and if they are not identical
+the GPU result is discarded and the step proceeds as usual.  The results are therefore the
+same with and without this option.
+
+The GPU advances the particles only if all of the following hold:
+
+* ``ngpusph`` is 3 or 7, and there is one rank with one GPU.
+* Gravity is done with the tree on the GPU (``ngravtree = 2``), or there is no gravity.
+* The time steps are shared (``nblock = 0``), ``nrelax = 0`` and ``nintvar = 2``.
+* The box is not periodic, and there is no radiative cooling.
+
 Pair forces in single precision
 -------------------------------
 
@@ -201,5 +218,7 @@ The following environment variables are for timing and testing the code.
   candidates.
 * ``SPHGPU_SLOWDRAIN=1`` and ``SPHGPU_NOEARLY=1`` turn off two of the ways in which the
   copies between the CPU and the GPU overlap with other work.  The results do not change.
+* ``SPHGPU_NOINT=1`` keeps the GPU from advancing the particles, and ``SPHGPU_INTCHECK=1``
+  compares its update with that of the CPUs at every step.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
