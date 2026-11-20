@@ -104,6 +104,9 @@ the direct sum on a GPU, the tree on a GPU and the tree on the CPUs, with 1, 4, 
 * The tree walked on the GPU, the tree on the CPUs, or no gravity: 7 (tree on the GPU, 63 threads, 500000 particles: 24.5 ms against 37 with 0; 1 thread: 124
   against 1457; tree on the CPUs, 63 threads: 60 against 75).
 
+The rule does not know how fast your GPU is, and the nodes do not always agree.  To find the fastest pair on your machine, for your input, measure it: :doc:`autotune` runs the
+pairs for a few tens of steps and says which values to write.
+
 Where the choice is 3 or 7 the results differ from the CPU's at the rounding level (the forces are formed once on the GPU, the root of the viscosity term differs), as
 in the paragraph below; ``ngpusph = 0`` gives back the CPU code of earlier versions.  The measurements are for one kind of node (63 cores, Blackwell GPUs): other
 hardware may need other rules.
