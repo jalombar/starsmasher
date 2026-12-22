@@ -222,6 +222,21 @@ the sums alone (``SPHGPU_INTNODT=1``) gives -4.6, -2.7, -3.3 and -3.3% of those;
 with the drag made on the device too the one of 500000 goes from 25.8 to 23.3 ms (-10%) on an H100 with 27 threads.  With 16 threads the middle of the collision gains 9.2% and the pericentre 2.8% (the repetitions overlap).  On a card of a node with only 8 cores (an L40S) the CPU is the limit, the device waits for it in the same
 places as before, and the mean step changes by -1.2 to +0.4% (the repetitions overlap in all but one window): the gap at the end of the step shrinks from 3.1 to 0.3 ms and the CPU's work after the smoothing lengths grows by as much.
 
+The pressure of the forces on the device (one device)
+-----------------------------------------------------
+
+The pair sums of the forces need :math:`p/\rho^2` of every particle, and the device waited while the CPUs found it from the density and u.  With ``ngpusph = 7``, one rank, one device, shared steps, the ideal gas with radiation
+(``neos = 1``) and u as the variable (``nintvar = 2``) the device, which holds both, makes it by itself with the formulas of the CPU, and the CPUs make theirs while the device does the forces.
+
+The bits are those of the CPU.  The only operation that CUDA does not give with the bits of the C library is the power 0.25 that starts the iteration for the temperature.  ``sqrt(sqrt())`` is within one unit in the last
+place of it, so the device iterates from that and from the two numbers next to it: where the three end at the same temperature, so does the CPU, whatever its library gives.  The particles for which they do not (one or two in a
+step of the collision) are listed, and the CPUs make their pressure for the device.  ``SPHGPU_INTCHECK=1`` compares the pressures of the device with those of the CPU at every step and stops at a difference;
+``SPHGPU_NOEOS=1`` turns this off.
+
+The step of the collision of two Suns (199908 particles) at the pericentre goes from 15.5 to 14.2 ms (-8%) on an L40S with 8 threads, the
+star of 499860 particles from 32.2 to 28.7 ms (-11%).  On an H100 with 8 threads this alone makes the step longer
+(18.0 and 19.9 ms at the pericentre): it pays with the two sections that follow.
+
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
 
