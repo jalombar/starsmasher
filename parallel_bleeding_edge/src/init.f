@@ -1004,6 +1004,9 @@ c      call system('env')
          call getenv('SLURM_GPUS_ON_NODE', slurm_gpu_count_str)
 !     Convert the string to an integer
          read(slurm_gpu_count_str, *, IOSTAT=ierr) slurm_gpu_count
+c     (a job step or CUDA_VISIBLE_DEVICES may leave fewer to this run)
+         if(ierr.eq.0 .and. actual_gpu_count.gt.0)
+     $        slurm_gpu_count=min(slurm_gpu_count,actual_gpu_count)
 c         write(200+myrank,*) slurm_gpu_count, ierr
          if(ngravtree.eq.-1 .and.
      $        ((ierr == 0 .and. slurm_gpu_count.gt.0) .or.
