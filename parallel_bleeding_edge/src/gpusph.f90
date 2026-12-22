@@ -63,11 +63,17 @@
 !     gw_kd: the kd tree over all the particles too (rhoh_early_kd in advance.f90); gs_kdneed: the last call left particles to the CPUs, so that
 !     it is likely to be needed again
       logical, save :: gw_kd=.false., gs_kdneed=.true.
+!     gw_late: this call of the forces makes the pressure on the device (see gpusph_fwork)
+      logical, save :: gw_late=.false.
 !     gw_few: instead of the tree, the candidates of the particles the last call left (rhoh_few in advance.f90), when they are few
       logical, save :: gw_few=.false.
 !     gw_pres: the pressure of this step has not been made by the CPUs: the forces make it on the device (bit 4 of ngpusph), and the CPUs
 !     their own while the device works
       logical, save :: gw_pres=.false.
+!     gw_ffirst: the forces are to go to the GPU before the gravity: while it solves the smoothing lengths the CPUs make only the structure
+!     of the tree, and they finish it and start the visit while the GPU makes the forces.  gw_gravl: the gravity of this step is still to be
+!     started, by the forces
+      logical, save :: gw_ffirst=.false., gw_gravl=.false.
 !     gw_enout: the sums of enout that do not need the gravity (enout_early in output.f) are made while the devices do the pair sums
       logical, save :: gw_enout=.false.
 !     gw_fsend: the velocities are sent to the device while it solves (gpu_sph_fearly), for the forces that follow (set by gpusph_rhoh when the
@@ -120,17 +126,52 @@
       if(gw_fsend) call gpu_sph_fearly(n,vx,vy,vz,u,ierrf)
       if(gw_kd) call rhoh_early_kd
       if(gw_few) call rhoh_early_few(gs_nlist,gs_list)
-      if(gw_tree) call tree_early_struct
+      if(gw_tree) call tree_early_struct(gw_ffirst)
       end subroutine gpusph_work
 
 !     What the CPUs do while the devices do the pair sums of the forces (called from gpu_sph_forces_, on the thread that calls it)
       subroutine gpusph_fwork() bind(C, name='gpusph_fwork_cb')
+      use enout_early_mod, only: eo_ready
       call gpusph_pres
-      if(gw_enout) call enout_early
+!     (with the pressure still to be made the device might wait for these sums: they are left to gpusph_fafter)
+      if(gw_enout .and. .not.eo_ready .and. .not.gw_late) call enout_early
       end subroutine gpusph_fwork
 
-!     the pressure of the CPUs, if it is still to be made
+!     what gpusph_fwork left, called by the library when the device has been started on the next step, or has not finished the gravity yet
+      subroutine gpusph_fafter() bind(C, name='gpusph_fafter_cb')
+      use enout_early_mod, only: eo_ready
+      if(gw_enout .and. .not.eo_ready) call enout_early
+      end subroutine gpusph_fafter
+
+!     the gravity of this step is started (gw_gravl).  If the visit is not one that the integration on the device can use, that is told not
+!     to go on by itself in the middle of this step (gi_arm took it for granted)
+      subroutine gpusph_fgrav() bind(C, name='gpusph_fgrav_cb')
+      include 'starsmasher.h'
+      integer gok
+      if(.not.gw_gravl) return
+      gw_gravl=.false.
+      call gravforce
+      call gt_int_early_ok(n,gok)
+      if(gok.eq.0) call gpu_sph_int_disarm
+      end subroutine gpusph_fgrav
+
+!     true if the forces should go to the GPU before the gravity: when they can make the pressure there (one GPU; the library must have been
+!     used already).  SPHGPU_GRAVFIRST=1 turns it off (the same bits)
+      logical function gpusph_ffirst()
+      integer l
+      character(len=8) ev
+      integer, save :: gfirst=-1
+      gpusph_ffirst=.false.
+      if(gfirst.lt.0) then
+         call get_environment_variable('SPHGPU_GRAVFIRST',ev,l)
+         gfirst=min(l,1)
+      endif
+      if(gfirst.eq.0 .and. gs_state.eq.1) gpusph_ffirst=gpusph_eosok(.true.)
+      end function gpusph_ffirst
+
+!     the gravity and the pressure of the CPUs, if they are still to be made
       subroutine gpusph_pres() bind(C, name='gpusph_pres_cb')
+      call gpusph_fgrav
       if(gw_pres) call pressure
       gw_pres=.false.
       end subroutine gpusph_pres
@@ -624,6 +665,8 @@
       endif
       if(armed.eq.1 .and. ngr.ne.0) then
          call gt_int_early_ok(n,gok)
+!        (gw_gravl: the visit is about to be queued; gpusph_fgrav looks at it then)
+         if(gw_gravl) gok=1
          if(gok.eq.0) then
             armed=0
             gi_narm(4)=gi_narm(4)+1
@@ -871,6 +914,7 @@
       if(gs_fresh .and. ncontig.eq.1 .and. blocks.eq.0) useb=1
       gs_fresh=.false.
       workfn=c_null_funptr
+      gw_late=gw_pres
       if(gw_enout .or. gw_pres) workfn=c_funloc(gpusph_fwork)
       eosc(1)=gravconst
       eosc(2)=munit
@@ -882,8 +926,9 @@
       eosc(8)=punit
       eoson=0
       if(gw_pres) eoson=1
+      if(gw_gravl) eoson=2
       call gpu_sph_eos(eoson,meanmolecular,eosc,c_funloc(gpusph_pres),&
-           c_funloc(gpusph_eosfew),c_funloc(gpusph_eosget))
+           c_funloc(gpusph_eosfew),c_funloc(gpusph_eosget),c_funloc(gpusph_fgrav),c_funloc(gpusph_fafter))
       if(nt.gt.0) then
 !        (the device may go on by itself from the forces: the integration of the step, with the candidates of dt, see gi_arm)
          call gi_arm
@@ -891,6 +936,7 @@
               nn,first,list,listcap,actblk,blocks,alpha1,beta1,hfloor,gam,nav,nintvar,relaxnoheat,udotother,ngr,useb,ngpusphprec,&
               mvx,mvy,mvz,mgx,mgy,mgz,udot,uijmax,divv,nlarge,workfn,ierr)
          call gpusph_pres
+         gw_late=.false.
          if(ierr.ne.0) then
             call gpusph_fail(7)
             call gpusph_say(what,7,2)
