@@ -23,8 +23,8 @@ calculation are done on the GPUs.  It requires a CUDA build.
    * - -1
      - The code chooses 0, 1 or 7 at the start of the run.
 
-The pressure and the time integration are always done on the CPUs.  Gravity is
-controlled separately by ``ngravtree`` (see :doc:`gravity`).
+The time integration is done on the CPUs, and so is the pressure, except as described
+below.  Gravity is controlled separately by ``ngravtree`` (see :doc:`gravity`).
 
 For a given number of MPI ranks, ``ngpusph = 1`` gives results identical to those of
 ``ngpusph = 0``, down to the last bit, regardless of the number of threads and GPUs.
@@ -181,6 +181,15 @@ The GPU advances the particles only if all of the following hold:
 * The time steps are shared (``nblock = 0``), ``nrelax`` is 0 or 1, and ``nintvar = 2``.
 * The box is not periodic, and there is no radiative cooling.
 
+The pressure
+------------
+
+The pair forces need the pressure of every particle.  With ``ngpusph = 7``, one rank and one
+GPU, the GPU calculates it instead of waiting for the CPUs, if the time steps are shared
+(``nblock = 0``), ``neos = 1`` and ``nintvar = 2``.  The results are identical to those of
+the CPUs.  For a few particles the GPU cannot be sure of the last bit of the temperature, and
+it leaves those to the CPUs.
+
 Pair forces in single precision
 -------------------------------
 
@@ -225,5 +234,7 @@ The following environment variables are for timing and testing the code.
   copies between the CPU and the GPU overlap with other work.  The results do not change.
 * ``SPHGPU_NOINT=1`` keeps the GPU from advancing the particles, and ``SPHGPU_INTCHECK=1``
   compares its update with that of the CPUs at every step.
+* ``SPHGPU_NOEOS=1`` keeps the GPU from calculating the pressure.  ``SPHGPU_INTCHECK=1``
+  compares the pressure too.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
