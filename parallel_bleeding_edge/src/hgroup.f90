@@ -48,6 +48,7 @@ module hgroup_mod
   implicit none
   private
   public :: hgscratch, hg_tune, hg_order, hg_cands, hg_dist2, hg_compact, hg_listsub
+  public :: hgfew, hg_few_scan, hg_few_find, hg_few_load, hg_reserve, hg_fewmax
   public :: hg_ngs, hg_gpad, hg_on, hg_ngsmax, hg_chunk, hg_split, hg_hsplit, hg_listord
   integer, parameter :: dp = kind(1.d0)
 
@@ -96,6 +97,14 @@ module hgroup_mod
      logical :: gactive = .false.
      integer :: pad2(32) = 0
   end type hgscratch
+
+!     the most particles hg_few_scan takes: with more, a tree over all the particles is cheaper
+  integer, parameter :: hg_fewmax = 128
+  type hgfew
+     integer :: np = 0
+     integer, allocatable :: id(:), first(:), idx(:)
+     real(dp), allocatable :: cov2(:)
+  end type hgfew
 
 contains
 
@@ -320,5 +329,157 @@ contains
     enddo
     g%nl = m
   end subroutine hg_listsub
+
+!     A few particles, each with its own candidates found by reading the positions of all the particles instead of by a tree: what rho_and_h needs for the particles that the
+!     GPU leaves to the CPUs (some tens among hundreds of thousands), for which making the tree costs more than all the rest of their solve.  id(1:np) are the particles (at most hg_fewmax)
+!     and r2(1:np) the squared radii; the candidates of id(p) are few%idx(few%first(p)+1:few%first(p+1)), in the order of the index: every particle at a squared distance, found as
+!     hg_dist2 finds it, not above few%cov2(p)=r2(p).  Each thread reads a share of the particles, in the order of the index, so the lists do not depend on their number.
+  subroutine hg_few_scan(few, np, id, r2, n, x, y, z)
+!$  use omp_lib
+    type(hgfew), intent(inout) :: few
+    integer, intent(in) :: np, id(np), n
+    real(dp), intent(in) :: r2(np), x(*), y(*), z(*)
+    integer, parameter :: blk = 1024
+    integer, allocatable :: cnt(:,:), hp(:), hj(:), tp(:), at(:)
+    integer :: nt, it, p, j0, j1, nh, k, m, b, b0, b1, nb
+    real(dp) :: dx, dy, dz
+    few%np = np
+    if (.not. allocated(few%id)) allocate(few%id(hg_fewmax), few%cov2(hg_fewmax), few%first(hg_fewmax + 1))
+    few%id(1:np) = id(1:np)
+    few%cov2(1:np) = r2(1:np)
+    nb = (n + blk - 1)/blk
+!$omp parallel default(shared) private(it, p, j0, j1, nh, k, m, b, b0, b1, dx, dy, dz, hp, hj, tp, at)
+    it = 0
+!$  it = omp_get_thread_num()
+!$omp single
+    nt = 1
+!$  nt = omp_get_num_threads()
+    allocate(cnt(np, 0:nt - 1))
+!$omp end single
+    allocate(hp(1024), hj(1024), at(np))
+    m = 0
+    at = 0
+    b0 = int((int(nb, 8)*it)/nt) + 1
+    b1 = int((int(nb, 8)*(it + 1))/nt)
+    do b = b0, b1
+       j0 = (b - 1)*blk + 1
+       j1 = min(b*blk, n)
+       do p = 1, np
+          nh = hg_few_count(j0, j1, x, y, z, x(id(p)), y(id(p)), z(id(p)), r2(p))
+          if (nh == 0) cycle
+          if (m + nh > size(hp)) then
+             allocate(tp(2*(m + nh)))
+             tp(1:m) = hp(1:m)
+             call move_alloc(tp, hp)
+             allocate(tp(2*(m + nh)))
+             tp(1:m) = hj(1:m)
+             call move_alloc(tp, hj)
+          endif
+          do k = j0, j1
+             dx = x(k) - x(id(p))
+             dy = y(k) - y(id(p))
+             dz = z(k) - z(id(p))
+             if (dx*dx + dy*dy + dz*dz <= r2(p)) then
+                m = m + 1
+                hp(m) = p
+                hj(m) = k
+                at(p) = at(p) + 1
+             endif
+          enddo
+       enddo
+    enddo
+    cnt(:, it) = at
+!$omp barrier
+!$omp single
+    k = 0
+    do p = 1, np
+       few%first(p) = k
+       do b = 0, nt - 1
+          nh = cnt(p, b)
+          cnt(p, b) = k
+          k = k + nh
+       enddo
+    enddo
+    few%first(np + 1) = k
+    if (allocated(few%idx)) then
+       if (size(few%idx) < k) deallocate(few%idx)
+    endif
+    if (.not. allocated(few%idx)) allocate(few%idx(max(2*k, 4096)))
+!$omp end single
+    at = cnt(:, it)
+    do k = 1, m
+       p = hp(k)
+       at(p) = at(p) + 1
+       few%idx(at(p)) = hj(k)
+    enddo
+    deallocate(hp, hj, at)
+!$omp end parallel
+    deallocate(cnt)
+  end subroutine hg_few_scan
+
+  integer function hg_few_count(j0, j1, x, y, z, xi, yi, zi, r2)
+    integer, intent(in) :: j0, j1
+    real(dp), intent(in) :: x(*), y(*), z(*), xi, yi, zi, r2
+    integer :: k, c
+    real(dp) :: dx, dy, dz
+    c = 0
+!$omp simd private(dx, dy, dz) reduction(+:c)
+    do k = j0, j1
+       dx = x(k) - xi
+       dy = y(k) - yi
+       dz = z(k) - zi
+       if (dx*dx + dy*dy + dz*dz <= r2) c = c + 1
+    enddo
+    hg_few_count = c
+  end function hg_few_count
+
+!     The place of particle i in the set, 0 if it is not there
+  integer function hg_few_find(few, i)
+    type(hgfew), intent(in) :: few
+    integer, intent(in) :: i
+    integer :: p
+    hg_few_find = 0
+    do p = 1, few%np
+       if (few%id(p) == i) then
+          hg_few_find = p
+          return
+       endif
+    enddo
+  end function hg_few_find
+
+!     The candidates of the particle in place p of the set, put in g as hg_cands puts those of a group
+  subroutine hg_few_load(few, p, x, y, z, am, uu, g)
+    type(hgfew), intent(in) :: few
+    integer, intent(in) :: p
+    real(dp), intent(in) :: x(*), y(*), z(*), am(*), uu(*)
+    type(hgscratch), intent(inout) :: g
+    integer :: nc, k, j
+    nc = few%first(p + 1) - few%first(p)
+    call hg_reserve(g, nc)
+    do k = 1, nc
+       j = few%idx(few%first(p) + k)
+       g%cidx(k) = j
+       g%cx(k) = x(j)
+       g%cy(k) = y(j)
+       g%cz(k) = z(j)
+       g%cam(k) = am(j)
+       g%cu(k) = uu(j)
+    enddo
+    g%ncg = nc
+  end subroutine hg_few_load
+
+!     room for nf candidates
+  subroutine hg_reserve(g, nf)
+    type(hgscratch), intent(inout) :: g
+    integer, intent(in) :: nf
+    integer :: m
+    if (allocated(g%cidx)) then
+       if (size(g%cidx) < nf + 8) deallocate(g%cidx, g%cx, g%cy, g%cz, g%cd2, g%cam, g%cu, g%kloc)
+    endif
+    if (.not. allocated(g%cidx)) then
+       m = max(2*nf + 64, 2048)
+       allocate(g%cidx(m), g%cx(m), g%cy(m), g%cz(m), g%cd2(m), g%cam(m), g%cu(m), g%kloc(m))
+    endif
+  end subroutine hg_reserve
 
 end module hgroup_mod
