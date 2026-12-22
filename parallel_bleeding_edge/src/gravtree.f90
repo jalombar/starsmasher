@@ -81,6 +81,9 @@ module gravtree
   ! the host buffers of the visit that gpu_visit_pack filled, for visit_hfill: the second part of the particles (pb(4,:): 2h, negative for a
   ! point particle) and the nodes (nf(8,:): the largest 2h of the node)
   real(c_float), pointer, contiguous, save :: vp_pb(:,:) => null(), vp_nf(:,:) => null()
+  ! and where those two values go when the rest of the buffers is on its way to the gpu already (gpu_tree_send): not in the buffers, which are being
+  ! copied, but in arrays of their own
+  real(c_float), pointer, contiguous, save :: vp_ph(:) => null(), vp_nh(:) => null()
   integer, save :: ps_n = 0, ps_ilow = 0, ps_ihigh = 0, ps_nwork = 0, ps_nnode = 0
   integer(c_signed_char), pointer, contiguous, save :: ps_needf(:) => null()
   real(c_double), pointer, contiguous, save :: ps_out(:,:) => null()
@@ -127,6 +130,11 @@ module gravtree
        integer(c_int), intent(in) :: n, nnode
        type(c_ptr), intent(out) :: pa, pb, pneed, pnf, pni, pwork, pout
      end subroutine gpu_tree_reserve
+     subroutine gpu_tree_send(n, nnode, nwork, ph, nh) bind(C, name='gpu_tree_send_')
+       import :: c_int, c_ptr
+       integer(c_int), intent(in) :: n, nnode, nwork
+       type(c_ptr), intent(out) :: ph, nh
+     end subroutine gpu_tree_send
      subroutine gpu_tree_launch(n, nnode, nwork, nkernel, theta2) bind(C, name='gpu_tree_launch_')
        import :: c_int, c_double
        integer(c_int), intent(in) :: n, nnode, nwork, nkernel
@@ -363,6 +371,7 @@ contains
     real(dp), intent(in) :: am(n), u(n)
     logical, intent(in) :: act(n), blk
     integer :: i, j
+    type(c_ptr) :: cph, cnh
     ! the masses and the flags of the point particles in tree order, 2h not known yet (zero: the moments do not use it but for the
     ! largest 2h of the nodes, which visit_hfill makes)
 !$omp parallel do simd schedule(static) private(j)
@@ -370,7 +379,6 @@ contains
        j = gind(i)
        mt(i) = am(j)
        ht(i) = 0.d0
-       h2t(i) = 0.d0
        if (u(j) /= 0.d0) then
           ft(i) = 1.d0
        else
@@ -379,6 +387,13 @@ contains
     end do
     call moments()
     call gpu_visit_pack(n, ilow, ihigh, act, blk)
+    ! (with one gpu what is in the buffers goes to it now, while the cpus do visit_hfill)
+    nullify (vp_ph, vp_nh)
+    call gpu_tree_send(int(n, c_int), int(ps_nnode, c_int), int(ps_nwork, c_int), cph, cnh)
+    if (c_associated(cph)) then
+       call c_f_pointer(cph, vp_ph, [n])
+       call c_f_pointer(cnh, vp_nh, [ps_nnode])
+    end if
     st_early = .true.
     st_early_n = n
   end subroutine early_rest
@@ -840,32 +855,40 @@ contains
   end subroutine gpu_visit_start
 
 !     What the buffers of the visit take from the smoothing lengths, for the tree that gt_early made and the buffers that gpu_visit_pack filled
-!     without them: 2h of each particle in tree order (ht, h2t, and pb(4,:), negative for a point particle) and the largest 2h of each node
-!     (nd(5,:), nf(8,:)), the maximum over the particles of the node, which does not depend on the order in which it is taken.
+!     without them: 2h of each particle in tree order (ht and pb(4,:), negative for a point particle) and the largest 2h of each node
+!     (nd(5,:), nf(8,:)), the maximum over the particles of the node, which does not depend on the order in which it is taken.  When the
+!     buffers have been sent (sent) the two values go in vp_ph and vp_nh, and the library puts them in their places.
   subroutine visit_hfill(n, hp)
     integer, intent(in) :: n
     real(dp), intent(in) :: hp(n)
     integer :: i, j, k, id, ntop, base, newb
+    logical :: sent
+    real(c_float) :: fh
     ntop = gtw%ntop
-!$omp parallel default(shared) private(i, j, k, id, base, newb)
-!$omp do schedule(static)
-    do i = 1, n
-       ht(i) = 2*hp(gind(i))
-       h2t(i) = ht(i)*ht(i)
-       if (ft(i) /= 0.d0) then
-          vp_pb(4,i) = real(ht(i), c_float)
-       else
-          vp_pb(4,i) = -real(ht(i), c_float)
-       end if
-    end do
-!$omp end do
+    sent = associated(vp_ph)
+!$omp parallel default(shared) private(i, j, k, id, base, newb, fh)
 !$omp do schedule(dynamic,1)
     do j = 1, gtw%nsub
+       ! (every particle is in one subtree, a top node that was not divided being the root of one)
+       do i = gtw%nl(gtw%sub_id(j)), gtw%nu(gtw%sub_id(j))
+          ht(i) = 2*hp(gind(i))
+          fh = real(ht(i), c_float)
+          if (ft(i) == 0.d0) fh = -fh
+          if (sent) then
+             vp_ph(i) = fh
+          else
+             vp_pb(4,i) = fh
+          end if
+       end do
        base = gtw%sub_base(j)
        newb = soff(j) - base - 1
        do k = base + gtw%sub_used(j), base + 1, -1
           call node_hmax(k)
-          vp_nf(8,k+newb+1) = real(nd(5,k), c_float)
+          if (sent) then
+             vp_nh(k+newb+1) = real(nd(5,k), c_float)
+          else
+             vp_nf(8,k+newb+1) = real(nd(5,k), c_float)
+          end if
        end do
        call node_hmax(gtw%sub_id(j))
     end do
@@ -875,10 +898,17 @@ contains
     do id = ntop, 1, -1
        if (gtw%lc(id) /= 0) call node_hmax(id)
     end do
+    if (sent) then
 !$omp parallel do simd schedule(static)
-    do id = 1, ntop
-       vp_nf(8,id) = real(nd(5,id), c_float)
-    end do
+       do id = 1, ntop
+          vp_nh(id) = real(nd(5,id), c_float)
+       end do
+    else
+!$omp parallel do simd schedule(static)
+       do id = 1, ntop
+          vp_nf(8,id) = real(nd(5,id), c_float)
+       end do
+    end if
   end subroutine visit_hfill
 
 !     The largest 2h of node id: of its particles if it is a leaf, of its two children otherwise
