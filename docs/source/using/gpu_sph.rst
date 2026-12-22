@@ -178,7 +178,7 @@ The GPU advances the particles only if all of the following hold:
 
 * ``ngpusph`` is 3 or 7, and there is one rank with one GPU.
 * Gravity is done with the tree on the GPU (``ngravtree = 2``), or there is no gravity.
-* The time steps are shared (``nblock = 0``), ``nrelax = 0`` and ``nintvar = 2``.
+* The time steps are shared (``nblock = 0``), ``nrelax`` is 0 or 1, and ``nintvar = 2``.
 * The box is not periodic, and there is no radiative cooling.
 
 Pair forces in single precision
