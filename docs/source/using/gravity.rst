@@ -143,6 +143,13 @@ is the same (``SPHGPU_TREESPLIT``, a test of the code, makes this happen never, 
 collision of two Suns goes from 13.4 to 12.1 ms (-9%) on an L40S, the star of 499860 particles
 from 26.1 to 22.7 ms (-13%); on an H100 the change is within the noise of the runs (1 to 2%).
 
+The top of the tree is found with the order of the particles in the tree of the step before: 32 particles that follow each other in
+it are near in space, and at most levels they are on one side of the cut together, so the CPUs look at their box instead of at each
+particle; the particles are then moved once, to the place of their subtree.  The nodes and the order of the particles are, bit for
+bit, those of the construction by levels.  With 8 threads the pericentre of the collision goes
+from 12.1 to 11.1 ms (-9%) on an L40S and from 14.5 to 12.7 ms (-12%) on an H100, the star of 499860
+particles from 22.7 to 21.3 ms (-6%) on an L40S.
+
 As the tree on the CPUs, the tree on the GPUs does not conserve the momentum and the
 angular momentum exactly, and conserves the energy as well as the direct sum does.  Use
 one process with the OpenMP build: every process builds the whole tree, so one process
