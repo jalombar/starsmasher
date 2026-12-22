@@ -965,7 +965,9 @@
          gv_done=.true.
          call gravforce
       endif
-      call pressure
+!     (with the forces on the GPU they make the pressure there, and the CPUs theirs meanwhile: see gw_pres in gpusph.f90)
+      gw_pres=gpusph_eosok(gpudone)
+      if(.not.gw_pres) call pressure
       if(blkdist) then
 !     each listed particle's values from the rank that solved it
 !     (hp, rho, por2, Gamma_1, omega, chi, psi, hdynco, hdynlast and nn in one reduction; with neos=0 every Gamma_1 is gam
