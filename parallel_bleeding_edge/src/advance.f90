@@ -56,7 +56,7 @@
       include 'mpif.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
-      integer i
+      integer i,nbad
       real*8 dthnew
 !     for the nintvar=12 handover below
       integer mylength,irank,ierr
@@ -200,17 +200,19 @@
       call tstep
       dthnew=0.5d0*dt
 
-!     advance velocities:
-!$omp parallel do simd schedule(static)
+!     advance velocities (and count those that are not numbers: a NaN in the forces shows here first)
+      nbad=0
+!$omp parallel do simd schedule(static) reduction(+:nbad)
       do i=1,n
          vx(i)=vxo(i)+(dth+dthnew)*vxdot(i) ! update vx next half-timestep
          vy(i)=vyo(i)+(dth+dthnew)*vydot(i) ! update vy next half-timestep
          vz(i)=vzo(i)+(dth+dthnew)*vzdot(i) ! update vz next half-timestep
+         nbad=nbad+merge(0,1,abs(vx(i))+abs(vy(i))+abs(vz(i)).le.huge(1.d0))
       enddo
 !     advance specific internal energies (nintvar=2) or entropies (nintvar=1):
       amnotte=0.d0
 !     erad and amnotte (ncooling/=0) are running sums in particle order: that case stays on one thread
-!$omp parallel do schedule(static) private(i,uorig,ttherm) if(ncooling.eq.0)
+!$omp parallel do schedule(static) private(i,uorig,ttherm) reduction(+:nbad) if(ncooling.eq.0)
       do i=1,n
          if(u(i).ne.0.d0) then
             if(ncooling.eq.0) then
@@ -249,8 +251,10 @@
 !               endif
 
             endif
+            if(.not.(abs(u(i)).le.huge(1.d0))) nbad=nbad+1
          endif
       enddo
+      if(nbad.gt.0) call notfinite('the velocities or internal energies')
 
       if(myrank.eq.0 .and. ncooling.ne.0)&
            write(69,*)'mass not in thermal equilibrium=',amnotte

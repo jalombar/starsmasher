@@ -6,6 +6,7 @@ c     initialization of run (new or restart)
       common/centersofmass/xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
 
       integer i,nchk,nrelaxold,nnoptold,navold,ngrold
+      integer nnotfinite
       integer corepts
       real*8 hcoold,hfloorold,tfold,dtoutold,
      $     alphaold,betaold,trelaxold
@@ -319,6 +320,7 @@ c     exactly as main.f would have done on crossing treloff.
          if(myrank.eq.0) write(69,*)'n=',n,'ntot=',ntot
          
          if(nchk.ne.ntot) stop 'init: problem with dump file ???'
+         if(nnotfinite().gt.0) call notfinite('restartrad.sph')
          
          if(myrank.eq.0) write(69,*) 'about to call stride_setup'
          

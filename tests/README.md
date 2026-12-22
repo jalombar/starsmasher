@@ -42,6 +42,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `periodic` | A fully periodic box conserves momentum and energy and has no density seam at its faces. |
 | `periodic_block` | Block timesteps in a periodic box agree with shared ones and keep every particle in the box. |
 | `guard_periodic` | A periodic box too small for the kernel stops the run with a message. |
+| `notfinite` | A NaN or an infinity in the state stops the run at once, with a message and an error code, before any file is written. |
 | `hdf5_dump` | `nhdf5=1` writes an `out*.h5` that equals `out*.sph` bit for bit, and `nhdf5=2` the same files without `out*.sph`. Skipped unless the build has HDF5 (`make HDF5=1`, or `--hdf5`) and `h5py` is installed. |
 
 The last four exist because each corresponds to a real defect: results that

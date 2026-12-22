@@ -742,6 +742,8 @@ c     particle to reach a minimum or maximum, as the plain loop gave)
       if(myrank.eq.0) then
 
          etot=epot+ekin+eint
+c     (the comparison is false for a NaN too)
+         if(.not.(abs(etot).le.huge(etot))) call notfinite('the energies')
          
 !         if(mod(nit,nitpot).eq.0)then
             if(logit) write (69,904) epot,ekin,eint,etot,stot,vcm,ajtot
@@ -1077,4 +1079,50 @@ c     even when tf is otherwise the user's
       endif
       
       return
+      end
+********************************************************************
+      integer function nnotfinite()
+c     how many particles have a NaN or an infinity in their state
+      include 'starsmasher.h'
+      integer i,nbad
+      nbad=0
+!$omp parallel do schedule(static) private(i) reduction(+:nbad)
+      do i=1,ntot
+         if(.not.(abs(x(i))+abs(y(i))+abs(z(i))+abs(vx(i))+abs(vy(i))+
+     $        abs(vz(i))+abs(u(i))+abs(hp(i)).le.huge(1.d0)))
+     $        nbad=nbad+1
+      enddo
+      nnotfinite=nbad
+      end
+********************************************************************
+      subroutine notfinite(what)
+c     stops the run: there is a NaN or an infinity in what.  The run
+c     used to go on: the search of the neighbors at the next step crashed
+c     or never ended, and the checkpoint and the snapshots written in
+c     between held the bad values.
+      include 'starsmasher.h'
+      include 'mpif.h'
+      character(len=*) what
+      integer i,k,iu,nbad,nshown,ierr,nnotfinite
+      nbad=nnotfinite()
+      do k=1,2
+         iu=0
+         if(k.eq.2) iu=69
+         if(k.eq.2 .and. myrank.ne.0) exit
+         write(iu,'(a,i0,a,g13.6,a,i0,a)') ' StarSmasher: NaN or infinity in '//what//' at iteration ',nit,
+     $        ', t=',t,': the run stops (',nbad,' particles with such values)'
+         nshown=0
+         do i=1,ntot
+            if(nshown.eq.10) exit
+            if(abs(x(i))+abs(y(i))+abs(z(i))+abs(vx(i))+abs(vy(i))+
+     $           abs(vz(i))+abs(u(i))+abs(hp(i)).le.huge(1.d0)) cycle
+            nshown=nshown+1
+            write(iu,'(a,i0,a,3g13.5,a,3g13.5,a,g13.5,a,g13.5)') '   particle ',i,': x,y,z=',x(i),y(i),z(i),
+     $           ' v=',vx(i),vy(i),vz(i),' u=',u(i),' h=',hp(i)
+         enddo
+         write(iu,'(a)') '   The files written before are untouched: start again from restartrad.sph, or from an out*.sph '//
+     $        'copied over it, with shorter steps (cn1...cn7 in sph.input)'
+         call flush(iu)
+      enddo
+      call mpi_abort(mpi_comm_world,3,ierr)
       end

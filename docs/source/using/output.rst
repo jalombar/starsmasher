@@ -172,6 +172,13 @@ this is the file that says what the code thought it was doing at the time.
    a very small smoothing length in a dense region, than the Courant numbers, and
    tightening them will only slow the run down while it fails in the same way.
 
+   A position, velocity, internal energy or smoothing length that is a NaN or an
+   infinity stops the run in the step where it appears, with a list of the first
+   particles that have one on standard error and in ``log0.sph``, and a non-zero
+   exit code.  With block steps (``nblock=1``) it stops when the energies are next
+   summed, at a full synchronization.  Nothing is written after it, so ``restartrad.sph`` and the last
+   ``out*.sph`` are good to start again from, with smaller Courant numbers.
+
 .. note::
 
    A run that stops with ``unreasonably small dt. abort run.`` has hit this from

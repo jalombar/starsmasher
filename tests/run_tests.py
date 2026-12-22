@@ -516,6 +516,38 @@ def t_guard_ngravprocs(ctx):
     return 'ngravprocs=-8 was clamped and the run completed'
 
 
+def t_notfinite(ctx):
+    """A NaN or an infinity stops the run at once, with a message and an error code, and leaves the files as they were.
+
+    The next search of the neighbors used to crash or never end, after a snapshot of the bad state was written.  Here one velocity of the
+    checkpoint is a NaN (seen when the file is read), then one internal energy is 1e300 (the forces overflow in the first step).
+    """
+    d = ctx.dir('notfinite')
+    s = dict(POLY, n=300, dtout=1, tf=1)
+    p, _ = run(ctx.exe, d, np=ctx.np, **s)
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the first run wrote no snapshot\n%s' % p.stdout[-500:])
+    good = open(snaps[-1], 'rb').read()
+    first = 4 + struct.unpack_from('<i', good, 0)[0] + 4      # the record of the first particle
+    said = []
+    for tag, field, value in (('nan', 6, float('nan')), ('inf', 12, 1e300)):
+        d2 = ctx.dir('notfinite_' + tag)
+        os.makedirs(d2, exist_ok=True)
+        bad = bytearray(good)
+        struct.pack_into('<d', bad, first + 4 + 8 * field, value)
+        open(os.path.join(d2, 'restartrad.sph'), 'wb').write(bad)
+        p, _ = run(ctx.exe, d2, np=ctx.np, **dict(s, tf=5))
+        text = p.stdout + p.stderr
+        m = re.search(r'NaN or infinity in (.*?) at iteration', text)
+        if p.returncode == 0 or not m:
+            raise Fail('%s: the run ended with code %d and %s\n%s' % (tag, p.returncode, 'no message' if not m else 'a message', text[-500:]))
+        if open(os.path.join(d2, 'restartrad.sph'), 'rb').read() != bytes(bad) or glob.glob(os.path.join(d2, 'out*.sph')):
+            raise Fail('%s: the run wrote files after the bad value' % tag)
+        said.append('%s: %s' % (tag, m.group(1)))
+    return 'stopped (%s)' % ', '.join(said)
+
+
 def t_startfiles(ctx):
     """Bodies must be read from the names sph.input gives, not from fixed ones.
 
@@ -869,6 +901,7 @@ TESTS = {
     'periodic':         t_periodic,
     'periodic_block':   t_periodic_block,
     'guard_periodic':   t_guard_periodic,
+    'notfinite':        t_notfinite,
     'hdf5_dump':        t_hdf5_dump,
 }
 
