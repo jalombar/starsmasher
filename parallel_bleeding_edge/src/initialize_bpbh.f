@@ -34,6 +34,8 @@ c     used in subroutine dump)
      $     navold,alphaold,betaold,tjumpahead,
      $     ngrold,
      $     nrelaxold,trelaxold,dtold
+c     (the black hole is one more)
+      call checkroom(n1+1,startfile1)
       am1=0.d0
       write(69,*)'n1=',n1
       amass1=n1

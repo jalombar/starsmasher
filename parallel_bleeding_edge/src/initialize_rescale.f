@@ -71,6 +71,7 @@ c     derived constants:
      $     nrelaxold,trelaxold,dtold,omega2
       amtot=0.d0
       if(myrank.eq.0) write(69,*)'n=',n
+      call checkroom(n,startfile1)
       xcm=0
       ycm=0
       zcm=0

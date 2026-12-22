@@ -43,6 +43,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `periodic` | A fully periodic box conserves momentum and energy and has no density seam at its faces. |
 | `periodic_block` | Block timesteps in a periodic box agree with shared ones and keep every particle in the box. |
 | `guard_periodic` | A periodic box too small for the kernel stops the run with a message. |
+| `guard_room` | A checkpoint or a start file with more particles than the executable has room for (`NMAX`), or an empty one, stops the run with a message and an error code. |
 | `notfinite` | A NaN or an infinity in the state stops the run at once, with a message and an error code, before any file is written; so do a step of zero and one that is lost in the last digit of the time. |
 | `hdf5_dump` | `nhdf5=1` writes an `out*.h5` that equals `out*.sph` bit for bit, and `nhdf5=2` the same files without `out*.sph`. Skipped unless the build has HDF5 (`make HDF5=1`, or `--hdf5`) and `h5py` is installed. |
 | `restart_dtout` | A run resumed with another `dtout` writes its next snapshot at the next multiple of it, and warns before it writes over older files. |

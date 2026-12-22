@@ -116,6 +116,7 @@ c     used in subroutine dump)
      $     navold,alphaold,betaold,tjumpahead,
      $     ngrold,
      $     nrelaxold,trelaxold,dtold,omega2
+      call checkroom(n1,startfile1)
       am1=0.d0
       do i=1,n1
          read (12) x(i),y(i),z(i),am(i),hp(i),rho(i),vx(i),vy(i),
@@ -202,6 +203,7 @@ c     used in subroutine dump)
      $        alphaold,betaold,tjumpahead,ngrold,
      $        nrelaxold,trelaxold,dtold
          if(myrank.eq.0) write(69,*)'n2=',n2
+         call checkroom(n1+n2,startfile2)
          am2=0.d0
          istart=n1+1-corepts1
          do i=istart,istart+n2-1
@@ -237,6 +239,7 @@ c     $           cc(i)
          endif
       else
          if(myrank.eq.0) write(69,*)'black_hole_mass',mbh
+         call checkroom(n1+1,startfile1)
          i=n1+1
          n2=1
          am2=mbh
