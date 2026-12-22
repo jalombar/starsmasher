@@ -239,5 +239,8 @@ The following environment variables are for timing and testing the code.
 * ``SPHGPU_GRAVFIRST=1`` sends the gravity to the GPU before the pair forces.  Otherwise the
   forces go first if the GPU calculates the pressure, and the CPUs finish the gravity tree
   in the meantime.
+* ``SPHGPU_TREESPLIT=0`` keeps the CPUs from interrupting the construction of the gravity tree
+  to send the pair forces to the GPU, and ``SPHGPU_TREESPLIT=1`` makes them do so at every
+  step.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
