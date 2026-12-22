@@ -288,6 +288,7 @@ c     used in subroutine dump)
      $     navold,alphaold,betaold,tjumpahead,
      $     ngrold,
      $     nrelaxold,trelaxold,dtold,omega2
+      call checkroom(nbinary,startfile1)
 
       omeg=omega2**0.5d0
       write(69,*)'omega=',omeg

@@ -173,6 +173,10 @@ something changed.  These tell you whether the answer is right.
    * - ``guard_ngravprocs``
      - Asking for more gravity processes than there are GPUs is clamped rather
        than fatal.
+   * - ``guard_room``
+     - A checkpoint or a start file with more particles than the executable has
+       room for (``NMAX``), or an empty one, stops the run with a message and an
+       error code.
    * - ``startfiles``
      - Bodies are read from the file names given in ``sph.input``, not from
        names compiled into the code.

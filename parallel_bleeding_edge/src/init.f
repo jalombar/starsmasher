@@ -119,6 +119,8 @@ c     four, which reads as no swallowed energy and an unknown star count.
      $           dtoutold,nout,nit,t,navold,alphaold,betaold,tjumpaheadold,
      $           ngrold,nrelaxold,trelaxold,dt,omega2
          endif
+         if(iostatus.ne.0) ntot=0
+         call checkroom(ntot,'restartrad.sph')
 
          if(nnoptold.ne.nnopt) then
             if(myrank.eq.0) then
@@ -1460,6 +1462,7 @@ c     used in subroutine dump)
      $     tfold,dtoutold,noutold,nitold,told,navold,
      $     alphaold,betaold,tjumpahead,ngrold,nrelaxold,
      $     trelaxold,dt
+      call checkroom(ntot,'startu.sph')
 
       if(nnoptold.ne.nnopt) then
          if(myrank.eq.0) then
@@ -1490,4 +1493,36 @@ c     used in subroutine dump)
       call stride_setup
       if(myrank.eq.0) write(69,*)'readin:          ... done'
       return                                                           
+      end
+************************************************************************
+      subroutine checkroom(nin,name)
+c     stops the run if the particles of a file, nin with those read
+c     before, are more than the arrays hold, or fewer than one (a file
+c     that is damaged or empty).  They were read all the same, over what
+c     lies after the arrays in memory.
+      include 'starsmasher.h'
+      include 'mpif.h'
+      integer nin,k,iu,ierr
+      character(len=*) name
+      if(nin.ge.1 .and. nin.le.nmax) return
+      if(myrank.eq.0) then
+         do k=1,2
+            iu=0
+            if(k.eq.2) iu=69
+            if(nin.lt.1) then
+               write(iu,'(3a)') ' StarSmasher: ',trim(name),
+     $              ' is damaged or empty: the run stops'
+            else
+               write(iu,'(3a,i0,a,i0)') ' StarSmasher: ',trim(name),
+     $              ' brings the particles to ',nin,
+     $              ', and this executable has room for ',nmax
+               write(iu,'(a,i0,a)')
+     $              '   compile it again with make ... NMAX=',nin,
+     $              ' or more (or the file is damaged)'
+            endif
+            call flush(iu)
+         enddo
+         call mpi_abort(mpi_comm_world,1,ierr)
+      endif
+      call mpi_barrier(mpi_comm_world,ierr)
       end
