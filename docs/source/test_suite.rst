@@ -164,7 +164,8 @@ something changed.  These tell you whether the answer is right.
        (``SPHGPU_FLAGMOD``): the energies of every row and the bytes of every dump are those of the
        step as it was, and ``log0.sph`` says that the device went on and was collected.
        The same is checked in a relaxation (``nrelax = 1``) and with the switches that
-       turn off a part of this work (``SPHGPU_NOEOS``, ``SPHGPU_GRAVFIRST``).
+       turn off a part of this work (``SPHGPU_NOEOS``, ``SPHGPU_GRAVFIRST``,
+       ``SPHGPU_TREESPLIT``).
    * - ``gpu_rebuild``
      - ``ngravrebuild = k`` makes the structure of the gravity tree every ``k`` steps: an
        unrelaxed polytrope with the tree on the GPU gives the bytes of the default with
