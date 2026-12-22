@@ -237,6 +237,16 @@ The step of the collision of two Suns (199908 particles) at the pericentre goes 
 star of 499860 particles from 32.2 to 28.7 ms (-11%).  On an H100 with 8 threads this alone makes the step longer
 (18.0 and 19.9 ms at the pericentre): it pays with the two sections that follow.
 
+The forces before the gravity (one device)
+------------------------------------------
+
+With the tree of the gravity on the GPU (``ngravtree = 2`` with ``ngravoverlap = 1``) the CPUs make the tree while the device solves the smoothing lengths.  With few threads the device finished first and waited for the tree, its moments
+and the buffers of the visit.  When the pressure is made on the device the forces need nothing from the CPUs: these make only the structure of the tree while the device solves, then queue the forces, and finish
+the tree and queue its visit while the device does the pair sums.  The sums of ``enout`` that do not need the gravity are made when the device no longer waits for anything.  No bit changes; ``SPHGPU_GRAVFIRST=1`` gives back the order
+gravity, forces.  On an H100 with 8 threads the
+pericentre of the collision goes from 19.9 to 17.7 ms (-11%) and the star of 499860 particles from 42.4 to 39.2 ms (-8%); on an L40S with 8 threads the step does not get shorter
+by this alone (14.2 and 14.5 ms at the pericentre), but the next section and the tree that gives way to the forces (:doc:`gravity`) need it.
+
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
 

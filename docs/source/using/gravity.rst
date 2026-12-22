@@ -134,7 +134,8 @@ loop over the pairs, so that the CPUs and the GPUs work together.  Everything of
 tree and of the buffers of the visit but the smoothing lengths (the nodes, the order of the particles, the
 moments of the nodes) depends on the positions and the masses only, so the CPUs make it while the GPUs solve the
 smoothing lengths (see :doc:`gpu_sph`); when the lengths are final the CPUs add the smoothing lengths of the particles
-and the largest one of each node.  The bits are those of ``ngravoverlap = 0``.
+and the largest one of each node.  When the pressure is made on the GPU too (one GPU, ``ngpusph = 7``) the CPUs make only the nodes and the order of the particles in that time, and the rest when the GPU has the pair sums of
+the forces to do.  The bits are those of ``ngravoverlap = 0``.
 
 As the tree on the CPUs, the tree on the GPUs does not conserve the momentum and the
 angular momentum exactly, and conserves the energy as well as the direct sum does.  Use
