@@ -37,7 +37,10 @@ the terms of the sum are made at once and added in the order of the index, so th
 
 A particle with more than 128 candidates is left to the CPU, which solves it with the code that always did
 it; the CPU tree is then made, for those particles only.  With one rank the CPUs make that tree while the GPU solves the other
-particles, if the step before left some to them (the tree is the one they would make afterwards from the same positions).  With several devices for the rank (``ngpuperrank``) the
+particles, if the step before left some to them (the tree is the one they would make afterwards from the same positions).  When those particles are at most 128 (one rank, shared steps, no periodic box,
+``hgroup`` above 0) no tree is made: their candidates are found by reading the positions of all the particles, for the particles of the step before while the GPU solves, since they are nearly the same ones, and
+for the others after it.  They come in the order of the index, as from the groups of the CPU solve, so the sums have the same bits.  Near the pericentre of the collision of two Suns the GPU leaves
+some 30 particles of 199908 in each step: the step goes from 18.6 to 15.5 ms (-17%) on an L40S with 8 threads and from 11.26 to 9.42 ms (-16%) on an H100 with 27.  With several devices for the rank (``ngpuperrank``) the
 neighbour lists stay on the devices in such a step too: the forces take the smoothing length, the sums and the list that the CPU made of
 each of those particles to the device that owns it, so that the pair sums of a step with such particles are divided among the devices and added
 in the same way as in a step without them.  A run with several devices therefore gives the same bits whichever steps have such particles
