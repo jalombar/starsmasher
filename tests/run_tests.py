@@ -1400,7 +1400,7 @@ def t_gpu_hostpath(ctx):
     An unrelaxed polytrope is run with ngpusph=7 on one device: by default, with the results copied one chunk at a time (SPHGPU_SLOWDRAIN), with the velocities sent in the forces (SPHGPU_NOEARLY),
     with the check that the velocities the CPU holds are those that were sent early (SPHGPU_FECHECK: the run stops if they are not), and with every 7th and every 2nd particle left to the CPU
     (SPHGPU_FLAGMOD: 1400 and 5000 of them, the second more than the device lists by itself) with and without the one-chunk copy, and with every 100th (100 of them: few enough to be
-    solved without a tree).  The energies of every row and the bytes of every dump must be those of
+    solved without a tree).  The same with the particles in ten chunks (SPHGPU_CHUNK=1024), in order and one chunk at a time.  The energies of every row and the bytes of every dump must be those of
     the default.  The runs with SPHGPU_SLOWDRAIN and SPHGPU_NOEARLY are the code as it was before the host side was changed.
     """
     out = []
@@ -1409,7 +1409,8 @@ def t_gpu_hostpath(ctx):
     modes = (('default', {}), ('slow', {'SPHGPU_SLOWDRAIN': '1'}), ('noearly', {'SPHGPU_NOEARLY': '1'}), ('check', {'SPHGPU_FECHECK': '1'}),
              ('fm7', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_FECHECK': '1'}), ('fm7slow', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_SLOWDRAIN': '1'}),
              ('fm2', {'SPHGPU_FLAGMOD': '2', 'SPHGPU_FECHECK': '1'}), ('fm2slow', {'SPHGPU_FLAGMOD': '2', 'SPHGPU_SLOWDRAIN': '1'}),
-             ('fm100', {'SPHGPU_FLAGMOD': '100', 'SPHGPU_FECHECK': '1'}))
+             ('fm100', {'SPHGPU_FLAGMOD': '100', 'SPHGPU_FECHECK': '1'}), ('chunks', {'SPHGPU_CHUNK': '1024'}), ('chunksslow', {'SPHGPU_CHUNK': '1024', 'SPHGPU_SLOWDRAIN': '1'}),
+             ('chunksfm7', {'SPHGPU_CHUNK': '1024', 'SPHGPU_FLAGMOD': '7', 'SPHGPU_FECHECK': '1'}))
     names_env = sorted(set(k for _, env in modes for k in env))
     saved = {k: os.environ.get(k) for k in names_env}
     ref = None

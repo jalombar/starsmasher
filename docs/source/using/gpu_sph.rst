@@ -171,7 +171,7 @@ The host side of a step (one device)
 The step of the collision of two Suns (199908 particles) on an H100 with 63 threads takes 9 to 12 ms, and the GPU was idle for 2.1 to 2.7 ms of it: the CPU makes the arrays the next kernel needs, and the results
 of one kernel make their way back before the next can start.  The code now shortens that path, without changing a bit of any result (``tests/run_tests.py gpu_hostpath``):
 
-* With one device and the lists kept on it (``ngpusph = 7``, up to 8 chunks, that is up to about a million particles) the copies of the results of the smoothing-length kernel are queued behind the kernels before the CPUs start their own work
+* With one device and the lists kept on it (``ngpusph = 7``) the copies of the results of the smoothing-length kernel are queued behind the kernels before the CPUs start their own work
   (the tree of the gravity), and a kernel puts the records in the order of the particles first, so that what comes back is what the CPU reads (hp, rho, the number of neighbours and whether the particle was left to the CPU:
   24 bytes for each particle instead of 64) and the CPU stores it in order.  The rest of the records (omega, 0mega, psi, wn and where the lists are) is read only by the pair sums of the CPU, which are not made in such a run; it is
   brought and put in the arrays of the CPU if they are needed (``gpu_sph_getlists``, or forces made from the arrays of the CPU).  ``SPHGPU_SLOWDRAIN=1`` gives the earlier way (a test of the code, with the same bits).
@@ -183,7 +183,7 @@ of one kernel make their way back before the next can start.  The code now short
 * The sums that come back from the forces, the results of the gravity of the tree, and the accelerations are copied and added in fewer passes and regions, each addition as it was.
 
 Measured on the H100 of the DGX with 63 threads and one device (mean step, 5 repetitions alternated with the code before the change): the collision of two Suns at its start 9.49 -> 8.34 ms (-12.1%), at t=8 12.01 -> 10.42 (-13.2%),
-at the pericentre 11.05 -> 9.57 (-13.3%) and late 11.48 -> 10.18 (-11.3%), the star of 500000 particles 23.04 -> 20.19 (-12.4%) and that of 2 million particles 95.74 -> 91.70 (-4.2%), which has 16 chunks and keeps the earlier copies of the results.
+at the pericentre 11.05 -> 9.57 (-13.3%) and late 11.48 -> 10.18 (-11.3%), the star of 500000 particles 23.04 -> 20.19 (-12.4%) and that of 2 million particles 95.74 -> 91.70 (-4.2%), which has 16 chunks and kept the earlier copies of the results then (see the last of these sections).
 The GPU was idle 2.1 to 2.7 ms of a step of the collision, and is now idle 1.2 to 1.7 ms.  Variables of the environment
 (not in the code): ``OMP_WAIT_POLICY=active`` or a large ``GOMP_SPINCOUNT`` keep the threads awake during the waits for the GPU and gave 1.4 to 1.7% on the same cells;
 ``OMP_WAIT_POLICY=passive`` costs 36 to 79%.
@@ -270,6 +270,18 @@ the exact dt of the same candidates a moment later, as they did; if its bits are
 
 Measured on an L40S with 8 threads (mean step of 3 repetitions alternated with the code before the change, the same dumps in all of them): the collision of two Suns (199908 particles) at its start 9.79 -> 8.54 ms (-13%), in the middle
 11.67 -> 10.42 (-11%), at the pericentre 11.12 -> 9.83 (-12%) and late 11.58 -> 10.54 (-9%), the star of 499860 particles 21.24 -> 18.62 (-12%).  The star of 2 million particles does not change (105.8 and 105.9 ms).
+
+Less work in the kernels (one device)
+-------------------------------------
+
+A card for the desktop, or an L40S, makes 32 or 64 times fewer operations in double precision than in single, and the pair sums wait for them.  Some of what was made there needs no arithmetic: the place in a table of the kernel function
+(``(int)x`` and ``x - (int)x``) and the comparisons of numbers that are not negative are now made on the bits, by the integer unit; the largest viscosity term of a particle is found from the largest pressure of its pairs, with one
+product at the end and not one for each pair.  The limits of the step dt are made in single precision first, and in double precision only for the particles within 1e-3 of the smallest.  On any device the scatter of the forces looks for the
+entries of its particles once for each block of threads and not twice for each particle; the results come back in the order of the particles also with more than 8 chunks (more than a million particles); and the
+buffers of the nodes and the leaves of the gravity tree have room to grow, because to free one the device had to end all that was queued.  No bit changes.
+
+Measured on an L40S with 8 threads, against the code of the section before: the collision at its start 8.54 -> 8.15 ms (-5%), in the middle 10.42 -> 10.17 (-2%), at the pericentre 9.83 -> 9.50 (-3%) and late 10.54 -> 10.15 (-4%), the
+star of 499860 particles 18.62 -> 17.62 (-5%), and that of 2 million particles 105.9 -> 77.1 (-27%), where the results in order are what counts: the CPUs have them sooner, and the forces can be queued behind the smoothing lengths.
 
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------

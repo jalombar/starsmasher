@@ -116,8 +116,8 @@ something changed.  These tell you whether the answer is right.
        bit: the results of the smoothing lengths copied in one piece or by chunks
        (``SPHGPU_SLOWDRAIN``), the velocities sent while the device solves or in the
        forces (``SPHGPU_NOEARLY``), the check that the CPU still holds what was sent
-       (``SPHGPU_FECHECK``), and particles left to the CPU (``SPHGPU_FLAGMOD`` 7,
-       2 and 100): the energies of every row and the bytes of every dump are those of the
+       (``SPHGPU_FECHECK``), particles left to the CPU (``SPHGPU_FLAGMOD`` 7,
+       2 and 100) and the particles in ten chunks (``SPHGPU_CHUNK``): the energies of every row and the bytes of every dump are those of the
        default.
    * - ``gpu_integ``
      - With one device the device goes on by itself with the integration of the step (the
