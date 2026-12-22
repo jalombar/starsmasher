@@ -249,7 +249,7 @@ hgcpu.o: FFLAGS += -cpp $(HGDEFS)
 hgroup.o: kdtree2.o
 advance.o: hgroup.o gpusph.o
 main.o: gpusph.o
-tstep.o: dtlimit.inc
+tstep.o: dtlimit.inc gpusph.o
 
 CPUOBJS = $(FOBJS) cpu_grav.o
 GPUOBJS = $(FOBJS) $(GPU_GRAV_OBJ)
