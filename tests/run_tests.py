@@ -438,6 +438,48 @@ def t_ranks(ctx):
         close(b[i], a[i], 1e-6, '%s at np=%d vs np=1' % (name, ctx.np))
     return 'np=1 and np=%d agree on W, U and Etot to 1e-6' % ctx.np
 
+def t_thread_warning(ctx):
+    """More threads than CPUs: the run says so, and the results are the same.
+
+    mpirun binds a single rank to one core unless told otherwise: with OMP_NUM_THREADS=8 the eight threads then share it, and the run is several
+    times slower with nothing that says why.
+    """
+    if not hasattr(os, 'sched_setaffinity'):
+        raise Skip('no CPU affinity on this system')
+    cpus = os.sched_getaffinity(0)
+    names = ('OMP_NUM_THREADS', 'OMP_PROC_BIND', 'OMP_PLACES', 'OMPI_MCA_hwloc_base_binding_policy', 'PRTE_MCA_hwloc_default_binding_policy')
+    old = {k: os.environ.get(k) for k in names}
+    out = {}
+    try:
+        for k in names:
+            os.environ.pop(k, None)
+        os.environ['OMPI_MCA_hwloc_base_binding_policy'] = os.environ['PRTE_MCA_hwloc_default_binding_policy'] = 'none'
+        os.sched_setaffinity(0, {min(cpus)})
+        for nthr in (1, 2):
+            os.environ['OMP_NUM_THREADS'] = str(nthr)
+            d = ctx.dir('thread_warning_%d' % nthr)
+            p, e = run(ctx.exe, d, np=1, **dict(POLY, n=300, tf=0.05))
+            if p.returncode:
+                raise Fail('the run with %d threads ended with code %d\n%s' % (nthr, p.returncode, p.stderr[-800:]))
+            log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+            if 'OpenMP: not compiled in' in log:
+                raise Skip('the build has no OpenMP')
+            out[nthr] = ('OpenMP threads and may run on' in p.stderr, 'OpenMP threads and may run on' in log, open(e).read())
+    finally:
+        os.sched_setaffinity(0, cpus)
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    if out[1][0] or out[1][1]:
+        raise Fail('one thread on one CPU gave the warning')
+    if not (out[2][0] and out[2][1]):
+        raise Fail('two threads on one CPU gave no warning')
+    if out[1][2] != out[2][2]:
+        raise Fail('energy0.sph differs between one and two threads')
+    return 'two threads on one CPU: the warning is given, the energies are the same'
+
 def t_relax_ranks(ctx):
     """A relaxation gives the same star on one rank and on several, also where it uses the density outside the forces.
 
@@ -2423,6 +2465,7 @@ TESTS = {
     'held_pair':        t_held_pair,
     'binary_single':    t_binary_single,
     'ranks':            t_ranks,
+    'thread_warning':   t_thread_warning,
     'relax_ranks':      t_relax_ranks,
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
