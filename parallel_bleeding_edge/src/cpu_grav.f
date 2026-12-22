@@ -607,6 +607,11 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
+      subroutine gpu_sph_int_grav(k,nev,a1,a2)
+      integer k,nev
+      real*8 a1,a2
+      end
+
       subroutine gpu_sph_solved(yes)
       integer yes
       yes=0

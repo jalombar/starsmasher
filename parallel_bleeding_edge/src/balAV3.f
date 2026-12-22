@@ -1,6 +1,7 @@
       subroutine uvdots
       use riemann_data
       use gpusph_mod
+      use gravrate_mod, only: gr_pred,gr_predict,gr_keep
 c     evaluate right-hand sides of equations of motion:
 c=======================================================================
 c  balvdots creates arrays of the accelerations of each particle, using
@@ -325,8 +326,16 @@ c     one collective gives every rank the whole array (formerly one gather per r
 c      write(6,'(a)')'hydrompi_complete'
       if(ngr.ne.0 .and. myrank.lt.ngravprocs)then
          if(myrank.eq.ngravprocs-1) call wall_time(time0)
-         if(nusegpus.eq.1)then
+c     (ngravevery>1: in the steps between two calculations the gravity is predicted, gravrate.f90)
+         if(gr_pred) then
+            if(nusegpus.eq.1) then
+               call gr_predict(ntot,ngrav_lower,ngrav_upper,gx,gy,gz,grpot)
+            else
+               call gr_predict(ntot,1,ntot,gx,gy,gz,grpot)
+            endif
+         else if(nusegpus.eq.1)then
             call grav_collect(ntot, gx, gy, gz, grpot)
+            call gr_keep(ntot,ngrav_lower,ngrav_upper,t,gx,gy,gz,grpot)
          else
 c     block steps: gravity only on the active particles, unless at least
 c     90% are active, when the symmetric pair loop over all pairs is cheaper
@@ -335,6 +344,7 @@ c     90% are active, when the symmetric pair loop over all pairs is cheaper
             else
                call get_gravity_using_cpus
             endif
+            call gr_keep(ntot,1,ntot,t,gx,gy,gz,grpot)
          endif   
          if(myrank.eq.ngravprocs-1) call wall_time(time1)
 c     (with block steps the potential is needed only when every particle is active, for the energies)

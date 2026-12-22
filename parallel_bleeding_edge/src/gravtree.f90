@@ -1668,23 +1668,36 @@ end subroutine gt_int_early_ok
 !***********************************************************************
 subroutine gt_step_begin
   use gravtree
+  use gravrate_mod, only: gr_begin,gr_e2,gr_g2
   include 'starsmasher.h'
   include 'mpif.h'
   logical dumped
   integer idump,ierr
+  real*8 esum(2)
   call gt_dumped_take_m(dumped)
-  if (ngravrebuild.gt.1 .and. nprocs.gt.1) then
+  if ((ngravrebuild.gt.1 .or. ngravevery.gt.1) .and. nprocs.gt.1) then
      idump=0
      if (dumped) idump=1
      call mpi_bcast(idump,1,mpi_integer,0,mpi_comm_world,ierr)
      dumped=(idump.ne.0)
   end if
+  if (ngravevery.gt.1 .and. nprocs.gt.1) then
+     ! (the ranks that do no gravity have no sums; every rank decides the same)
+     esum(1)=gr_e2
+     esum(2)=gr_g2
+     call mpi_allreduce(mpi_in_place,esum,2,mpi_double_precision,mpi_sum,mpi_comm_world,ierr)
+     gr_e2=esum(1)
+     gr_g2=esum(2)
+  end if
+  call gr_begin(ngravevery,gravevtol,ntot,t,dumped)
   call gt_step_begin_m(ngravrebuild,dumped)
   return
 end subroutine gt_step_begin
 
 subroutine gt_step_end
   use gravtree
+  use gravrate_mod, only: gr_end
+  call gr_end
   call gt_step_end_m()
   return
 end subroutine gt_step_end

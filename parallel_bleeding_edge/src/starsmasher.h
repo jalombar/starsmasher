@@ -70,6 +70,12 @@
 !     -1 is replaced in gravquant (main.f)
       integer ngravrebuild
       common/gravrebuildpar/ngravrebuild
+!     ngravevery: the gravity is found in one step of every ngravevery and predicted in the others (gravrate.f90); 1 = every step
+      integer ngravevery
+      common/graveverypar/ngravevery
+!     gravevtol: how large the error of the predicted gravity may become (gravrate.f90)
+      real*8 gravevtol
+      common/gravevtolpar/gravevtol
 !     ngravtree=-1: chosen by gravtree_auto (init.f) when the number of particles is known: ngravtreeauto=-1 takes the limits measured
 !     (auto_limits), 0 or more is the number of particles from which the tree walked on the gpus is taken; ngravgpuok: 0 no gpu,
 !     1 a gpu that can walk the tree, 2 a gpu that cannot.  ngpuclass (input): the class of the GPU for the limits of the automatic

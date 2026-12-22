@@ -216,7 +216,7 @@ NNMAX ?= $(DEFAULT_NNMAX)
 NTAB ?= $(DEFAULT_NTAB)
 
 # ---------------------------------------------------------------- objects ----
-FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o eos_table_data.o riemann_data.o kdtree2.o advance.o balAV3.o  \
+FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o gravrate.o eos_table_data.o riemann_data.o kdtree2.o advance.o balAV3.o  \
         blockstep.o                                              \
         getderivs.o getTemperature.o                             \
         initialize_hyperbolic.o init.o kernels.o                 \
@@ -244,9 +244,13 @@ endif
 HGDEFS = $(if $(findstring avx2,$(HGFLAGS)),-DHG_AVX2)
 FOBJS += hgroup.o hgcpu.o gpusph.o
 hgroup.o: FFLAGS += -ffp-contract=off $(HGFLAGS)
+# gravrate.f90 (ngravevery>1): the gpu makes the same prediction with separate multiplications and additions, and the two must have the same bits.  (Without this
+# line the file would take the -mfma of TREEFLAGS when it is compiled as a prerequisite of gravtree.o.)
+gravrate.o: FFLAGS += -ffp-contract=off
 hgcpu.o: FFLAGS += -cpp $(HGDEFS)
 hgroup.o: kdtree2.o
-advance.o: hgroup.o gpusph.o
+advance.o: hgroup.o gpusph.o gravrate.o
+balAV3.o gpusph.o gravtree.o main.o: gravrate.o
 main.o: gpusph.o
 tstep.o: dtlimit.inc gpusph.o
 
