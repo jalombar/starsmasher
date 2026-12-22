@@ -2899,6 +2899,9 @@ struct IntState
   cudaEvent_t evF = 0, evC = 0;        // the forces of this step are done / the candidates are on the host
   bool early_queued = false;           // gpu_sph_forces_ has queued work after the forces: it must not wait for the whole stream
   long n_early = 0, n_dtmis = 0, n_eref = 0;
+  // a relaxation with nrelax=1 (relax.f): the drag that uvdots adds last to the accelerations, -(v - ospin x r) / tdrag
+  int drag = 0;
+  double ospin = 0.0, tdrag = 1.0;
 };
 IntState g_it;
 
@@ -2942,6 +2945,8 @@ struct IntK
   const double *mvx, *mvy, *mvz, *mgx, *mgy, *mgz;   // the sums of the forces (6 arrays of n)
   const double *gout;                                // the gravity in the order of the tree, 4 doubles for each
   const int *ginv;                                   // the particle (from 1) at every place of that order (gind of the CPU)
+  int drag;                                          // nrelax=1: the drag of relax.f
+  double ospin, tdrag;
   const double *udot, *am, *hp, *divv;
   double *ax, *ay, *az;                              // the accelerations as uvdots adds them up
   double *x, *y, *z, *u, *fu, *vx, *vy, *vz, *vxo, *vyo, *vzo, *uo;
@@ -2969,6 +2974,14 @@ __global__ void k_int_hp(int nown, int nlow, const SphOut *out, double *hp)
 }
 // uvdots: the accelerations are (the sum of the pairs + the gravity) + the gravity correction, one rank and the gravity of the GPU for every particle (fuseacc); without gravity the
 // sum of the pairs and the correction
+__device__ inline void int_drag(const IntK &K, int i)
+{
+  // (relax.f, nrelax=1: each operation as it is written there)
+  K.ax[i] = __dadd_rn(K.ax[i], -__ddiv_rn(__dadd_rn(K.vx[i], __dmul_rn(K.ospin, K.y[i])), K.tdrag));
+  K.ay[i] = __dadd_rn(K.ay[i], -__ddiv_rn(__dadd_rn(K.vy[i], -__dmul_rn(K.ospin, K.x[i])), K.tdrag));
+  K.az[i] = __dadd_rn(K.az[i], -__ddiv_rn(K.vz[i], K.tdrag));
+}
+
 __global__ void k_int_acc(IntK K)
 {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2981,12 +2994,14 @@ __global__ void k_int_acc(IntK K)
     K.ax[i] = __dadd_rn(__dadd_rn(K.mvx[i], g[0]), K.mgx[i]);
     K.ay[i] = __dadd_rn(__dadd_rn(K.mvy[i], g[1]), K.mgy[i]);
     K.az[i] = __dadd_rn(__dadd_rn(K.mvz[i], g[2]), K.mgz[i]);
+    if (K.drag) int_drag(K, i);
   }
   else
   {
     K.ax[t] = __dadd_rn(K.mvx[t], K.mgx[t]);
     K.ay[t] = __dadd_rn(K.mvy[t], K.mgy[t]);
     K.az[t] = __dadd_rn(K.mvz[t], K.mgz[t]);
+    if (K.drag) int_drag(K, t);
   }
 }
 
@@ -3231,6 +3246,8 @@ int int_prepare(bool early)
   K.mvx = f.acc; K.mvy = f.acc + (size_t)n; K.mvz = f.acc + 2 * (size_t)n; K.mgx = f.acc + 3 * (size_t)n; K.mgy = f.acc + 4 * (size_t)n; K.mgz = f.acc + 5 * (size_t)n;
   K.gout = g_it.gout; K.ginv = g_it.ginv;
   K.ax = g_it.dax; K.ay = g_it.day; K.az = g_it.daz;
+  K.drag = g_it.drag; K.ospin = g_it.ospin; K.tdrag = g_it.tdrag;
+  K.x = d.x; K.y = d.y; K.vx = f.vx; K.vy = f.vy; K.vz = f.vz;      // (read by the drag only: the values of this step, which the forces were made from)
   k_int_acc<<<nblocks(n, 256), 256, 0, st>>>(K);
   CK(cudaGetLastError());
   return 0;
@@ -4342,6 +4359,14 @@ extern "C"
     g_it.gind = gind;
     g_it.ginv_n = *n_;
     g_it.ginv_valid = true;
+  }
+
+  // nrelax=1: the drag of relax.f (on=0: none)
+  void gpu_sph_int_drag_(int *on, double *ospin, double *tdrag)
+  {
+    g_it.drag = *on != 0;
+    g_it.ospin = *ospin;
+    g_it.tdrag = *tdrag;
   }
 
   // Before the forces of a step: what the device needs to go on by itself from them (see IntState).  cb: Fortran, the exact dt from the candidates (gi_dtcand_cb).  The arrays are the

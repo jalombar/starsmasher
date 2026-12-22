@@ -301,7 +301,7 @@
 !     one rank: the sums of enout that do not need the gravity are made while the GPUs do the pair sums of uvdots (nothing that enout
 !     reads is changed by uvdots: it writes accelerations, du/dt and div v)
       eo_ready=.false.
-      gw_enout=nprocs.eq.1 .and. nrelax.eq.0
+      gw_enout=nprocs.eq.1 .and. nrelax.le.1
       call uvdots                ! evaluate udot and accelerations at half-timestep
       gw_enout=.false.
       call gt_step_end
