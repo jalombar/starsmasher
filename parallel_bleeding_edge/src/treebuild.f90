@@ -48,7 +48,7 @@ module treebuild
 !$ use omp_lib
   implicit none
   private
-  public :: tbwork, tb_build
+  public :: tbwork, tb_build, tb_left, tb_rest
   integer, parameter :: dp = kind(1.d0)
   ! points per chunk of the parallel passes over the big nodes
   integer, parameter :: tbchunk = 2048
@@ -59,6 +59,8 @@ module treebuild
      integer :: n = 0, ncap = 0
      ! nodes used: 1..ntop and the ranges of the subtrees
      integer :: ntop = 0, nsub = 0, nidmax = 0
+     ! the last subtree given to a thread, and whether the threads are to take no more of them (see subtrees)
+     integer :: next = 0, halt = 0
      ! l..u: the points of the node; lc, rc: the children (0 for a leaf); cdim: the dimension of the cut (0 for a leaf)
      integer, allocatable :: nl(:), nu(:), lc(:), rc(:), cdim(:)
      ! bounding box of the points of the node
@@ -77,6 +79,11 @@ module treebuild
      integer, allocatable :: ch_k(:), ch_a(:), ch_b(:), ch_cnt(:)
      real(dp), allocatable :: ch_st(:,:)
   end type tbwork
+
+  abstract interface
+     logical function tbstop()
+     end function tbstop
+  end interface
 
 contains
 
@@ -107,15 +114,18 @@ contains
 
 !     Build the tree of the n points xyz(:,1:n).  ind_out gets the permutation (the point at place i of the tree
 !     is xyz(:,ind_out(i))) and pos_out their positions in that order.
-  subroutine tb_build(w, n, xyz, ind_out, pos_out, leafmax, rule)
+!     stop: a function that the first thread asks between a subtree and the next.  Once it says yes the subtrees not begun are left, tb_left is true and
+!     nothing of w, ind_out and pos_out may be used until tb_rest has made them.  The tree is the same: a subtree depends on its own points only.
+  subroutine tb_build(w, n, xyz, ind_out, pos_out, leafmax, rule, stop)
     type(tbwork), intent(inout) :: w
     integer, intent(in) :: n, leafmax, rule
     real(dp), intent(in) :: xyz(3,n)
     integer, intent(out) :: ind_out(n)
     real(dp), intent(out) :: pos_out(3,n)
+    procedure(tbstop), optional :: stop
     integer :: nthr, nwk, nnx, nch, nid, nsub, src, nrootch
     integer :: ic, k, j, a, b, ntot, nl, offl, kl, kr, cntl, cntr, jj
-    integer :: lcid, rcid, cnt, nbase, nidl
+    integer :: lcid, rcid, cnt, nbase
     real(dp) :: slo(3), shi(3), ssm(3), lolo(3), lohi(3), losm(3), rolo(3), rohi(3), rosm(3)
 
     call tb_reserve(w, n)
@@ -130,7 +140,7 @@ contains
     src = 1
 
 !$omp parallel default(shared) num_threads(nthr) &
-!$omp private(ic,k,j,a,b,ntot,nl,offl,kl,kr,cntl,cntr,jj,lcid,rcid,cnt,slo,shi,ssm,lolo,lohi,losm,rolo,rohi,rosm,nidl)
+!$omp private(ic,k,j,a,b,ntot,nl,offl,kl,kr,cntl,cntr,jj,lcid,rcid,cnt,slo,shi,ssm,lolo,lohi,losm,rolo,rohi,rosm)
 
 !     the root: copy the points into the second buffer and take their box and sums, chunk by chunk
 !$omp do schedule(static)
@@ -323,10 +333,57 @@ contains
     w%nidmax = nbase
 !   the numbers up to nbase may be used: the arrays of the nodes must reach it
     call grow_nodes(w, nbase, w%ntop)
+    w%next = 0
+    w%halt = 0
 !$omp end single
 
-!$omp do schedule(dynamic,1)
-    do j = 1, nsub
+    call subtrees(w, leafmax, rule, ind_out, pos_out, stop)
+!$omp end parallel
+  end subroutine tb_build
+
+!     true if tb_build was stopped before the last subtree
+  logical function tb_left(w)
+    type(tbwork), intent(in) :: w
+    tb_left = w%next < w%nsub
+  end function tb_left
+
+!     the subtrees that tb_build left (the other arguments are the ones it had)
+  subroutine tb_rest(w, n, ind_out, pos_out, leafmax, rule)
+    type(tbwork), intent(inout) :: w
+    integer, intent(in) :: n, leafmax, rule
+    integer, intent(inout) :: ind_out(n)
+    real(dp), intent(inout) :: pos_out(3,n)
+    w%halt = 0
+!$omp parallel default(shared)
+    call subtrees(w, leafmax, rule, ind_out, pos_out)
+!$omp end parallel
+  end subroutine tb_rest
+
+!     the subtrees, each made by the thread that takes it (called by all the threads)
+  subroutine subtrees(w, leafmax, rule, ind_out, pos_out, stop)
+    type(tbwork), intent(inout) :: w
+    integer, intent(in) :: leafmax, rule
+    integer, intent(inout) :: ind_out(*)
+    real(dp), intent(inout) :: pos_out(3,*)
+    procedure(tbstop), optional :: stop
+    integer :: j, k, a, b, nidl, me, ih
+    me = 0
+!$  me = omp_get_thread_num()
+    do
+       if (me == 0 .and. present(stop)) then
+          if (stop()) then
+!$omp atomic write
+             w%halt = 1
+          end if
+       end if
+!$omp atomic read
+       ih = w%halt
+       if (ih /= 0) exit
+!$omp atomic capture
+       w%next = w%next + 1
+       j = w%next
+!$omp end atomic
+       if (j > w%nsub) exit
        k = w%sub_id(j)
        nidl = w%sub_base(j)
        a = w%nl(k)
@@ -347,9 +404,7 @@ contains
           pos_out(:,a:b) = w%posb(:,a:b)
        end if
     end do
-!$omp end do
-!$omp end parallel
-  end subroutine tb_build
+  end subroutine subtrees
 
 !     The sizes given by tb_reserve are estimates: how many nodes and how many subtrees there are depends on how the points are
 !     distributed (a diffuse halo gives many thin big nodes).  These make the arrays larger when the build needs more.

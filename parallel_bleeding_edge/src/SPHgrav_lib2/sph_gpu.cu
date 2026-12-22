@@ -4552,6 +4552,17 @@ extern "C"
     s[13] = g_it.n_early; s[14] = g_it.n_dtmis; s[15] = g_it.n_eref;
   }
 
+  // yes=1 if the results of the call of gpu_sph_rhoh_ that is running are in the memory of the host (asked by the construction of the tree of the gravity, which is the work of
+  // that call: the CPUs leave the rest of it for later and give the device the forces first).  SPHGPU_TREESPLIT=0: never; =1: always (tests; the same bits)
+  void gpu_sph_solved_(int *yes)
+  {
+    static const char *e = getenv("SPHGPU_TREESPLIT");
+    *yes = 0;
+    if (!g_ready || !g_rhoh_queued || g_dev.size() != 1) return;
+    if (e) { *yes = atoi(e) != 0; return; }
+    *yes = cudaEventQuery(g_dev[0].evC[0]) == cudaSuccess;      // (an error is found again, and reported, by the wait for the results)
+  }
+
   // The order of the tree of the gravity of this step: gind of gravtree.f90 (the particle, from 1, at each place of the tree).  Only the address is kept: the integration on the device copies
   // the array when it needs it (from the forces, while the CPU waits for them), and nothing writes it before the end of the step (the tree is made again in the next).
   void gpu_sph_int_gind_(int *gind, int *n_)
