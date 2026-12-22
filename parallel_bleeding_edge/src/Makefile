@@ -295,7 +295,7 @@ hdf5_dump.o: hdf5_dump.c $(LIMITS_FILE)
 
 # ----------------------------------------------------------------- targets ---
 gpu: check-gpu-backend $(GPUOBJS)
-	$(MAKE) -C $(GRAVLIB) CUDAPATH=$(CUDAPATH) OLEVEL=$(OLEVEL) $(if $(filter 1,$(OPENMP)),OMPCXX=-fopenmp) $(if $(MARCH),MARCH=$(MARCH))
+	$(MAKE) -C $(GRAVLIB) CUDAPATH=$(CUDAPATH) OLEVEL="$(OLEVEL)" $(if $(filter 1,$(OPENMP)),OMPCXX=-fopenmp) $(if $(MARCH),MARCH=$(MARCH))
 	$(LINK) -o $(GPUEXEC) $(LDFLAGS) $(GPUOBJS) $(LIBS) $(GPU_LIBS)
 	cp -p $(GPUEXEC) ..
 	@echo "***MADE VERSION THAT USES GPUS***  ->  ../$(GPUEXEC)"
