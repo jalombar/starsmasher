@@ -1995,7 +1995,8 @@ def t_gpu_integ(ctx):
     lengths of the next step while the CPU does what it always did; at the smoothing lengths the CPU compares a sum of the bits of what the device used with its own and collects the results if
     the sums are equal.  An unrelaxed polytrope (nrelax=0, the gravity of the tree on the GPU) is run with ngpusph=7 and 3: by default, with SPHGPU_NOINT=1 (the step as it was), with SPHGPU_INTCHECK=1 (every
     array the device holds is compared with the CPU's at every step, bit by bit, and the run stops at a difference), and with every 7th particle left to the CPU (SPHGPU_FLAGMOD) with the check and
-    without the integration on the device.  The energies of every row and the bytes of every dump must be those of SPHGPU_NOINT=1, and log0.sph must say that the device went on and was collected.
+    without the integration on the device; with 7 also in a relaxation with the plain drag (nrelax=1).  The energies of every row and the bytes of every dump must be those of
+    SPHGPU_NOINT=1, and log0.sph must say that the device went on and was collected.
     """
     out = []
     if not ctx.exe:
@@ -2003,7 +2004,8 @@ def t_gpu_integ(ctx):
     base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24)
     cases = (('g7', dict(ngpusph=7), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'}),
                                        ('fm7check', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_INTCHECK': '1'}), ('fm7off', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_NOINT': '1'}))),
-             ('g3', dict(ngpusph=3), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'}))))
+             ('g3', dict(ngpusph=3), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'}))),
+             ('relax', dict(ngpusph=7, nrelax=1, trelax=1.0), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'}))))
     names_env = sorted(set(k for _, _, modes in cases for _, env in modes for k in env))
     saved = {k: os.environ.get(k) for k in names_env}
     try:
@@ -2030,7 +2032,7 @@ def t_gpu_integ(ctx):
                 log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
                 m = re.search(r'integration on the device: steps asked (\d+), started (\d+), collected (\d+), dropped because the sums differed (\d+)', log)
                 if mode in ('default', 'check') and (not m or int(m.group(3)) == 0):
-                    raise Fail('ngpusph=%s, mode %s: the device did not go on by itself (log0.sph: %s)' % (extra['ngpusph'], mode, m.group(0) if m else 'no counters'))
+                    raise Fail('%s, mode %s: the device did not go on by itself (log0.sph: %s)' % (tag, mode, m.group(0) if m else 'no counters'))
                 if mode in ('default', 'check') and int(m.group(4)) != 0:
                     raise Fail('ngpusph=%s, mode %s: the sums of the check differed %s times' % (extra['ngpusph'], mode, m.group(4)))
                 if mode == 'off' and m:
