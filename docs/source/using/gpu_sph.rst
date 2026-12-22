@@ -283,6 +283,19 @@ buffers of the nodes and the leaves of the gravity tree have room to grow, becau
 Measured on an L40S with 8 threads, against the code of the section before: the collision at its start 8.54 -> 8.15 ms (-5%), in the middle 10.42 -> 10.17 (-2%), at the pericentre 9.83 -> 9.50 (-3%) and late 10.54 -> 10.15 (-4%), the
 star of 499860 particles 18.62 -> 17.62 (-5%), and that of 2 million particles 105.9 -> 77.1 (-27%), where the results in order are what counts: the CPUs have them sooner, and the forces can be queued behind the smoothing lengths.
 
+Less work for the CPUs between two calls (one device)
+-----------------------------------------------------
+
+The visit of the gravity tree starts when the CPUs have made the tree and have the smoothing lengths, so what they do from one visit to the next is in the time of the step.  The buffers of the tree are copied to the device as soon as they are
+filled; what comes from the smoothing lengths (2h of the particles and the largest 2h of the nodes, a tenth of the whole) is made by the CPUs in the meantime, follows by itself and is put in its place by the device.  With several devices, where the
+share of each one is known only at the launch, everything goes together as before.  The candidates of the few particles that the device leaves to the CPUs (at most 128) are looked for with a grid of 24 cells a side over the box that holds the spheres of their searches:
+each cell knows which spheres can touch it, and a particle takes its distance only from the centres of those.  The six sums of the pairs are no more cleared before the device writes them over, and
+``enout`` takes the cube of the unit of length once and not for each particle.  No bit changes.
+
+Measured with the same dumps, alternated with the code of the section before: on an L40S with 8 threads (3 repetitions) the collision in the middle goes from 10.08 to 9.53 ms (-5%), at the pericentre from 9.58 to 9.31 (-3%) and the star of
+499860 particles from 17.56 to 17.09 (-3%); at the start and late in the collision, and with 2 million particles, it changes by 1% or less.  On an H100 with 27 threads, in a node where other jobs kept the CPUs busy (7 repetitions, medians),
+the first three go from 11.48 to 10.59 ms (-8%), from 11.32 to 10.54 (-7%) and from 17.76 to 16.34 (-8%).
+
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
 
