@@ -76,6 +76,8 @@ module gravtree
   integer, save :: st_half_n = 0
   ! and with some of the subtrees left to gt_start too: the gpus had finished the smoothing lengths before the cpus the structure
   logical, save :: st_part = .false.
+  ! the number of particles of which gind holds a permutation (the order of the last tree, that the next construction starts from); 0: none
+  integer, save :: gind_n = 0
   ! the host buffers of the visit that gpu_visit_pack filled, for visit_hfill: the second part of the particles (pb(4,:): 2h, negative for a
   ! point particle) and the nodes (nf(8,:): the largest 2h of the node)
   real(c_float), pointer, contiguous, save :: vp_pb(:,:) => null(), vp_nf(:,:) => null()
@@ -179,7 +181,7 @@ contains
     real(dp), intent(in) :: x(n), y(n), z(n)
     logical, intent(in) :: mayhalt
     integer :: i, j
-    logical :: reuse
+    logical :: reuse, hint
     st_part = .false.
     reuse = gt_in_step .and. .not. gt_rebuild_now .and. gt_valid .and. n == gt_n .and. nleaf == gt_nleaf
     if (reuse) then
@@ -212,13 +214,15 @@ contains
        gxyz(2,i) = y(i)
        gxyz(3,i) = z(i)
     end do
+    hint = gind_n == n
+    gind_n = 0
     if (mayhalt) then
        gt_valid = .false.
-       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, h_solved)
+       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, h_solved, hint)
        st_part = tb_left(gtw)
        if (st_part) return
     else
-       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2)
+       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, hint=hint)
     end if
     call struct_end(n, nleaf)
   end subroutine make_tree_struct
@@ -234,7 +238,7 @@ contains
   subroutine struct_rest(n, nleaf)
     integer, intent(in) :: n, nleaf
     st_part = .false.
-    call tb_rest(gtw, n, gind, gpos, nleaf, 2)
+    call tb_rest(gtw, n, gxyz, gind, gpos, nleaf, 2)
     call struct_end(n, nleaf)
   end subroutine struct_rest
 
@@ -268,6 +272,7 @@ contains
     gt_n = n
     gt_nleaf = nleaf
     gt_nbuilt = gt_nbuilt + 1
+    gind_n = n
   end subroutine struct_end
 
 !     advance, before the forces of a step: whether the structure of the tree is made in this step.  rebuild: ngravrebuild (1: every step).  dumped: the checkpoint
@@ -458,6 +463,7 @@ contains
        allocate (nd(nfd,ncap))
        allocate (leaves(n), leafcnt(4*(n/2048)+64), leafoff(4*(n/2048)+64))
        nsave = n
+       gind_n = 0
     end if
     nthr = 1
 !$  nthr = omp_get_max_threads()
