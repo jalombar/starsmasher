@@ -63,6 +63,8 @@
 !     gw_kd: the kd tree over all the particles too (rhoh_early_kd in advance.f90); gs_kdneed: the last call left particles to the CPUs, so that
 !     it is likely to be needed again
       logical, save :: gw_kd=.false., gs_kdneed=.true.
+!     gw_few: instead of the tree, the candidates of the particles the last call left (rhoh_few in advance.f90), when they are few
+      logical, save :: gw_few=.false.
 !     gw_enout: the sums of enout that do not need the gravity (enout_early in output.f) are made while the devices do the pair sums
       logical, save :: gw_enout=.false.
 !     gw_fsend: the velocities are sent to the device while it solves (gpu_sph_fearly), for the forces that follow (set by gpusph_rhoh when the
@@ -109,6 +111,7 @@
       integer ierrf
       if(gw_fsend) call gpu_sph_fearly(n,vx,vy,vz,u,ierrf)
       if(gw_kd) call rhoh_early_kd
+      if(gw_few) call rhoh_early_few(gs_nlist,gs_list)
       if(gw_tree) call tree_early_struct
       end subroutine gpusph_work
 
@@ -284,7 +287,7 @@
       skiplist=gpusph_skiplist()
       workfn=c_null_funptr
       gw_fsend=gw_vkept .and. skiplist.eq.1 .and. nblock.eq.0 .and. nrelax.le.1
-      if(gw_tree .or. gw_kd .or. gw_fsend) workfn=c_funloc(gpusph_work)
+      if(gw_tree .or. gw_kd .or. gw_few .or. gw_fsend) workfn=c_funloc(gpusph_work)
 !     the integration on the device was started at the end of the step before: is what it made what this call would make?
       if(gi_pending .and. gi_fresh) call gi_check(skinarg,skiplist)
       gi_fresh=.false.
