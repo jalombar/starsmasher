@@ -607,6 +607,11 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
+      subroutine gpu_sph_solved(yes)
+      integer yes
+      yes=0
+      return
+      end
       subroutine gpu_sph_int_disarm
       end
 
