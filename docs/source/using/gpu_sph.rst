@@ -293,8 +293,9 @@ each cell knows which spheres can touch it, and a particle takes its distance on
 ``enout`` takes the cube of the unit of length once and not for each particle.  No bit changes.
 
 Measured with the same dumps, alternated with the code of the section before: on an L40S with 8 threads (3 repetitions) the collision in the middle goes from 10.08 to 9.53 ms (-5%), at the pericentre from 9.58 to 9.31 (-3%) and the star of
-499860 particles from 17.56 to 17.09 (-3%); at the start and late in the collision, and with 2 million particles, it changes by 1% or less.  On an H100 with 27 threads, in a node where other jobs kept the CPUs busy (7 repetitions, medians),
-the first three go from 11.48 to 10.59 ms (-8%), from 11.32 to 10.54 (-7%) and from 17.76 to 16.34 (-8%).
+499860 particles from 17.56 to 17.09 (-3%); at the start and late in the collision, and with 2 million particles, it changes by 1% or less.  On an H100 with 28
+threads on 28 cores (5 repetitions, medians) the CPUs are not the limit and the gain is small: the first three go from 8.56 to 8.47 ms (-1%), from
+7.84 to 7.76 (-1%) and from 12.48 to 12.12 (-3%).
 
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
