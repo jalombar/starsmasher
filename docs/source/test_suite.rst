@@ -137,6 +137,14 @@ something changed.  These tell you whether the answer is right.
        same with 4 threads and with ``ngravoverlap`` 0 and 1, ``log0.sph`` counts the steps that
        kept the structure, a run that starts from the checkpoint of step 1000 gives the last dump
        of the run that went on (``k`` 1 and 3), ``-1`` gives the bytes of 16 and says so in ``log0.sph``, and 0 and 17 are refused.
+   * - ``gravity_every``
+     - ``ngravevery = k`` finds the gravity in one step of every ``k`` at most and predicts it in
+       the others: ``k = 1`` gives the bytes of the default; with ``k = 4`` the energy is kept to
+       1e-3 and the bytes are the same with 4 threads, with ``SPHGPU_NOINT``, ``SPHGPU_INTCHECK``
+       and ``SPHGPU_GRAVFIRST``; ``ngravevery = 16`` is made 2, and a star at rest then keeps its
+       energy; a smaller ``gravevtol`` finds the gravity more often; a run that
+       starts from the checkpoint of step 1000 gives the last dump of the run that went on; block
+       steps turn the option off; 0, 17 and a negative ``gravevtol`` are refused.
    * - ``guard_ngravprocs``
      - Asking for more gravity processes than there are GPUs is clamped rather
        than fatal.

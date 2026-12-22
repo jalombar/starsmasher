@@ -234,6 +234,46 @@ The result with the automatic value depends on the number of threads only throug
 The default is ``ngravrebuild = 1``: the option is off unless ``sph.input`` writes it.  It is faster only with few CPU threads for each GPU (the rows of 8 and 16 threads above); with
 all the cores of a node for one GPU it gains nothing that can be told from the spread, and it changes the last digits of the result.
 
+Finding the gravity less often
+------------------------------
+
+The acceleration that the gravity gives a particle changes over the dynamical time of the star, and the step is some hundred times shorter.  With ``ngravevery = k`` (2 to 16) the gravity is found in
+one step of every ``k`` at most; in the other steps the acceleration and the potential of each particle are the straight line in time through its last two calculated values.  The pressure and
+viscosity forces are found in every step, as always.  ``ngravevery = 1`` (the default) finds the gravity in every step and gives the bits of the code before the option existed.
+
+``k`` is a limit.  Every calculation is compared with what the line through the two values before it would have given (the root of the sum of the squared differences over that of the squared
+accelerations), and the next prediction stops where its error would pass ``gravevtol`` (default ``1.d-3``; 0 turns this off, and ``k`` is then the rule).
+
+``ngravevery`` times ``cn1`` is at most 0.6, which is 2 steps with ``cn1 = 0.3``: a larger value is made smaller, and ``log0.sph`` says so.  Particles that are close to each other bounce, in a few times the
+time :math:`h/c` in which the sound crosses a smoothing length, and a step is at most ``cn1`` of those times.  A line that is followed for too long a part of a bounce pushes them at the wrong moment and
+feeds it.  A collision of some thousand steps does not show it, but a star at rest gains energy without end: one of 3000 particles gained 2.8e-3 of its energy in 25,000 steps with a gravity found every 8 or 16
+steps, 3e-5 with 2 and 1e-5 with ``k = 1``.  The viscosity damps the bounces: the gain began at 6 steps with ``alpha = 1``, at 4 with 0.5 and at 3 with 0.1.
+
+Largest relative change of the energy over the whole run (``ngravtree = 2``, ``treeacc = 0.45``, ``ngpusph = 7``; the first three rows are collisions of two Suns of 99954 particles each):
+
+================================ ============== ====================== =====================
+case                             ``k = 1``      ``ngravevery = 2``     steps with gravity
+================================ ============== ====================== =====================
+parabolic, to t = 30             5.6e-5         4.7e-5                 3416 of 6811
+hyperbolic (vinf2 = 1)           5.3e-5         4.3e-5                 4181 of 8336
+nearly head-on (rp = 0.25)       1.7e-3         1.5e-3                 6346 of 12651
+three Suns, to t = 30            2.4e-3         2.0e-3                 8491 of 16922
+two stars, 39876 particles       4.4e-5         6.0e-5                 2077 of 3846
+two stars, 100320 particles      4.8e-5         4.3e-5                 2817 of 5613
+================================ ============== ====================== =====================
+
+With two steps ``gravevtol`` hardly ever acts: 0, ``1.d-3`` and ``3.d-3`` give the same bits in the parabolic collision, and with ``3.d-4`` the gravity is found in 9 steps of 10.
+
+The gain is that of the steps without a tree and without its visit on the GPU.  On an L40S with 8 threads the whole parabolic collision takes 76.2 s instead of 80.9 s (-6%, two runs each), that of the three Suns
+265 s instead of 269 s.
+
+* The energies in ``energy0.sph`` of a step with a predicted gravity contain the error of the predicted potential.
+* The result differs from that of ``k = 1`` from the first predicted step on; it does not depend on the number of threads, and is the same with and without the integration on the device.
+* The two values are forgotten when the checkpoint ``restartrad.sph`` is written (every 1000 steps) and when the number of particles changes, so that a run that goes on and one that starts from the
+  checkpoint give the same bits.
+* It is not used with block steps (``nblock = 1``), in a corotating relaxation (``nrelax`` 2 or more) and without gravity: the value is 1 there, and the log says so.
+* At the end ``log0.sph`` counts the steps of each kind and gives the largest error measured.
+
 Letting the code choose
 -----------------------
 
