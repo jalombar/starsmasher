@@ -57,6 +57,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `gpu_integ` | With one device the device goes on by itself with the integration of the step (corrector, predictor of the next step with the dt from the candidates it sends, smoothing lengths of the next step) and no bit changes: `ngpusph` 7 and 3, by default, with `SPHGPU_NOINT`, with `SPHGPU_INTCHECK` and with particles left to the CPU (`SPHGPU_FLAGMOD`): the energies and the dumps are those of the step as it was, and `log0.sph` says that the device went on. |
 | `guard_ngravprocs` | Asking for more gravity processes than there are GPUs is clamped, not fatal. |
 | `periodic` | A fully periodic box conserves momentum and energy and has no density seam at its faces. |
+| `visible_gpus` | The GPUs counted are those `CUDA_VISIBLE_DEVICES` leaves to the run, not all those of the node. |
 | `periodic_block` | Block timesteps in a periodic box agree with shared ones and keep every particle in the box. |
 | `guard_periodic` | A periodic box too small for the kernel stops the run with a message. |
 | `guard_room` | A checkpoint or a start file with more particles than the executable has room for (`NMAX`), or an empty one, stops the run with a message and an error code. |

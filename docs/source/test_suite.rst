@@ -76,6 +76,9 @@ something changed.  These tell you whether the answer is right.
    * - ``gpu_hilo``
      - GPU gravity with and without the float remainders of the positions
        (``ngravhilo``) agrees for a single star.
+   * - ``visible_gpus``
+     - The GPUs that the code counts are those ``CUDA_VISIBLE_DEVICES`` leaves
+       to the run, not all those of the node.
    * - ``gpu_tree``
      - The tree gravity on the GPU (``ngravtree = 2``) agrees with the tree on
        the CPUs (``ngravtree = 1``) for the same opening angle and leaf size:

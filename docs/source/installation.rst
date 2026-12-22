@@ -173,6 +173,10 @@ threads of rank 0.  Pin the threads, for example::
 and check the placement with ``mpirun --report-bindings`` and
 ``OMP_DISPLAY_AFFINITY=true``.
 
+With ``ngravprocs = 0`` or a negative value the code counts the GPUs itself: those
+of the node, or fewer if the job (``SLURM_GPUS_ON_NODE``) or
+``CUDA_VISIBLE_DEVICES`` leaves it fewer.
+
 The layout of the ranks and threads depends on the number of GPUs.  With one
 GPU, use one rank that has all the cores (``-np 1``, ``OMP_NUM_THREADS`` equal to
 the number of cores, ``ngravprocs = 1``); one rank per core is not a good
