@@ -169,7 +169,10 @@ threads of rank 0.  Pin the threads, for example::
        mpirun --map-by ppr:1:l3cache:pe=8 --bind-to core -np 8 ./parallel_bleeding_edge_gpu_sph
 
 and check the placement with ``mpirun --report-bindings`` and
-``OMP_DISPLAY_AFFINITY=true``.
+``OMP_DISPLAY_AFFINITY=true``.  ``mpirun`` may bind a single rank to one core:
+all its threads then share that core.  The run writes a warning, on the
+standard error and in ``log0.sph``, if rank 0 has more threads than CPUs it may
+run on; ``mpirun --bind-to none`` leaves it all of them.
 
 The layout of the ranks and threads depends on the number of GPUs.  With one
 GPU, use one rank that has all the cores (``-np 1``, ``OMP_NUM_THREADS`` equal to
