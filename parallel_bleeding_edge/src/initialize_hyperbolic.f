@@ -71,6 +71,7 @@ c     used in subroutine dump)
 
       am1=0.d0
       if(myrank.eq.0) write(69,*)'n1=',n1
+      call checkroom(n1,startfile1)
       amass1=n1
 
       inquire(file=startfile2,exist=twofiles)
@@ -305,6 +306,7 @@ c     binary compact object
      $        'startfile2 ',
      $        trim(startfile2),
      $        ' does not exist: will use'
+         call checkroom(n1+merge(1,2,bbh_m2.le.0.d0),startfile1)
          if(bbh_m2.le.0.d0) then
 c     Second object will be a single compact object of mass mbh.  A binary is
 c     asked for by giving bbh_m2 a positive mass in sph.input.  The default is

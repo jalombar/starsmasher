@@ -946,6 +946,35 @@ def t_guard_ngravprocs(ctx):
     return 'ngravprocs=-8 was clamped and the run completed'
 
 
+def t_guard_room(ctx):
+    """A checkpoint or a start file with more particles than the arrays hold, or with none, stops the run with a message and an error code.
+
+    The particles used to be read all the same, over what lies after the arrays (a checkpoint of a build with a larger NMAX).
+    """
+    d = ctx.dir('room')
+    s = dict(POLY, n=300, dtout=1, tf=1)
+    p, _ = run(ctx.exe, d, np=ctx.np, **s)
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the first run wrote no snapshot\n%s' % p.stdout[-500:])
+    good = open(snaps[-1], 'rb').read()
+    many = bytearray(good)
+    struct.pack_into('<i', many, 4, 10**9)      # the number of particles, first in the first record
+    for tag, name, data, over, words in (
+            ('many', 'restartrad.sph', bytes(many), dict(s, tf=5), 'restartrad.sph brings the particles to 1000000000,'),
+            ('empty', 'restartrad.sph', b'', dict(s, tf=5), 'restartrad.sph is damaged or empty'),
+            ('start', 'big.sph', bytes(many), dict(init="'hyp'", startfile1="'big.sph'", mbh=1, nrelax=0, tf=1, dtout=1),
+             'big.sph brings the particles to 1000000000,')):
+        d2 = ctx.dir('room_' + tag)
+        os.makedirs(d2, exist_ok=True)
+        open(os.path.join(d2, name), 'wb').write(data)
+        p, _ = run(ctx.exe, d2, np=ctx.np, **over)
+        text = p.stdout + p.stderr
+        if p.returncode == 0 or words not in text:
+            raise Fail('%s: the run ended with code %d%s\n%s' % (tag, p.returncode, '' if words in text else ' and without the message', text[-600:]))
+    return 'too many particles in a checkpoint and in a start file, and an empty checkpoint: stopped with a message'
+
+
 def t_notfinite(ctx):
     """A NaN or an infinity stops the run at once, with a message and an error code, and leaves the files as they were.
 
@@ -2337,6 +2366,7 @@ TESTS = {
     'gpu_integ':        t_gpu_integ,
     'gpu_rebuild':      t_gpu_rebuild,
     'guard_ngravprocs': t_guard_ngravprocs,
+    'guard_room':       t_guard_room,
     'startfiles':       t_startfiles,
     'periodic':         t_periodic,
     'periodic_block':   t_periodic_block,
