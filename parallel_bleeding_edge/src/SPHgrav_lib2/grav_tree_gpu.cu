@@ -1126,21 +1126,25 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.out, n * sizeof(D4)));
     d.cn = n;
   }
+  // (with room to grow, as the buffers of the host have: the leaves and the nodes of a tree are never as many as those of the last one, and to free a buffer the device has to end all the
+  // kernels it has queued)
   if (nnode > d.cnode)
   {
+    const size_t c = nnode + nnode / 4;
     if (d.nf) { cudaFree(d.nf); cudaFree(d.ni); }
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.nf, nnode * 4 * sizeof(float4)));
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.ni, nnode * sizeof(int4)));
-    d.cnode = nnode;
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.nf, c * 4 * sizeof(float4)));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.ni, c * sizeof(int4)));
+    d.cnode = c;
   }
   if (nwork > d.cwork)
   {
+    const size_t c = nwork + nwork / 4;
     if (d.work) { cudaFree(d.work); cudaFree(d.work2); cudaFree(d.hrec); cudaFree(d.hdone); }
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.work, nwork * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.work2, nwork * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.hrec, nwork * sizeof(int4)));
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.hdone, nwork * sizeof(int)));
-    d.cwork = nwork;
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.work, c * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.work2, c * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.hrec, c * sizeof(int4)));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.hdone, c * sizeof(int)));
+    d.cwork = c;
   }
   const size_t pool = std::max((size_t)8192, n / 16);
   if (pool > d.poolcap)
