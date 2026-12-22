@@ -231,5 +231,8 @@ The following environment variables are for timing and testing the code.
   compares its update with that of the CPUs at every step.
 * ``SPHGPU_NOEOS=1`` keeps the GPU from calculating the pressure.  ``SPHGPU_INTCHECK=1``
   compares the pressure too.
+* ``SPHGPU_GRAVFIRST=1`` sends the gravity to the GPU before the pair forces.  Otherwise the
+  forces go first if the GPU calculates the pressure, and the CPUs finish the gravity tree
+  in the meantime.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
