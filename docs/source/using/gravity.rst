@@ -124,7 +124,14 @@ particles thrown out of a collision) cannot use any node near it: its list is th
 whole system.  Such a leaf is divided in chunks of its list that different warps, and
 different GPUs, do, and the sums of the chunks are added in a fixed order, so that the
 bits do not depend on who did what; the other leaves are done as they would be
-otherwise.  With several GPUs for one process the leaves are divided among the GPUs in
+otherwise.  The visit of the tree is made once: it leaves the list of such a leaf on
+the GPU, and the warps that have no more leaves to visit take its chunks while the last
+leaves are still being done (with one GPU for each process; with several, the chunks are
+done after the leaves).  With one GPU the step of the collision of two Suns (two stars of 99954
+particles) goes from 7.43 to 6.88 ms at the pericentre (-7%) and from 7.96 to 7.48 ms late
+(-6%) on an H100 with 28 threads, the whole collision from 53.0 to 49.8 s; on an L40S with 8
+threads from 9.24 to 9.00 ms (-3%) and from 10.08 to 9.78 ms (-3%).  A star of 499860 particles,
+which has few such leaves, takes the same time.  With several GPUs for one process the leaves are divided among the GPUs in
 proportion to the speed each showed in its first pass.
 
 ``ngravoverlap = 1`` with ``ngravtree = 2`` makes the tree and queues the visit on the

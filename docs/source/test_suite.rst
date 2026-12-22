@@ -37,7 +37,8 @@ something changed.  These tell you whether the answer is right.
        the CPUs (``ngravtree = 1``) for the same opening angle and leaf size:
        energies, accelerations and potentials of a relaxed star; a second GPU run
        has the threshold of the leaves with a very long list so low that most
-       leaves are divided in chunks.
+       leaves are divided in chunks, and a third one, equal to it, gives the
+       same bytes.
    * - ``gravity_auto``
      - ``ngravtree = -1`` chooses the gravity from the number of particles, the
        threads, the ranks and the SPH (with a GPU: the direct sum below

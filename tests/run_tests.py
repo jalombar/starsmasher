@@ -271,16 +271,18 @@ def t_gpu_tree(ctx):
                    + (p.stdout + p.stderr)[-800:])
     m = POLY['starmass'].replace('d0', '')
     res = {}
+    raw = {}
     # gpuh: the same on the GPU with a threshold so low that most leaves take the path of the leaves
-    # with a very long list (divided in chunks), see grav_tree_gpu.cu
-    for tag, nt in (('cpu', 1), ('gpu', 2), ('gpuh', 2)):
+    # with a very long list (divided in chunks), see grav_tree_gpu.cu; gpuh2: again, the chunks go to
+    # other warps
+    for tag, nt in (('cpu', 1), ('gpu', 2), ('gpuh', 2), ('gpuh2', 2)):
         d2 = ctx.dir('gputree_' + tag)
         for name in ('body_one.sph', 'body_two.sph', 'body_three.sph'):
             shutil.copy(snaps[-1], os.path.join(d2, name))
         open(os.path.join(d2, 'three_bodies.txt'), 'w').write(
             'triple:\n%s\n0.0 0.0 0.0\n0.0 0.0 0.0\n%s\n20.0 0.0 0.0\n0.0 0.3 0.0\n'
             '%s\n0.0 60.0 0.0\n-0.2 0.0 0.0\n' % (m, m, m))
-        if tag == 'gpuh':
+        if tag.startswith('gpuh'):
             os.environ['STARSMASHER_TREE_HEAVY'] = '24'
         try:
             p2, e2 = run(ctx.exe, d2, np=ctx.np, init="'tri'", tf=0.05, dtout=0.05, nrelax=0,
@@ -293,6 +295,9 @@ def t_gpu_tree(ctx):
         if not os.path.exists(dump):
             raise Fail('the ngravtree=%d run wrote no dump\n' % nt + (p2.stdout + p2.stderr)[-800:])
         res[tag] = energies(e2), read_dump(dump, full=True)[1]
+        raw[tag] = open(dump, 'rb').read()
+    if raw['gpuh'] != raw['gpuh2']:
+        raise Fail('two equal runs with the leaves divided in chunks differ')
     ec, dc = res['cpu']
     out = []
     for tag in ('gpu', 'gpuh'):
