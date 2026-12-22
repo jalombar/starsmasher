@@ -25,6 +25,8 @@
       real*8, allocatable :: rpart(:,:)
       logical :: openmp_active=.false.
       integer :: nthreads_used=1
+!     the logical CPUs this rank may run on (what the queue, taskset or mpirun leaves it)
+      integer :: ncpus_allowed=0
 
       contains
 
@@ -95,6 +97,7 @@
 !$    call get_environment_variable('OMP_NUM_THREADS',val,status=st)
 !$    if(st.eq.1 .and. nprocs.gt.1) call omp_set_num_threads(1)
 !$    nthreads_used=omp_get_max_threads()
+!$    ncpus_allowed=omp_get_num_procs()
       end subroutine omp_setup
 
 !     one line with P, T and where the threads of rank 0 run, for fort.69
@@ -139,6 +142,14 @@
       write(69,'(a,i5,a,i5,a,a,a,i5,a)') ' OpenMP: P=',nprocs,' T=',nthr,' proc_bind=',trim(bindname),&
            ' places=',nplaces(),' (cpu of the first thread of each place of rank 0 below)'
       write(69,'(a,32(i4))') '   rank 0 threads -> cpu:',first(0:min(nthr-1,31))
+      if(nthr.gt.ncpus_allowed) then
+         do it=0,69,69
+            write(it,'(a,i0,a,i0,a)') ' StarSmasher: warning: rank 0 has ',nthr,&
+                 ' OpenMP threads and may run on ',ncpus_allowed,' CPUs only:'
+            write(it,'(a)') '    the run will be several times slower than it can be.  If the node has more CPUs for it,'
+            write(it,'(a)') '    mpirun has bound the rank to a few of them: start the run with mpirun --bind-to none'
+         enddo
+      endif
       deallocate(first)
       contains
       integer function nplaces()

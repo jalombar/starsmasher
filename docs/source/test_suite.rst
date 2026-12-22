@@ -41,6 +41,9 @@ something changed.  These tell you whether the answer is right.
        ``omega2`` of a start file.
    * - ``ranks``
      - The answer does not depend on how many MPI ranks are used.
+   * - ``thread_warning``
+     - A run with more OpenMP threads than CPUs says so, and gives the same
+       energies.  Skipped unless the build has OpenMP.
    * - ``relax_ranks``
      - A relaxation gives the same star on one rank and on several where it uses
        the density outside the forces: with a negative ``trelax``, whose drag
