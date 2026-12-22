@@ -1060,6 +1060,8 @@ struct TreeDev
 // heavy leaves: the threshold above which a leaf is divided in chunks.  The environment variable STARSMASHER_TREE_HEAVY replaces it, so
 // that a test can make the ordinary models take the path of the heavy leaves
 int t_hv = TREE_HEAVY;
+// STARSMASHER_TREE_POOL=k (for a test): every call starts with a pool of k chunks, so that the calls that need more are done again
+size_t t_pool = 0;
 bool t_env_read = false;
 
 void read_env()
@@ -1069,6 +1071,8 @@ void read_env()
   t_env_read = true;
   const char *e = getenv("STARSMASHER_TREE_HEAVY");
   if (e && atoi(e) > 0) t_hv = atoi(e);
+  e = getenv("STARSMASHER_TREE_POOL");
+  if (e && atoi(e) > 0) t_pool = (size_t)atoi(e);
 }
 
 std::vector<TreeDev> tdev;
@@ -1155,8 +1159,8 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.hdone, nwork * sizeof(int)));
     d.cwork = nwork;
   }
-  const size_t pool = std::max((size_t)8192, n / 16);
-  if (pool > d.poolcap)
+  const size_t pool = t_pool ? t_pool : std::max((size_t)8192, n / 16);
+  if (pool > d.poolcap || (t_pool && pool != d.poolcap))
     set_pool(d, pool);
 }
 

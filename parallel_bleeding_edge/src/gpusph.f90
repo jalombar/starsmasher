@@ -774,7 +774,7 @@
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
       include 'starsmasher.h'
-      integer(8) s(16)
+      integer(8) s(20)
       if(.not.gi_on .or. myrank.ne.0) return
       call gpu_sph_int_stats(s)
       write(69,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'integration on the device: steps asked ',gi_ncall,', started ',s(1),&
@@ -786,6 +786,9 @@
            &allowed, vdotsm, ramp, no visit):',gi_narm(0:4)
       write(69,'(a,i0,a,i0,a,i0)') 'integration on the device: started from the candidates of dt in the middle of the step ',s(14),&
            ' times, dropped because tstep found another dt ',s(15),', not started from them ',s(16)
+      write(69,'(a,i0,a,i0)') 'integration on the device: forces queued behind the smoothing lengths ',s(17),', used ',s(18)
+      write(69,'(a,i0,a,i0)') 'integration on the device: went on with the dt made there ',s(19),&
+           ' times, dt with other bits than the one of the CPU ',s(20)
       call flush(69)
       end subroutine gi_report
 
