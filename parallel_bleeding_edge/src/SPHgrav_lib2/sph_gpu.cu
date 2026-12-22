@@ -2772,6 +2772,9 @@ struct EosState
   const double *mu = 0;                 // the mean molecular weights of the CPU
   void (*need)(void) = 0;               // makes the pressure of the CPU, when the device cannot make it after all
   void (*few)(int *, int *, double *) = 0;      // makes the pressure of the particles of a list (from 0)
+  bool late = false;                    // the gravity of the step has not been started: grav does it, called when the kernels of the forces are queued
+  void (*grav)(void) = 0;
+  void (*after)(void) = 0;              // what the CPU still has to do, called when the device has been started on the next step or is still at work on the gravity
   double *dmu = 0;                      // the copy of the device, and what it was made from
   int *dlist = 0, *hlist = 0;           // the count and the list of the particles the CPU has to make (device, pinned)
   double *dval = 0, *hval = 0;          // their pressures
@@ -3004,6 +3007,7 @@ struct IntState
   IntArm arm;
   bool early_ok = false;               // the forces of this step are laid out on the device as the integration needs (set by gpu_sph_forces_ before it calls the early part)
   bool early_started = false;          // the call has been made from the candidates
+  bool early_wait = false;             // the candidates are queued and have not been looked at
   double early_dt = 0;
   const double *gout = 0;              // the gravity of this step on the device (4 doubles for each particle in the order of the tree), or 0
   double *dbdt = 0, *dcand = 0, *hcand = 0, *hcandd = 0;
@@ -3421,10 +3425,26 @@ void int_launch(double dt, double dthnew)
 // The early part, from gpu_sph_forces_ once the work of the forces is queued (and the CPUs have done theirs): the accelerations and the candidates of dt, queued on the stream of the device
 // behind the forces (and, with gravity, behind the second pass of the visit); the CPU waits for the candidates only (a few kilobytes), has dt made of them (the callback), and the device
 // starts on the next step while the CPU is still collecting the forces and the gravity.
-void int_early()
+// In two halves: int_early_queue queues, int_early_go makes dt and starts the device on the next step (wait=false: only if the candidates have come), so that the CPU can do something else
+// while the device is still at work on the gravity.
+void int_early_error(const SphError &e)
+{
+  fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
+  g_it.n_ref[9]++;
+  g_it.early_wait = false;
+  int_discard();
+  g_it.pending = false;
+  g_it.state_valid = false;
+  if (e.code == 4) g_it.enabled = false;      // no room: the integration on the device is off for the rest of the run
+  cudaGetLastError();
+  if (!g_dev.empty()) cudaSetDevice(g_dev[0].id);
+}
+
+void int_early_queue()
 {
   IntArm &A = g_it.arm;
   g_it.early_started = false;
+  g_it.early_wait = false;
   try
   {
     const int why = int_prepare(true);
@@ -3448,13 +3468,27 @@ void int_early()
     k_cand_publish<<<1, 256, 0, st>>>(g_it.dcand, g_it.dflag, g_it.hcandd, g_it.hflagd);
     CK(cudaGetLastError());
     CK(cudaEventRecord(g_it.evC, st));
-    // (polled: the CPU has nothing else to do)
+    g_it.early_wait = true;
+  }
+  catch (const SphError &e) { int_early_error(e); }
+}
+
+void int_early_go(bool wait)
+{
+  IntArm &A = g_it.arm;
+  if (!g_it.early_wait) return;
+  try
+  {
+    CK(cudaSetDevice(g_dev[0].id));
+    // (polled: with wait the CPU has nothing else to do)
     for (;;)
     {
       const cudaError_t qe = cudaEventQuery(g_it.evC);
       if (qe == cudaSuccess) break;
       if (qe != cudaErrorNotReady) CK(qe);
+      if (!wait) return;
     }
+    g_it.early_wait = false;
     const int flags = g_it.hflag[0];
     int m = g_it.hflag[1];
     if (flags != 0 || m <= 0 || m > NCAND || !A.cb)
@@ -3478,17 +3512,7 @@ void int_early()
     g_it.early_dt = dt;
     g_it.n_early++;
   }
-  catch (const SphError &e)
-  {
-    fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
-    g_it.n_ref[9]++;
-    int_discard();
-    g_it.pending = false;
-    g_it.state_valid = false;
-    if (e.code == 4) g_it.enabled = false;      // no room: the integration on the device is off for the rest of the run
-    cudaGetLastError();
-    if (!g_dev.empty()) cudaSetDevice(g_dev[0].id);
-  }
+  catch (const SphError &e) { int_early_error(e); }
 }
 
 }  // namespace
@@ -4297,6 +4321,18 @@ extern "C"
         if (!g_it.evF) CK(cudaEventCreateWithFlags(&g_it.evF, cudaEventDisableTiming));
         CK(cudaEventRecord(g_it.evF, g_dev[0].st));
       }
+      // the gravity, if it was left for now (EosState::late), and the start of the integration behind both
+      const bool late = eos && g_eos.late;
+      if (late)
+      {
+        (*g_eos.grav)();
+        if (!g_it.arm.armed) g_it.early_ok = false;
+      }
+      if (g_it.early_ok)
+      {
+        int_early_queue();
+        g_it.early_queued = g_it.pending;
+      }
       // The work the caller has for its CPUs while the devices are busy with phase B (work: a function or NULL).  It must read what the caller keeps
       // in its arrays and write nothing that this call writes (mvx.. udot, uijmax, divv) or reads from the CPU's arrays after this point.
       if (work && *work) (*work)();
@@ -4316,11 +4352,9 @@ extern "C"
         if (ncalls == 1 || ncalls % 100 == 0)
           fprintf(stderr, "SPHGPU_INTCHECK: the pressures of the device are the CPU's (%lld calls, %.1f particles a call left to the CPU)\n", ncalls, (double)nfew / ncalls);
       }
-      if (g_it.early_ok)
-      {
-        int_early();
-        g_it.early_queued = g_it.pending;
-      }
+      int_early_go(!late);
+      if (g_eos.on && g_eos.after) (*g_eos.after)();
+      int_early_go(false);
       // with the data of the smoothing-length kernel only what a device touched comes back: the sums of those particles and the results of its targets
       if (cmp)
       {
@@ -4445,6 +4479,7 @@ extern "C"
       }
       // the sums, the results of the targets and (with the smoothing-length kernel's data) the records are on the device as the integration there needs them: one device, every
       // particle a target (see IntState)
+      int_early_go(true);
       g_it.f_ok = useb && ndev == 1 && !cmp && contig && !blocks && used[0] && nts[0] == nt && nt == n;
       g_it.f_n = n;
       g_it.f_nt = nt;
@@ -4460,11 +4495,21 @@ extern "C"
     {
       fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
       *ierr = e.code;
+      if (g_it.early_wait)
+      {
+        g_it.early_wait = false;
+        int_discard();
+        g_it.pending = false;
+        g_it.state_valid = false;
+      }
       if (!g_dev.empty()) cudaSetDevice(g_dev[0].id);
     }
   }
 
   // ------------------------------------------------------------------------------------------------ the integration on the device (see IntState)
+
+  // the device is not to go on by itself in the middle of this step after all
+  void gpu_sph_int_disarm_() { g_it.arm.armed = false; }
 
   // 1 if the integration on the device is on (bit 1) and what SPHGPU_INTCHECK says (bit 2)
   void gpu_sph_int_flags_(int *fl)
@@ -4501,14 +4546,17 @@ extern "C"
     g_it.ginv_valid = true;
   }
 
-  // on=1: the next forces make the pressure on the device if they can (see EosState).  mu: the mean molecular weights; c: the constants in the order of EosPar; need, few: see EosState
-  void gpu_sph_eos_(int *on, double *mu, double *c, void (**need)(void), void (**few)(int *, int *, double *))
+  // on=1: the next forces make the pressure on the device if they can (see EosState); 2: they also have to start the gravity.  mu: the mean molecular weights; c: the constants in the order of EosPar; need, few, grav, after: see EosState
+  void gpu_sph_eos_(int *on, double *mu, double *c, void (**need)(void), void (**few)(int *, int *, double *), void (**grav)(void), void (**after)(void))
   {
     g_eos.on = *on != 0;
     g_eos.mu = mu;
     memcpy(&g_eos.p, c, sizeof(EosPar));
     g_eos.need = *need;
     g_eos.few = *few;
+    g_eos.late = *on == 2;
+    g_eos.grav = *grav;
+    g_eos.after = *after;
   }
 
   // nrelax=1: the drag of relax.f (on=0: none)

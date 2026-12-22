@@ -71,6 +71,9 @@ module gravtree
   ! next gt_start uses it instead of making it again; st_early_n is the number of particles it was made for
   logical, save :: st_early = .false.
   integer, save :: st_early_n = 0
+  ! the same, of the nodes and the order only (gt_early with half): gt_start makes the rest
+  logical, save :: st_half = .false.
+  integer, save :: st_half_n = 0
   ! the host buffers of the visit that gpu_visit_pack filled, for visit_hfill: the second part of the particles (pb(4,:): 2h, negative for a
   ! point particle) and the nodes (nf(8,:): the largest 2h of the node)
   real(c_float), pointer, contiguous, save :: vp_pb(:,:) => null(), vp_nf(:,:) => null()
@@ -149,6 +152,7 @@ contains
     integer, intent(in) :: n, nleaf
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), hp(n), u(n)
     st_early = .false.
+    st_half = .false.
     call make_tree_struct(n, x, y, z, nleaf)
     call make_tree_fill(n, am, hp, u)
   end subroutine make_tree
@@ -295,13 +299,26 @@ contains
 !     nodes (the size of a node and its mass moments come from the positions and the masses; 2h and the largest 2h of the nodes are the
 !     only values that come from h), and the buffers of the visit.  The positions, masses and the particles to do must not change before
 !     gt_start.
-  subroutine gt_early(n, x, y, z, am, u, act, blk, ilow, ihigh, nleaf)
+  subroutine gt_early(n, x, y, z, am, u, act, blk, ilow, ihigh, nleaf, half)
     integer, intent(in) :: n, ilow, ihigh, nleaf
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), u(n)
-    logical, intent(in) :: act(n), blk
-    integer :: i, j
+    logical, intent(in) :: act(n), blk, half
     ginv_want = .true.
     call make_tree_struct(n, x, y, z, nleaf)
+    if (half) then
+       ! (the rest is made by gt_start: the caller has something for the gpus first)
+       st_half = .true.
+       st_half_n = n
+       return
+    end if
+    call early_rest(n, am, u, act, blk, ilow, ihigh)
+  end subroutine gt_early
+
+  subroutine early_rest(n, am, u, act, blk, ilow, ihigh)
+    integer, intent(in) :: n, ilow, ihigh
+    real(dp), intent(in) :: am(n), u(n)
+    logical, intent(in) :: act(n), blk
+    integer :: i, j
     ! the masses and the flags of the point particles in tree order, 2h not known yet (zero: the moments do not use it but for the
     ! largest 2h of the nodes, which visit_hfill makes)
 !$omp parallel do simd schedule(static) private(j)
@@ -320,7 +337,7 @@ contains
     call gpu_visit_pack(n, ilow, ihigh, act, blk)
     st_early = .true.
     st_early_n = n
-  end subroutine gt_early
+  end subroutine early_rest
 
 !     Gravity on the particles ilow..ihigh (and, with block steps, only the active ones: the others get zero).
   subroutine gt_forces(n, x, y, z, am, hp, u, act, blk, ilow, ihigh, nk, theta, nleaf, gx, gy, gz, gpot)
@@ -367,6 +384,8 @@ contains
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), hp(n), u(n), theta
     logical, intent(in) :: act(n), blk
     ginv_want = .true.
+    if (st_half .and. st_half_n == n) call early_rest(n, am, u, act, blk, ilow, ihigh)
+    st_half = .false.
     if (st_early .and. st_early_n == n) then
        ! the tree and the buffers were made while the gpus solved the smoothing lengths: what comes from h is added
        st_early = .false.
@@ -1525,15 +1544,15 @@ end subroutine tree_grav_forces
 !     The tree of the gravity and the buffers of its visit, but for what comes from the smoothing lengths, made while the gpus solve them
 !     (gpusph_work in gpusph.f90); the particles must not move before tree_gpu_start, which finds it made.
 !***********************************************************************
-subroutine tree_early_struct
+subroutine tree_early_struct(half)
   use gravtree
   include 'starsmasher.h'
-  logical blk
+  logical blk, half
   if (ngravtree.ne.2 .or. ngravoverlap.eq.0) return
   if (myrank.ge.ngravprocs) return
   blk = (nblock.eq.1)
   if (blk) blk = (count(actblk(1:ntot)).lt.ntot)
-  call gt_early(ntot, x, y, z, am, u, actblk, blk, ngrav_lower, ngrav_upper, nleafgrav)
+  call gt_early(ntot, x, y, z, am, u, actblk, blk, ngrav_lower, ngrav_upper, nleafgrav, half)
   return
 end subroutine tree_early_struct
 
