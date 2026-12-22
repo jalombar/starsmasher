@@ -283,7 +283,7 @@
 !     it does when tstep calls vdotsm (cn2 or cn4 finite, see needvdotsm), which sums over list().
       skiplist=gpusph_skiplist()
       workfn=c_null_funptr
-      gw_fsend=gw_vkept .and. skiplist.eq.1 .and. nblock.eq.0 .and. nrelax.eq.0
+      gw_fsend=gw_vkept .and. skiplist.eq.1 .and. nblock.eq.0 .and. nrelax.le.1
       if(gw_tree .or. gw_kd .or. gw_fsend) workfn=c_funloc(gpusph_work)
 !     the integration on the device was started at the end of the step before: is what it made what this call would make?
       if(gi_pending .and. gi_fresh) call gi_check(skinarg,skiplist)
@@ -438,14 +438,16 @@
       end subroutine gi_setup
 
 !     true if the device can go on by itself after this step: one rank and one device, the forces on the GPU, shared steps, the integration of advance as the device makes it (u, no
-!     relaxation, no cooling, no periodic box, no point particles with a softening length of their own), and the gravity either off or the tree on the GPU with every particle done
+!     relaxation but the plain drag of nrelax=1, no cooling, no periodic box, no point particles with a softening length of their own), and the gravity either off or the tree on the GPU with every particle done
 !     by this rank (uvdots then adds the accelerations in one pass)
       logical function gi_allowed()
       include 'starsmasher.h'
       integer w1,w2
       gi_allowed=.false.
       if(.not.gi_on) return
-      if(nprocs.ne.1 .or. nblock.ne.0 .or. nrelax.ne.0 .or. ncooling.ne.0 .or. nintvar.ne.2) return
+      if(nprocs.ne.1 .or. nblock.ne.0 .or. nrelax.gt.1 .or. ncooling.ne.0 .or. nintvar.ne.2) return
+!     (trelax: 0 until the first relax has derived it, below 0 a drag time that depends on the density, which is not made on the device)
+      if(nrelax.eq.1 .and. .not.trelax.gt.0.d0) return
       if(periodic .or. dynhco.ne.0 .or. hcolim .or. nav.eq.4) return
       if(iand(ngpusph,3).ne.3 .or. ngpusphcheck.ne.0 .or. dt.le.0.d0) return
       if(n_lower.ne.1 .or. n_upper.ne.n) return
@@ -486,6 +488,7 @@
          ngrav=1
       endif
       dthnew=0.5d0*dt
+      call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_go(n,n_lower,n_upper,dt,dth,dthnew,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,status)
       gi_pending=status.eq.0
@@ -557,6 +560,7 @@
          cn(4)=cn4
          cbf=c_funloc(gi_dtcand_cb)
       endif
+      call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_arm(armed,n,n_lower,n_upper,dth,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,cn,dtforce,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,cbf)
       end subroutine gi_arm
