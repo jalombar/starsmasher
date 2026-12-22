@@ -599,11 +599,11 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
-      subroutine gpu_sph_eos(on,amu,c,need,few)
+      subroutine gpu_sph_eos(on,amu,c,need,few,get)
       use iso_c_binding
       integer on
       real*8 amu(*),c(*)
-      type(c_funptr) need,few
+      type(c_funptr) need,few,get
       end
 
       subroutine gpu_sph_int_drag(on,ospin,tdrag)

@@ -2723,13 +2723,13 @@ inline int key_bits(int n)
 
 // The pressure on the device (gpu_sph_eos_).  The forces need p/rho^2 of every particle, which the CPU finds from the density and u once the smoothing lengths are there: the device waits
 // for it.  With one device that holds the results of the smoothing-length call and u, a kernel makes it there from the same formulas (pressure_one and gettemperature: ideal gas and
-// radiation), and the CPU makes its own later, for what it writes, while the forces are made.
+// radiation), and the CPU takes it (with the temperature) from there while the forces are made.
 // The bits are the CPU's.  The one operation of the CPU that the device does not have is the power 0.25 that starts the iteration for the temperature, when the radiation holds most of the
 // energy.  sqrt(sqrt()) is within one unit in the last place of it, so the iteration is made from that and from its two neighbours: where the three end at the same temperature, so does the
 // CPU's.  The particles for which they do not (a few in a hundred of those that start from the power) are listed, and the CPU makes their pressure (few) while it waits for the count of the
 // entries of the lists.
 struct EosPar { double g, munit, runit, runit3, qconst, boltz, arad, punit; };
-enum { EOSLIST = 1023 };                // the length of the list that always comes back with its count (a longer one takes another copy)
+enum { EOSHEAD = 2, EOSLIST = 1022 };   // the list: its count, the number of particles with an impossible Gamma_1, the particles; and how many of those always come back (more take another copy)
 struct EosState
 {
   bool on = false;
@@ -2737,9 +2737,13 @@ struct EosState
   const double *mu = 0;                 // the mean molecular weights of the CPU
   void (*need)(void) = 0;               // makes the pressure of the CPU, when the device cannot make it after all
   void (*few)(int *, int *, double *) = 0;      // makes the pressure of the particles of a list (from 0)
+  void (*get)(double *, double *, int *, int *, int *) = 0;     // takes the pressures and the temperatures of the device, but for the particles of the list
   double *dmu = 0;                      // the copy of the device, and what it was made from
   int *dlist = 0, *hlist = 0;           // the count and the list of the particles the CPU has to make (device, pinned)
   double *dval = 0, *hval = 0;          // their pressures
+  double *dtemp = 0, *hback = 0;        // the temperatures, and the pressures and temperatures for the CPU (pinned, the two one after the other)
+  cudaStream_t st = 0;                  // the stream of that copy
+  cudaEvent_t ev = 0;
   size_t cap = 0;
   std::vector<double> hmu;
 };
@@ -2757,13 +2761,13 @@ __device__ inline double eos_newton(double q, double r, double t)
   return t;
 }
 
-__global__ void k_eos(int nown, const SphOut *out, const double *u, const double *mu, EosPar e, double *por2, int *list)
+__global__ void k_eos(int nown, const SphOut *out, const double *u, const double *mu, EosPar e, double *por2, double *temp, int *list)
 {
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= nown) return;
   const int i = out[o].idx;
   const double rho = out[o].rho, ui = u[i];
-  if (ui == 0.0) { por2[i] = 0.0; return; }
+  if (ui == 0.0) { por2[i] = 0.0; temp[i] = 0.0; return; }
   const double rhocgs = rho * e.munit / e.runit3;
   const double ucgs = ui * e.g * e.munit / e.runit;
   const double q = e.qconst * rhocgs / mu[i], r = -ucgs * rhocgs / e.arad;
@@ -2775,10 +2779,14 @@ __global__ void k_eos(int nown, const SphOut *out, const double *u, const double
     double s0 = __longlong_as_double(b - 1), s1 = s, s2 = __longlong_as_double(b + 1);
     if (q > 0.0) { const double c = -r / q; s0 = fmin(s0, c); s1 = fmin(s1, c); s2 = fmin(s2, c); }
     t = eos_newton(q, r, s1);
-    if ((s0 != s1 && eos_newton(q, r, s0) != t) || (s2 != s1 && eos_newton(q, r, s2) != t)) list[1 + atomicAdd(list, 1)] = i;
+    if ((s0 != s1 && eos_newton(q, r, s0) != t) || (s2 != s1 && eos_newton(q, r, s2) != t)) list[EOSHEAD + atomicAdd(list, 1)] = i;
   }
   const double pgas = rhocgs * e.boltz * t / mu[i], t2 = t * t, prad = e.arad * (t2 * t2) / 3.0;
   por2[i] = (pgas + prad) / (rho * rho) / e.punit;
+  temp[i] = t;
+  // (the test of pressure_one, with its constants: the CPU makes everything itself then, says which particle it is and stops)
+  const double beta1 = pgas / (pgas + prad), gam1 = (32.0 - 24.0 * beta1 - 3.0 * (beta1 * beta1)) / (24.0 - 21.0 * beta1);
+  if (gam1 < (double)0.999f * 4.0 / 3.0 || gam1 > (double)1.001f * 5.0 / 3.0) atomicAdd(list + 1, 1);
 }
 
 __global__ void k_eosfew(int m, const int *idx, const double *val, double *por2)
@@ -2792,14 +2800,17 @@ void eos_room(Dev &d, int n)
 {
   if ((size_t)n <= g_eos.cap) return;
   cudaStreamSynchronize(d.st);
-  dfree(g_eos.dmu); dfree(g_eos.dlist); dfree(g_eos.dval);
+  dfree(g_eos.dmu); dfree(g_eos.dlist); dfree(g_eos.dval); dfree(g_eos.dtemp);
+  if (g_eos.hback) { cudaFreeHost(g_eos.hback); g_eos.hback = 0; }
   if (g_eos.hlist) { cudaFreeHost(g_eos.hlist); g_eos.hlist = 0; }
   if (g_eos.hval) { cudaFreeHost(g_eos.hval); g_eos.hval = 0; }
   g_eos.hmu.clear();
   g_eos.cap = 0;
   const size_t cap = (size_t)n + n / 8 + 1024;
-  dmalloc(g_eos.dmu, cap); dmalloc(g_eos.dlist, cap + 1); dmalloc(g_eos.dval, cap);
-  CK(cudaMallocHost((void **)&g_eos.hlist, (cap + 1) * sizeof(int)));
+  dmalloc(g_eos.dmu, cap); dmalloc(g_eos.dlist, cap + EOSHEAD); dmalloc(g_eos.dval, cap); dmalloc(g_eos.dtemp, cap);
+  CK(cudaMallocHost((void **)&g_eos.hlist, (cap + EOSHEAD) * sizeof(int)));
+  CK(cudaMallocHost((void **)&g_eos.hback, 2 * cap * sizeof(double)));
+  if (!g_eos.st) { CK(cudaStreamCreateWithFlags(&g_eos.st, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&g_eos.ev, cudaEventDisableTiming)); }
   CK(cudaMallocHost((void **)&g_eos.hval, cap * sizeof(double)));
   g_eos.cap = cap;
 }
@@ -2809,10 +2820,10 @@ void eos_few(Dev &d, FDev &f)
 {
   int m = g_eos.hlist[0];
   if (m <= 0) return;
-  if (m > EOSLIST) CK(cudaMemcpy(g_eos.hlist + 1 + EOSLIST, g_eos.dlist + 1 + EOSLIST, (size_t)(m - EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost));
-  (*g_eos.few)(&m, g_eos.hlist + 1, g_eos.hval);
+  if (m > EOSLIST) CK(cudaMemcpy(g_eos.hlist + EOSHEAD + EOSLIST, g_eos.dlist + EOSHEAD + EOSLIST, (size_t)(m - EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost));
+  (*g_eos.few)(&m, g_eos.hlist + EOSHEAD, g_eos.hval);
   CK(cudaMemcpyAsync(g_eos.dval, g_eos.hval, (size_t)m * sizeof(double), cudaMemcpyHostToDevice, d.st));
-  k_eosfew<<<nblocks(m, 128), 128, 0, d.st>>>(m, g_eos.dlist + 1, g_eos.dval, f.por2);
+  k_eosfew<<<nblocks(m, 128), 128, 0, d.st>>>(m, g_eos.dlist + EOSHEAD, g_eos.dval, f.por2);
   CK(cudaGetLastError());
 }
 
@@ -2933,6 +2944,7 @@ struct IntArm
   void (*cb)(int *, double *, double *, int *) = 0;     // Fortran: the exact dt of the candidates (gpusph.f90, gi_dtcand_cb)
 };
 constexpr int NCAND = 64;      // the most candidates for dt that are sent to the CPU
+constexpr int NLIM = 5;        // the numbers whose minima they are: the step of a particle and its four limits
 
 struct IntState
 {
@@ -3148,14 +3160,16 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
 // CUDA's, five roundings in all: under 3e-15 in relative terms, 6.4e-16 was the largest seen on 2.4 million particles of the collisions and the stars), so the exact minimum's value on the
 // device is at most 6e-15 above the smallest value on the device, far inside the 1e-12.  If the candidates do not fit (NCAND), or a value is not a positive finite number below the
 // 1e30 that tstep starts from, or a particle has u=0 (the limits of point particles, which this does not make), the device does not go on from the candidates.
+// The same is done with each of the four limits (NLIM: bdt and the four), whose minima tstep writes to the log with the particles that have them: it need not look for any of them again.
 __global__ void k_cand_min(int n, const double *hp, const double *vx, const double *vy, const double *vz, const double *ax, const double *ay, const double *az, const double *ud,
-                           const double *u, const double *uij, double c1, double c2, double c3, double c4, double *bdt, unsigned long long *mn, int *flags)
+                           const double *u, const double *uij, double c1, double c2, double c3, double c4, double *val, size_t cap, unsigned long long *mn, int *flags)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  unsigned long long m = 0x7FF0000000000000ULL;      // +inf
+  const unsigned long long inf = 0x7FF0000000000000ULL;
+  unsigned long long m[NLIM] = {inf, inf, inf, inf, inf};
   if (i < n)
   {
-    double r = 1.0e30;
+    double r = 1.0e30, w[NLIM] = {0.0, 0.0, 0.0, 0.0, 0.0};
     if (u[i] != 0.0)
     {
       const double v2 = (vx[i] * vx[i] + vy[i] * vy[i]) + vz[i] * vz[i];
@@ -3166,21 +3180,35 @@ __global__ void k_cand_min(int n, const double *hp, const double *vx, const doub
       const double dtiacc4 = c4 * sqrt(uij[i]) / pow(a2, 0.5);
       r = pow(1.0 / dtivel + 1.0 / dtiacc + 1.0 / dtiu + 1.0 / dtiacc4, -1.0);
       if (!(r > 0.0 && r < 1.0e30)) atomicOr(flags, 1);
+      w[1] = dtivel; w[2] = dtiacc; w[3] = dtiu; w[4] = dtiacc4;
     }
     else atomicOr(flags, 2);
-    bdt[i] = r;
-    if (r > 0.0 && r < 1.0e30) m = (unsigned long long)__double_as_longlong(r);
+    if (r > 0.0 && r < 1.0e30) m[0] = (unsigned long long)__double_as_longlong(r);
+    val[i] = r;
+    for (int q = 1; q < NLIM; q++)
+    {
+      val[(size_t)q * cap + i] = w[q];
+      if (w[q] > 0.0) m[q] = (unsigned long long)__double_as_longlong(w[q]);      // (+inf stays +inf)
+    }
   }
-  for (int o = 16; o > 0; o >>= 1) { const unsigned long long t = __shfl_down_sync(0xffffffffu, m, o); m = t < m ? t : m; }
-  if ((threadIdx.x & 31) == 0) atomicMin(mn, m);
+  for (int q = 0; q < NLIM; q++)
+  {
+    for (int o = 16; o > 0; o >>= 1) { const unsigned long long t = __shfl_down_sync(0xffffffffu, m[q], o); m[q] = t < m[q] ? t : m[q]; }
+    if ((threadIdx.x & 31) == 0) atomicMin(mn + q, m[q]);
+  }
 }
-__global__ void k_cand_collect(int n, const double *bdt, const unsigned long long *mn, const double *hp, const double *vx, const double *vy, const double *vz, const double *ax,
+__global__ void k_cand_collect(int n, const double *val, size_t cap, const unsigned long long *mn, const double *hp, const double *vx, const double *vy, const double *vz, const double *ax,
                                const double *ay, const double *az, const double *ud, const double *u, const double *uij, double *cand, int *flags)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  const double m = __longlong_as_double((long long)*mn);
-  if (bdt[i] <= m * (1.0 + 1.0e-12))
+  bool take = false;
+  for (int q = 0; q < NLIM; q++)
+  {
+    const double m = __longlong_as_double((long long)mn[q]), v = val[(size_t)q * cap + i];
+    if (v > 0.0 && m < 1.0e300 && v <= m * (1.0 + 1.0e-12)) take = true;
+  }
+  if (take)
   {
     const int slot = atomicAdd(&flags[1], 1);
     if (slot < NCAND)
@@ -3218,9 +3246,9 @@ void int_reserve(size_t n)
   if (!g_it.evX) CK(cudaEventCreateWithFlags(&g_it.evX, cudaEventDisableTiming));
   if (!g_it.evF) CK(cudaEventCreateWithFlags(&g_it.evF, cudaEventDisableTiming));
   if (!g_it.evC) CK(cudaEventCreateWithFlags(&g_it.evC, cudaEventDisableTiming));
-  dfree(g_it.dbdt); dmalloc(g_it.dbdt, cap);
+  dfree(g_it.dbdt); dmalloc(g_it.dbdt, NLIM * cap);
   if (!g_it.dcand) dmalloc(g_it.dcand, 12 * NCAND);
-  if (!g_it.dmin) dmalloc(g_it.dmin, 1);
+  if (!g_it.dmin) dmalloc(g_it.dmin, NLIM);
   if (!g_it.dflag) dmalloc(g_it.dflag, 4);
   if (!g_it.hcand)
   {
@@ -3404,11 +3432,11 @@ void int_early()
     cudaStream_t st = d.st;
     const int n = A.n;
     CK(cudaMemsetAsync(g_it.dflag, 0, 4 * sizeof(int), st));
-    CK(cudaMemsetAsync(g_it.dmin, 0x7F, sizeof(unsigned long long), st));
+    CK(cudaMemsetAsync(g_it.dmin, 0x7F, NLIM * sizeof(unsigned long long), st));
     // (0x7F7F7F7F7F7F7F7F is a large positive number: every value below 1e30 is smaller as bits)
-    k_cand_min<<<nblocks(n, 256), 256, 0, st>>>(n, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, A.cn[0], A.cn[1], A.cn[2], A.cn[3], g_it.dbdt, g_it.dmin,
+    k_cand_min<<<nblocks(n, 256), 256, 0, st>>>(n, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, A.cn[0], A.cn[1], A.cn[2], A.cn[3], g_it.dbdt, g_it.cap, g_it.dmin,
                                                 g_it.dflag);
-    k_cand_collect<<<nblocks(n, 256), 256, 0, st>>>(n, g_it.dbdt, g_it.dmin, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, g_it.dcand, g_it.dflag);
+    k_cand_collect<<<nblocks(n, 256), 256, 0, st>>>(n, g_it.dbdt, g_it.cap, g_it.dmin, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, g_it.dcand, g_it.dflag);
     CK(cudaGetLastError());
     k_cand_publish<<<1, 256, 0, st>>>(g_it.dcand, g_it.dflag, g_it.hcandd, g_it.hflagd);
     CK(cudaGetLastError());
@@ -4048,9 +4076,13 @@ extern "C"
         }
         if (eos)
         {
-          CK(cudaMemsetAsync(g_eos.dlist, 0, sizeof(int), st));
-          k_eos<<<nblocks(nt, 256), 256, 0, st>>>(nt, d.out, f.u, g_eos.dmu, g_eos.p, f.por2, g_eos.dlist);
-          CK(cudaMemcpyAsync(g_eos.hlist, g_eos.dlist, (size_t)(1 + EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost, st));
+          CK(cudaMemsetAsync(g_eos.dlist, 0, EOSHEAD * sizeof(int), st));
+          k_eos<<<nblocks(nt, 256), 256, 0, st>>>(nt, d.out, f.u, g_eos.dmu, g_eos.p, f.por2, g_eos.dtemp, g_eos.dlist);
+          CK(cudaMemcpyAsync(g_eos.hlist, g_eos.dlist, (size_t)(EOSHEAD + EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost, st));
+          CK(cudaEventRecord(g_eos.ev, st));
+          CK(cudaStreamWaitEvent(g_eos.st, g_eos.ev, 0));
+          CK(cudaMemcpyAsync(g_eos.hback, f.por2, (size_t)n * 8, cudaMemcpyDeviceToHost, g_eos.st));
+          CK(cudaMemcpyAsync(g_eos.hback + n, g_eos.dtemp, (size_t)n * 8, cudaMemcpyDeviceToHost, g_eos.st));
         }
         else H2S(f.por2, o_por2, (size_t)n * 8);
         const double *dx_ = f.x, *dy_ = f.y, *dz_ = f.z, *dam_ = f.am;
@@ -4265,6 +4297,13 @@ extern "C"
         if (!g_it.evF) CK(cudaEventCreateWithFlags(&g_it.evF, cudaEventDisableTiming));
         CK(cudaEventRecord(g_it.evF, g_dev[0].st));
       }
+      if (eos)
+      {
+        // the pressures and the temperatures to the arrays of the CPU
+        CK(cudaStreamSynchronize(g_eos.st));
+        int chk = g_it.check ? 1 : 0;
+        if (g_eos.hlist[1] == 0) (*g_eos.get)(g_eos.hback, g_eos.hback + n, g_eos.hlist, g_eos.hlist + EOSHEAD, &chk);
+      }
       // The work the caller has for its CPUs while the devices are busy with phase B (work: a function or NULL).  It must read what the caller keeps
       // in its arrays and write nothing that this call writes (mvx.. udot, uijmax, divv) or reads from the CPU's arrays after this point.
       if (work && *work) (*work)();
@@ -4469,14 +4508,15 @@ extern "C"
     g_it.ginv_valid = true;
   }
 
-  // on=1: the next forces make the pressure on the device if they can (see EosState).  mu: the mean molecular weights; c: the constants in the order of EosPar; need, few: see EosState
-  void gpu_sph_eos_(int *on, double *mu, double *c, void (**need)(void), void (**few)(int *, int *, double *))
+  // on=1: the next forces make the pressure on the device if they can (see EosState).  mu: the mean molecular weights; c: the constants in the order of EosPar; need, few, get: see EosState
+  void gpu_sph_eos_(int *on, double *mu, double *c, void (**need)(void), void (**few)(int *, int *, double *), void (**get)(double *, double *, int *, int *, int *))
   {
     g_eos.on = *on != 0;
     g_eos.mu = mu;
     memcpy(&g_eos.p, c, sizeof(EosPar));
     g_eos.need = *need;
     g_eos.few = *few;
+    g_eos.get = *get;
   }
 
   // nrelax=1: the drag of relax.f (on=0: none)
