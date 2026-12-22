@@ -61,6 +61,9 @@ something changed.  These tell you whether the answer is right.
    * - ``guard_periodic``
      - A periodic box too small for the kernel (2h beyond half a period) stops
        the run with a message rather than missing neighbours.
+   * - ``notfinite``
+     - A NaN or an infinity in the state stops the run at once, with a message
+       and an error code, before any file is written.
    * - ``hdf5_dump``
      - With ``nhdf5=1`` the ``out*.h5`` snapshots hold exactly the numbers of
        the ``out*.sph`` ones, bit for bit, in every column and every entry of
