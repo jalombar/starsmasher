@@ -191,6 +191,11 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
+      subroutine gpu_sph_int_drag(on,ospin,tdrag)
+      integer on
+      real*8 ospin,tdrag
+      end
+
       subroutine gpu_sph_int_drop
       return
       end
