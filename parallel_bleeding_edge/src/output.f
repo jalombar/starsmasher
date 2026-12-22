@@ -361,7 +361,7 @@ c     (which calls this routine itself when advance has not).  They are the same
       real*8 bsm(5),bmm(20)
       double precision mynneavr,mynnesig
       double precision myeint,mystot,myekin
-      real*8 rhocgs, ucgs, temperature, ugas
+      real*8 rhocgs, ucgs, temperature, ugas, runit3
       real*8 xi,yi,zi
 
       xmin=0.d0
@@ -492,6 +492,8 @@ c     get min/max values of various quantities:
       nown=n_upper-n_lower+1
       nb=nblk(nown,redblock_fine)
       call reserve_rpart(25,nb)
+c     (a power with a real exponent is a call of the library: once and not for each particle)
+      runit3=runit**3.d0
 c     the equation of state inversion costs more in some blocks than in others (the core, the envelope): blocks are handed out
 c     dynamically; each block has its own partial sum, so the bits do not depend on who does it
 !$omp parallel do schedule(dynamic,4) private(ib,i,bsm,bmm,pressi,rhocgs,ucgs,temperature,ugas,v2i)
@@ -572,7 +574,7 @@ c     p=(gam-1)*rho*u=a*rho^gam, so u=a*rho^(gam-1)/(gam-1)
             else if(nintvar.eq.3) then
 c     ln A is stored, so the internal energy has to come back through the
 c     temperature before it can be added to the energy budget.
-               rhocgs=rho(i)*munit/runit**3.d0
+               rhocgs=rho(i)*munit/runit3
                call getT_from_lna(u(i),rhocgs,meanmolecular(i),-1.d0,
      $              temperature)
                ucgs=1.5d0*boltz*temperature/meanmolecular(i)
@@ -583,7 +585,7 @@ c     temperature before it can be added to the energy budget.
                ucgs=u(i)*gravconst*munit/runit
             endif
             if(neos.eq.1) then
-               rhocgs=rho(i)*munit/runit**3.d0
+               rhocgs=rho(i)*munit/runit3
 c     pressure_one found this temperature from these u, rho and mean molecular weight when pressure was called
 c     (same arguments of gettemperature): then it is not found again
                if(nintvar.eq.tmemo_nv .and. tmemo_u(i).eq.u(i) .and.

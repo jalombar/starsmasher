@@ -334,21 +334,59 @@ contains
 !     GPU leaves to the CPUs (some tens among hundreds of thousands), for which making the tree costs more than all the rest of their solve.  id(1:np) are the particles (at most hg_fewmax)
 !     and r2(1:np) the squared radii; the candidates of id(p) are few%idx(few%first(p)+1:few%first(p+1)), in the order of the index: every particle at a squared distance, found as
 !     hg_dist2 finds it, not above few%cov2(p)=r2(p).  Each thread reads a share of the particles, in the order of the index, so the lists do not depend on their number.
+!
+!     Nearly all the particles are far from all of the few.  A coarse grid over the box that holds the np spheres says it at once: near(:,ix,iy,iz) has a bit for each of the np
+!     particles, set if the box of its sphere touches the cell, and a particle takes its distances only from those of its cell.  The cell of a coordinate, hg_few_cell, never
+!     decreases when the coordinate increases, whatever the rounding, so a particle between the two ends of a box is in a cell between the cells of the two ends, which all have the
+!     bit: none is missed.  The cells 0 and fg+2 are for what is outside and have no bits.
   subroutine hg_few_scan(few, np, id, r2, n, x, y, z)
 !$  use omp_lib
     type(hgfew), intent(inout) :: few
     integer, intent(in) :: np, id(np), n
     real(dp), intent(in) :: r2(np), x(*), y(*), z(*)
+!   the cells of the grid in each direction
+    integer, parameter :: fg = 24
     integer, parameter :: blk = 1024
     integer, allocatable :: cnt(:,:), hp(:), hj(:), tp(:), at(:)
-    integer :: nt, it, p, j0, j1, nh, k, m, b, b0, b1, nb
-    real(dp) :: dx, dy, dz
+    integer :: nt, it, p, j0, j1, nh, k, m, b, b0, b1, nb, a, l
+    integer(8) :: near(2, 0:fg + 2, 0:fg + 2, 0:fg + 2), bit
+    integer :: lo(3), hi(3), ix(blk), iy(blk), iz(blk)
+    real(dp) :: o(3), e(3), f(3), c(3, np), r(np), rr(np), dx, dy, dz
     few%np = np
     if (.not. allocated(few%id)) allocate(few%id(hg_fewmax), few%cov2(hg_fewmax), few%first(hg_fewmax + 1))
     few%id(1:np) = id(1:np)
     few%cov2(1:np) = r2(1:np)
     nb = (n + blk - 1)/blk
-!$omp parallel default(shared) private(it, p, j0, j1, nh, k, m, b, b0, b1, dx, dy, dz, hp, hj, tp, at)
+!   the boxes of the spheres (a little larger, for the rounding of the distances), the box of them all and the cells they touch
+    do p = 1, np
+       c(1, p) = x(id(p))
+       c(2, p) = y(id(p))
+       c(3, p) = z(id(p))
+       rr(p) = r2(p)
+       r(p) = sqrt(r2(p))*(1.d0 + 1.d-9) + 1.d-9*maxval(abs(c(:, p))) + tiny(1.d0)
+    enddo
+    near = 0_8
+    do a = 1, 3
+       o(a) = minval(c(a, 1:np) - r(1:np))
+       e(a) = maxval(c(a, 1:np) + r(1:np))
+       f(a) = fg/(e(a) - o(a))
+    enddo
+    do p = 1, np
+       do a = 1, 3
+          lo(a) = hg_few_cell(c(a, p) - r(p), o(a), f(a))
+          hi(a) = min(hg_few_cell(c(a, p) + r(p), o(a), f(a)), fg + 1)
+       enddo
+       a = (p + 63)/64
+       bit = ibset(0_8, p - 1 - 64*(a - 1))
+       do nh = lo(3), hi(3)
+          do m = lo(2), hi(2)
+             do l = lo(1), hi(1)
+                near(a, l, m, nh) = ior(near(a, l, m, nh), bit)
+             enddo
+          enddo
+       enddo
+    enddo
+!$omp parallel default(shared) private(it, p, j0, j1, nh, k, m, b, b0, b1, l, a, bit, ix, iy, iz, dx, dy, dz, hp, hj, tp, at)
     it = 0
 !$  it = omp_get_thread_num()
 !$omp single
@@ -364,27 +402,38 @@ contains
     do b = b0, b1
        j0 = (b - 1)*blk + 1
        j1 = min(b*blk, n)
-       do p = 1, np
-          nh = hg_few_count(j0, j1, x, y, z, x(id(p)), y(id(p)), z(id(p)), r2(p))
-          if (nh == 0) cycle
-          if (m + nh > size(hp)) then
-             allocate(tp(2*(m + nh)))
+!$omp simd
+       do k = j0, j1
+          ix(k - j0 + 1) = int(min(max((x(k) - o(1))*f(1) + 1.d0, 0.d0), fg + 2.d0))
+          iy(k - j0 + 1) = int(min(max((y(k) - o(2))*f(2) + 1.d0, 0.d0), fg + 2.d0))
+          iz(k - j0 + 1) = int(min(max((z(k) - o(3))*f(3) + 1.d0, 0.d0), fg + 2.d0))
+       enddo
+       do k = j0, j1
+          l = k - j0 + 1
+          if (ior(near(1, ix(l), iy(l), iz(l)), near(2, ix(l), iy(l), iz(l))) == 0_8) cycle
+          if (m + np > size(hp)) then
+             allocate(tp(2*(m + np)))
              tp(1:m) = hp(1:m)
              call move_alloc(tp, hp)
-             allocate(tp(2*(m + nh)))
+             allocate(tp(2*(m + np)))
              tp(1:m) = hj(1:m)
              call move_alloc(tp, hj)
           endif
-          do k = j0, j1
-             dx = x(k) - x(id(p))
-             dy = y(k) - y(id(p))
-             dz = z(k) - z(id(p))
-             if (dx*dx + dy*dy + dz*dz <= r2(p)) then
-                m = m + 1
-                hp(m) = p
-                hj(m) = k
-                at(p) = at(p) + 1
-             endif
+          do a = 1, 2
+             bit = near(a, ix(l), iy(l), iz(l))
+             do while (bit /= 0_8)
+                p = trailz(bit) + 1 + 64*(a - 1)
+                bit = iand(bit, bit - 1_8)
+                dx = x(k) - c(1, p)
+                dy = y(k) - c(2, p)
+                dz = z(k) - c(3, p)
+                if (dx*dx + dy*dy + dz*dz <= rr(p)) then
+                   m = m + 1
+                   hp(m) = p
+                   hj(m) = k
+                   at(p) = at(p) + 1
+                endif
+             enddo
           enddo
        enddo
     enddo
@@ -417,21 +466,11 @@ contains
     deallocate(cnt)
   end subroutine hg_few_scan
 
-  integer function hg_few_count(j0, j1, x, y, z, xi, yi, zi, r2)
-    integer, intent(in) :: j0, j1
-    real(dp), intent(in) :: x(*), y(*), z(*), xi, yi, zi, r2
-    integer :: k, c
-    real(dp) :: dx, dy, dz
-    c = 0
-!$omp simd private(dx, dy, dz) reduction(+:c)
-    do k = j0, j1
-       dx = x(k) - xi
-       dy = y(k) - yi
-       dz = z(k) - zi
-       if (dx*dx + dy*dy + dz*dz <= r2) c = c + 1
-    enddo
-    hg_few_count = c
-  end function hg_few_count
+!     the cell of the coordinate v, for the box that starts at o with f cells for each unit of length (the loop over the particles has the same expression)
+  integer function hg_few_cell(v, o, f)
+    real(dp), intent(in) :: v, o, f
+    hg_few_cell = int(max((v - o)*f + 1.d0, 0.d0))
+  end function hg_few_cell
 
 !     The place of particle i in the set, 0 if it is not there
   integer function hg_few_find(few, i)
