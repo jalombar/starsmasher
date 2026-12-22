@@ -24,7 +24,7 @@ c=======================================================================
       common/uijmax/ uijmax
       real*8 dwijin,pijin,sxijin,syijin,szijin,divin, diwkin
       real*8 sxijingc,syijingc,szijingc
-      logical switchedav,gdone,fuseacc
+      logical switchedav,gdone,fuseacc,zlate
       double precision divv(nmax)
       common/commdivv/divv
       integer mylength, mygravlength
@@ -109,15 +109,15 @@ c     and nothing needs the hydrodynamic part alone (cooling)
      $        write(69,*)'vdots: during relaxation alpha,beta=',alpha,beta
       endif
 
-c  initialize dv/dt before accumulating:
+c  initialize dv/dt before accumulating (not when the pair sums are to
+c  be made on the GPU for every particle, one rank and shared steps:
+c  they are written over whole then, and cleared below if the GPU did not
+c  make them after all)
+      zlate=iand(ngpusph,2).ne.0 .and. nprocs.eq.1 .and. nblock.eq.0
+      if(.not.zlate) call uvzero(n,myvxdot,myvydot,myvzdot,myvxdotgc,
+     $     myvydotgc,myvzdotgc)
 !$omp parallel do schedule(static) private(i)
       do i=1,n
-         myvxdot(i)=0.d0
-         myvydot(i)=0.d0
-         myvzdot(i)=0.d0
-         myVXDOTgc(I)=0.d0
-         myVYDOTgc(I)=0.d0
-         myVZDOTgc(I)=0.d0
 c     block steps: an inactive particle keeps its uijmax (tstep uses it)
          if(actblk(i)) uijmax(i)=0.d0
          udot(i)=0.d0
@@ -149,6 +149,8 @@ c     arrays (and with ngpusphcheck=2 runs uvpairs too, to compare)
       if(iand(ngpusph,2).ne.0)
      $     call gpusph_forces(nloop,alpha1,beta1,myvxdot,myvydot,
      $     myvzdot,myvxdotgc,myvydotgc,myvzdotgc,gdone)
+      if(.not.gdone .and. zlate) call uvzero(n,myvxdot,myvydot,myvzdot,
+     $     myvxdotgc,myvydotgc,myvzdotgc)
       if(.not.gdone) call uvpairs(nloop,alpha1,beta1,myvxdot,myvydot,
      $     myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
 c      write(6,'(a)')'hydrompi'
@@ -896,5 +898,22 @@ c     the terms on the neighbours added to the accelerations in the order of the
 !     only the master thread may call MPI (MPI_THREAD_FUNNELED), so a thread that cannot go on says so
       if(pb_fail.ne.0) call mpi_abort(mpi_comm_world,1,ierr)
       call pb_merge(mvx,mvy,mvz,mgx,mgy,mgz)
+      return
+      end
+
+c     the sums of the pairs are cleared (uvdots)
+      subroutine uvzero(m,ax,ay,az,bx,by,bz)
+      implicit none
+      integer m,i
+      real*8 ax(m),ay(m),az(m),bx(m),by(m),bz(m)
+!$omp parallel do schedule(static) private(i)
+      do i=1,m
+         ax(i)=0.d0
+         ay(i)=0.d0
+         az(i)=0.d0
+         bx(i)=0.d0
+         by(i)=0.d0
+         bz(i)=0.d0
+      enddo
       return
       end
