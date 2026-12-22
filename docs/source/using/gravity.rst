@@ -137,6 +137,12 @@ smoothing lengths (see :doc:`gpu_sph`); when the lengths are final the CPUs add 
 and the largest one of each node.  When the pressure is made on the GPU too (one GPU, ``ngpusph = 7``) the CPUs make only the nodes and the order of the particles in that time, and the rest when the GPU has the pair sums of
 the forces to do.  The bits are those of ``ngravoverlap = 0``.
 
+With one GPU and few threads the smoothing lengths can be ready before the nodes of the tree are.  The CPUs look for them between one
+subtree and the next: if they have arrived, the CPUs first give the GPU the forces and then make the subtrees that are left.  The tree
+is the same (``SPHGPU_TREESPLIT``, a test of the code, makes this happen never, 0, or always, 1).  With 8 threads the pericentre of the
+collision of two Suns goes from 13.4 to 12.1 ms (-9%) on an L40S, the star of 499860 particles
+from 26.1 to 22.7 ms (-13%); on an H100 the change is within the noise of the runs (1 to 2%).
+
 As the tree on the CPUs, the tree on the GPUs does not conserve the momentum and the
 angular momentum exactly, and conserves the energy as well as the direct sum does.  Use
 one process with the OpenMP build: every process builds the whole tree, so one process
