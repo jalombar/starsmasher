@@ -18,7 +18,7 @@
 //
 // The particles are done in chunks (SPHGPU_CHUNK, 131072 by default): while the kernel of a chunk runs, the results of the chunk before
 // are copied to the CPU, the lists one after the other into list(), and spread over the arrays of the CPU.  With one device that keeps the lists
-// (ngpusph=7) and up to 8 chunks the copies are queued behind the kernels instead, in the order of the particles and only what the CPU reads
+// (ngpusph=7) the copies are queued behind the kernels instead, in the order of the particles and only what the CPU reads
 // (drain_fast), and the CPU does its own work (the tree of the gravity, the velocities for the forces) while they run.
 //
 // The smoothing length.  The thread then solves the smoothing length of its particle with the candidates in its hands: the same
@@ -510,6 +510,21 @@ __device__ __forceinline__ int sort_entries(double *cd, double *tmp, int np, int
 // comparison, made by the integer unit (the double precision unit of most GPUs does a fraction of an operation of the others a cycle)
 __device__ __forceinline__ bool dlt(double a, double b) { return __double_as_longlong(a) < __double_as_longlong(b); }
 __device__ __forceinline__ bool dle(double a, double b) { return __double_as_longlong(a) <= __double_as_longlong(b); }
+// (the same for a != 0, and for a < 0: a is any number but a NaN)
+__device__ __forceinline__ bool dnonzero(double a) { return (__double_as_longlong(a) << 1) != 0; }
+__device__ __forceinline__ bool dnegative(double a) { return __double_as_longlong(a) < 0 && dnonzero(a); }
+// a number that is in the order of a, with the zero of either sign (a negative number has the bits of its size in the other order)
+__device__ __forceinline__ long long dorder(double a) { const long long b = __double_as_longlong(a); return b ^ ((b >> 63) & 0x7fffffffffffffffLL); }
+// The integer part of a table position x, 0 <= x < TABMAX, and x less its integer part: (int)x and x - (double)(int)x.  The two conversions are made on the bits, because the unit of the
+// double precision makes them: the integer part of such a number is in the high word.
+constexpr int TABMAX = 1 << 20;
+__device__ __forceinline__ int tab_place(double x, double &fq)
+{
+  const int hi = __double2hiint(x), e = (hi >> 20) - 1023;       // 2^e <= x < 2^(e+1), or e < 0
+  const int it = e < 0 ? 0 : ((hi & 0xfffff) | 0x100000) >> (20 - e);
+  fq = x - (e < 0 ? 0.0 : __hiloint2double(hi & ~(0xfffff >> e), 0));
+  return it;
+}
 
 // the test in double precision of the entries in src (element k at [k*sst]), in order: the place read from each, the squared distance of the CPU, the candidates
 // kept in the order they are in, in ck and cd (element k at [k*st]).  The index written never passes the index read, so src may be cd itself (with sst = st).
@@ -703,8 +718,8 @@ __device__ bool bfun(const View &V, double xi, double yi, double zi, Cand &C, do
     {
       double xq = ctoh2 * d2;
       xq = dlt(xq, V.c4) ? xq : V.c4;
-      const int it = (int)xq;
-      const double fq = xq - (double)it;
+      double fq;
+      const int it = tab_place(xq, fq);
       const double2 g0 = V.gd[it], g1 = V.gd[it + 1];
       wn = wn + (g0.x + fq * (g1.x - g0.x));
       om0 = om0 - (g0.y + fq * (g1.y - g0.y));
@@ -907,8 +922,8 @@ __device__ __forceinline__ void finish_particle(const View &V, Cand &C, bool ok,
       {
         double xq = ctoh2 * r2p;
         xq = dlt(xq, V.c4) ? xq : V.c4;
-        const int it = (int)xq;
-        const double fq = xq - (double)it;
+        double fq;
+        const int it = tab_place(xq, fq);
         const D4 w0 = V.wdp[it], w1 = V.wdp[it + 1];
         rho = rho + V.am[ck[(a)] >> 1] * (w0.x + fq * (w1.x - w0.x));
       }
@@ -934,8 +949,8 @@ __device__ __forceinline__ void finish_particle(const View &V, Cand &C, bool ok,
       const double amj = V.am[jj];
       const double xqr = ctoh2 * r2p;
       const double xq = dlt(xqr, V.c4) ? xqr : V.c4;
-      const int it = (int)xq;
-      const double fq = xq - (double)it;
+      double fq;
+      const int it = tab_place(xq, fq);
       const D4 w0 = V.wdp[it], w1 = V.wdp[it + 1];
       if (dlt(r2p, 4.0 * h2))
       {
@@ -953,8 +968,7 @@ __device__ __forceinline__ void finish_particle(const View &V, Cand &C, bool ok,
           if (!(samet && dle(xqr, V.c4)))
           {
             const double xqt = ctoh2t * r2p;
-            itt = (int)xqt;
-            fqt = xqt - (double)itt;
+            itt = tab_place(xqt, fqt);
           }
           const double2 g0 = V.gd[itt], g1 = V.gd[itt + 1];
           wn = wn + (g0.x + fqt * (g1.x - g0.x));
@@ -1061,8 +1075,8 @@ __device__ __forceinline__ bool coop_run(const View &V, int lane, int s, const D
       {
         double xq = ctoh2 * d2;
         xq = dlt(xq, V.c4) ? xq : V.c4;
-        const int it = (int)xq;
-        const double fq = xq - (double)it;
+        double fq;
+        const int it = tab_place(xq, fq);
         const double2 g0 = V.gd[it], g1 = V.gd[it + 1];
         a = g0.x + fq * (g1.x - g0.x);
         b = g0.y + fq * (g1.y - g0.y);
@@ -1978,6 +1992,7 @@ struct FView
   const int *list;
   const int *act;
   const int *tp, *tiw;             // the particle (from 1) and its place in the work of the rank (from 1), for all targets
+  int contig, p0;                  // contig=1: the target t (from 0) is the particle p0+t (from 1), and its place in the work is t+1 (tp and tiw hold the same)
   const int *eoff;                 // where the entries of the targets of this device start (nts+1 of them)
   const double *dw, *dg;
   const float *dwf, *dgf;          // the same tables in single precision (ngpusphprec=1)
@@ -2064,15 +2079,15 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
     {
       const int j = V.list[fo + k] - 1;
       const D4 vj = V.vel[j];
-      if (vj.w != 0.0)
+      if (dnonzero(vj.w))
       {
         const D4 pj = V.pos[j];
         const double dx = pp.x - pj.x, dy = pp.y - pj.y, dz = pp.z - pj.z;
         const double r2 = (dx * dx + dy * dy) + dz * dz;
         double xq = ctoh2 * r2;
-        xq = xq < P.c4 ? xq : P.c4;
-        const int it = (int)xq;
-        const double fq = xq - (double)it;
+        xq = dlt(xq, P.c4) ? xq : P.c4;
+        double fq;
+        const int it = tab_place(xq, fq);
         const double dwi = V.dw[it] + fq * (V.dw[it + 1] - V.dw[it]);
         const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
         const double cxi = dz * dvy - dy * dvz;
@@ -2097,20 +2112,21 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
   const double ci = sqrt(ci2);
   // uvchunk
   const double hpt = hpi - P.hfloor;
-  const double h2t = hpt * hpt;
+  const double h2t = hpt * hpt, h2t4 = 4.0 * h2t;
   const double invh = 1.0 / hpi, invh2 = 1.0 / h2, invh2t = 1.0 / h2t, invh5 = 1.0 / h5;
   const bool gasp = pv.w != 0.0;
   // the factor of the viscosity that depends on the particle only: the expression of uvchunk, made once here and not for each entry that has divin < 0 (the same operations on the
   // same numbers, so the same bits)
   const double fi = fabs(dvv) / ((fabs(dvv) + abscurl) + (0.00001 * ci) * invh);
-  double gx = 0.0, gy = 0.0, gz = 0.0, ggx = 0.0, ggy = 0.0, ggz = 0.0, ud = 0.0, um = 0.0;
+  double gx = 0.0, gy = 0.0, gz = 0.0, ggx = 0.0, ggy = 0.0, ggz = 0.0, ud = 0.0, um = 0.0, pmax = 0.0;
+  bool some = false;
   for (int k = 0; k < nn; k++)
   {
     const int j = V.list[fo + k] - 1;
     const D4 vj = V.vel[j];
     int keyv = j;
     double csij = 0.0, csijgc = 0.0;
-    bool term = gasp && vj.w != 0.0;
+    bool term = gasp && dnonzero(vj.w);
     if (P.blocks)
     {
       const bool actj = V.act[j] != 0;
@@ -2124,29 +2140,29 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
       const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
       const double r2 = (dx * dx + dy * dy) + dz * dz;
       const double q4 = r2 * invh2;
-      const double xq = P.ctab * (q4 < 4.0 ? q4 : 4.0);
-      const int it = (int)xq;
-      const double fq = xq - (double)it;
+      const double xq = P.ctab * (dlt(q4, 4.0) ? q4 : 4.0);
+      double fq;
+      const int it = tab_place(xq, fq);
       double diwkin = 0.0;
-      if (r2 < 4.0 * h2t)
+      if (dlt(r2, h2t4))
       {
         const double xqt = (P.ctab * r2) * invh2t;
-        const int itt = (int)xqt;
-        const double fqt = xqt - (double)itt;
+        double fqt;
+        const int itt = tab_place(xqt, fqt);
         diwkin = (V.dg[itt] + fqt * (V.dg[itt + 1] - V.dg[itt])) * invh2t;
       }
       const double dwijin = (V.dw[it] + fq * (V.dw[it + 1] - V.dw[it])) * invh5;
       const double divin = (dx * dvx + dy * dvy) + dz * dvz;
       double pijin = 0.0;
-      if (divin < 0.0)
+      if (dnegative(divin))
       {
         double udbij = 0.0;
-        if (r2 > 0.0)
+        if (dnonzero(r2))
         {
           if (P.nav3) udbij = divin / (ci * sqrt(r2)) * fi;
           else udbij = (hpi * divin) / (ci * r2) * fi;
         }
-        if (fabs(udbij) > 1.0e8) atomicAdd(V.nlarge, 1);
+        if (dlt(1.0e8, fabs(udbij))) atomicAdd(V.nlarge, 1);
         pijin = (por2i * (P.alpha1 + P.beta1 * udbij)) * udbij;
       }
       const double invbonnet = 1.0 / (om0i * pj.w);
@@ -2157,8 +2173,9 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
       else if (P.udotother) ud = ud + ((pj.w * pijin) * dwijin) * divin;
       if (actp)
       {
-        const double uv = (por2i + 0.5 * pijin) * rhoi;
-        um = um > uv ? um : uv;
+        // (the largest (por2i + 0.5 * pijin) * rhoi of the pairs is the one of the largest pijin: a sum and a product that are rounded keep the order)
+        if (!some || dorder(pijin) > dorder(pmax)) pmax = pijin;
+        some = true;
       }
       if (P.ngr) csijgc = csijgc - ((0.5 * diwkin) * psii) * invbonnet;
       const double sx = csij * dx, sy = csij * dy, sz = csij * dz;
@@ -2186,6 +2203,11 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
         V.val[e0 + k] = e0 + k;
       }
     }
+  }
+  if (some)
+  {
+    const double uv = (por2i + 0.5 * pmax) * rhoi;
+    um = um > uv ? um : uv;
   }
   const size_t n = (size_t)V.n;
   V.acc[0 * n + p] = gx;
@@ -2255,8 +2277,8 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair_mix(FView V)
         const double r2 = (dx * dx + dy * dy) + dz * dz;
         double xq = ctoh2 * r2;
         xq = xq < P.c4 ? xq : P.c4;
-        const int it = (int)xq;
-        const double fq = xq - (double)it;
+        double fq;
+        const int it = tab_place(xq, fq);
         const double dwi = V.dw[it] + fq * (V.dw[it + 1] - V.dw[it]);
         const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
         const double cxi = dz * dvy - dy * dvz;
@@ -2449,11 +2471,17 @@ __device__ __forceinline__ int lower_key(const int *key, int m, int q)
 // particle i, then the place in its list), added chunk by chunk to the gather sum that is in acc
 __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fscat(FView V)
 {
-  const int q = V.q0 + blockIdx.x * FTHR + threadIdx.x;
+  // where the entries of the particles of the block start: those of the first and the one after the last are looked for in all of them, the rest between the two
+  __shared__ int first[FTHR + 1];
+  const int qb = V.q0 + blockIdx.x * FTHR, q = qb + threadIdx.x;
+  if (threadIdx.x == 0) first[0] = lower_key(V.skey, V.nent, qb);
+  if (threadIdx.x == 1) first[FTHR] = lower_key(V.skey, V.nent, qb + FTHR);
+  __syncthreads();
+  if (threadIdx.x > 0) first[threadIdx.x] = first[0] + lower_key(V.skey + first[0], first[FTHR] - first[0], q);
+  __syncthreads();
   if (q >= V.q1) return;
-  const int lo = lower_key(V.skey, V.nent, q);
-  if (lo >= V.nent || V.skey[lo] != q) return;
-  const int hi = lower_key(V.skey, V.nent, q + 1);
+  const int lo = first[threadIdx.x], hi = first[threadIdx.x + 1];
+  if (lo >= hi) return;
   const size_t n = (size_t)V.n;
   double tot[6];
   for (int a = 0; a < 6; a++) tot[a] = V.acc[a * n + q];
@@ -2475,14 +2503,14 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fscat(FView V)
       e = v;
       t = V.et[e];
     }
-    const int ch = (V.tiw[t] - 1) / PBCHUNK;
+    const int ch = (V.contig ? t : V.tiw[t] - 1) / PBCHUNK;
     if (ch != chunk)
     {
       if (chunk >= 0) for (int a = 0; a < 6; a++) tot[a] = tot[a] + b[a];
       for (int a = 0; a < 6; a++) b[a] = 0.0;
       chunk = ch;
     }
-    const int p = V.tp[t] - 1;
+    const int p = (V.contig ? V.p0 + t : V.tp[t]) - 1;
     const D4 pp = V.pos[p];
     const double dx = pp.x - pq.x, dy = pp.y - pq.y, dz = pp.z - pq.z;
     const double2 c = V.c[e];
@@ -3048,6 +3076,8 @@ struct IntState
   double early_dt = 0;
   const double *gout = 0;              // the gravity of this step on the device (4 doubles for each particle in the order of the tree), or 0
   double *dbdt = 0, *dcand = 0, *hcand = 0, *hcandd = 0;
+  float *dfw = 0;                      // the five numbers in single precision, and their minima (k_cand_first)
+  unsigned *dfmin = 0;
   double *ddt = 0;                     // on the device: the step it made of the candidates (also in hcand[12*NCAND])
   bool dtdev = true;                   // not SPHGPU_NODTDEV: the device goes on with it before the CPU has seen the candidates
   bool dt_trust = false;               // the last step made so was the CPU's: the next call may be queued without waiting
@@ -3263,13 +3293,58 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
 // device is at most 6e-15 above the smallest value on the device, far inside the 1e-12.  If the candidates do not fit (NCAND), or a value is not a positive finite number below the
 // 1e30 that tstep starts from, or a particle has u=0 (the limits of point particles, which this does not make), the device does not go on from the candidates.
 // The same is done with each of the four limits (NLIM: bdt and the four), whose minima tstep writes to the log with the particles that have them: it need not look for any of them again.
+// Before that, k_cand_first makes the same five numbers in single precision, where the device is many times faster, and their minima.  A particle that is more than 1e-3 above all five cannot be
+// within 1e-12 of any minimum (the numbers in single precision are off by about 1e-6), and k_cand_min leaves it.  A particle with a number that is not an ordinary one (0, infinite, not a number, or
+// outside 1e-30..1e30: the four limits are taken without their Courant numbers) is never left, and does not count for the minima.
+struct CandF { float w[NLIM]; bool ok; };
+__device__ CandF cand_float(double hp, double vx, double vy, double vz, double ax, double ay, double az, double ud, double u, double uij, float i1, float i2, float i3, float i4)
+{
+  const float x = (float)vx, y = (float)vy, z = (float)vz, fx = (float)ax, fy = (float)ay, fz = (float)az, h = (float)hp, uj = (float)uij;
+  const float v2 = (x * x + y * y + z * z) * 0.0625f, a2 = fx * fx + fy * fy + fz * fz, sa = sqrtf(a2);
+  CandF c;
+  c.w[1] = h / sqrtf(uj > v2 ? uj : v2);
+  c.w[2] = sqrtf(h) / sqrtf(sa);
+  c.w[3] = (float)u / fabsf((float)ud);
+  c.w[4] = sqrtf(uj) / sa;
+  c.w[0] = 1.0f / (i1 / c.w[1] + i2 / c.w[2] + i3 / c.w[3] + i4 / c.w[4]);
+  c.ok = a2 > 1.0e-30f && a2 < 1.0e30f && v2 < 1.0e30f;
+  for (int q = 0; q < NLIM; q++) c.ok = c.ok && c.w[q] > 1.0e-30f && c.w[q] < 1.0e29f;
+  return c;
+}
+__global__ void k_cand_first(int n, const double *hp, const double *vx, const double *vy, const double *vz, const double *ax, const double *ay, const double *az, const double *ud,
+                             const double *u, const double *uij, float i1, float i2, float i3, float i4, float *fw, size_t cap, unsigned *fmn)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float m[NLIM];
+  for (int q = 0; q < NLIM; q++) m[q] = 1.0e30f;
+  if (i < n)
+  {
+    const CandF c = cand_float(hp[i], vx[i], vy[i], vz[i], ax[i], ay[i], az[i], ud[i], u[i], uij[i], i1, i2, i3, i4);
+    for (int q = 0; q < NLIM; q++)
+    {
+      fw[(size_t)q * cap + i] = c.ok ? c.w[q] : 0.0f;      // (0: it is not left)
+      if (c.ok) m[q] = c.w[q];
+    }
+  }
+  for (int q = 0; q < NLIM; q++)
+  {
+    for (int o = 16; o > 0; o >>= 1) m[q] = fminf(m[q], __shfl_down_sync(0xffffffffu, m[q], o));
+    if ((threadIdx.x & 31) == 0) atomicMin(fmn + q, __float_as_uint(m[q]));      // (positive numbers: their bits are in the same order)
+  }
+}
 __global__ void k_cand_min(int n, const double *hp, const double *vx, const double *vy, const double *vz, const double *ax, const double *ay, const double *az, const double *ud,
-                           const double *u, const double *uij, double c1, double c2, double c3, double c4, double *val, size_t cap, unsigned long long *mn, int *flags)
+                           const double *u, const double *uij, double c1, double c2, double c3, double c4, const float *fw, const unsigned *fmn, double *val, size_t cap, unsigned long long *mn,
+                           int *flags)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const unsigned long long inf = 0x7FF0000000000000ULL;
   unsigned long long m[NLIM] = {inf, inf, inf, inf, inf};
-  if (i < n)
+  bool left = i < n;
+  for (int q = 0; q < NLIM && left; q++)
+    if (fw[(size_t)q * cap + i] <= __uint_as_float(fmn[q]) * 1.001f) left = false;
+  if (left)
+    for (int q = 0; q < NLIM; q++) val[(size_t)q * cap + i] = 0.0;      // (k_cand_collect takes no value of 0)
+  if (i < n && !left)
   {
     double r = 1.0e30, w[NLIM] = {0.0, 0.0, 0.0, 0.0, 0.0};
     if (u[i] != 0.0)
@@ -3384,6 +3459,8 @@ void int_reserve(size_t n)
   if (!g_it.evF) CK(cudaEventCreateWithFlags(&g_it.evF, cudaEventDisableTiming));
   if (!g_it.evC) CK(cudaEventCreateWithFlags(&g_it.evC, cudaEventDisableTiming));
   dfree(g_it.dbdt); dmalloc(g_it.dbdt, NLIM * cap);
+  dfree(g_it.dfw); dmalloc(g_it.dfw, NLIM * cap);
+  if (!g_it.dfmin) dmalloc(g_it.dfmin, NLIM);
   if (!g_it.dcand) dmalloc(g_it.dcand, 12 * NCAND);
   if (!g_it.ddt) dmalloc(g_it.ddt, 1);
   if (!g_it.dmin) dmalloc(g_it.dmin, NLIM);
@@ -3629,7 +3706,7 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
   V.P = g_fa.P; V.P.ctab = d.ctab; V.P.c4 = 4.0 * d.ctab;
   V.c = f.c; V.key = f.ka; V.et = f.et; V.val = f.va; V.skey = f.kb; V.sval = f.vb;
   V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge;
-  V.q0 = 0; V.q1 = n;
+  V.q0 = 0; V.q1 = n; V.contig = 1; V.p0 = 1;
   V.vpack = 1; V.kshift = lb;
   V.ahead = 1; V.res = res; V.ecap = (long long)f.ecap; V.ccap = (long long)f.ccap; V.nw = (n + 1 + 31) / 32;
   V.cil = f.fastdp > 0 ? 1 : 0;
@@ -3822,7 +3899,7 @@ void int_launch(double dt, double dthnew, const double *dtp)
   const int vmode = verlet_prep(1, n, nlow, nown, A.skin);
   g_it.vmode = vmode;
   launch_all(1, n, nlow, nup, ph, vmode, A.skin, nown, ch, 0);
-  const bool fastdrain = fast_drain_enabled() && A.skiplist != 0 && nown > 0 && nch <= 8;
+  const bool fastdrain = fast_drain_enabled() && A.skiplist != 0 && nown > 0;
   if (fastdrain) queue_results(d, nown, nlow, nch);
   // the velocities and u for the forces of the next step, packed (see gpu_sph_fearly_), only if the call that collects this one will let them be used
   g_it.fe_pack = false;
@@ -3882,8 +3959,11 @@ void int_early_queue()
     CK(cudaMemsetAsync(g_it.dflag, 0, 4 * sizeof(int), st));
     CK(cudaMemsetAsync(g_it.dmin, 0x7F, NLIM * sizeof(unsigned long long), st));
     // (0x7F7F7F7F7F7F7F7F is a large positive number: every value below 1e30 is smaller as bits)
-    k_cand_min<<<nblocks(n, 256), 256, 0, st>>>(n, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, A.cn[0], A.cn[1], A.cn[2], A.cn[3], g_it.dbdt, g_it.cap, g_it.dmin,
-                                                g_it.dflag);
+    CK(cudaMemsetAsync(g_it.dfmin, 0x7F, NLIM * sizeof(unsigned), st));      // (0x7F7F7F7F is 3.4e38 in single precision)
+    k_cand_first<<<nblocks(n, 256), 256, 0, st>>>(n, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, (float)(1.0 / A.cn[0]), (float)(1.0 / A.cn[1]),
+                                                  (float)(1.0 / A.cn[2]), (float)(1.0 / A.cn[3]), g_it.dfw, g_it.cap, g_it.dfmin);
+    k_cand_min<<<nblocks(n, 256), 256, 0, st>>>(n, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, A.cn[0], A.cn[1], A.cn[2], A.cn[3], g_it.dfw, g_it.dfmin,
+                                                g_it.dbdt, g_it.cap, g_it.dmin, g_it.dflag);
     k_cand_collect<<<nblocks(n, 256), 256, 0, st>>>(n, g_it.dbdt, g_it.cap, g_it.dmin, d.hp, f.vx, f.vy, f.vz, g_it.dax, g_it.day, g_it.daz, g_it.udot, d.u, g_it.uij, g_it.dcand, g_it.dflag);
     CK(cudaGetLastError());
     static long ncall = 0;
@@ -4101,6 +4181,7 @@ extern "C"
     try
     {
       if (!g_ready) throw SphError(3, "gpu_sph_tables_ called before gpu_sph_setup_");
+      if (*ntab >= TABMAX) throw SphError(3, "the tables of the kernel have more entries than tab_place can count");
       const int nt = *ntab + 1;
       std::vector<double2> gd(nt);
       std::vector<D4> wdp(nt);
@@ -4209,8 +4290,7 @@ extern "C"
       // The work the caller has for its CPUs while the kernels run (the kernels are queued and the copies of the data are on their way: the
       // work must read the arrays of the particles only, and write nothing that the kernels or the copies after them read)
       // one device, the lists kept on it: the copies of the results are queued now (see queue_results)
-      // (with more than 8 chunks the kernels end one after the other over many milliseconds, and drain copies and spreads each chunk while the next is computed: that is the better way)
-      const bool fastdrain = fast_drain_enabled() && ndev == 1 && H.skiplist && nown > 0 && keepres && (nown + ch - 1) / ch <= 8;
+      const bool fastdrain = fast_drain_enabled() && ndev == 1 && H.skiplist && nown > 0 && keepres;
       if (fastdrain && !adopt) queue_results(g_dev[0], nown, nlow, (nown + ch - 1) / ch);
       g_rhoh_queued = fastdrain;
       // (the velocities and u for the forces are on the device already, packed, if the call made in advance did that: gpu_sph_fearly_ only says so)
@@ -4619,7 +4699,7 @@ extern "C"
         V.P = P; V.P.ctab = d.ctab; V.P.c4 = 4.0 * d.ctab;
         V.c = f.c; V.key = f.ka; V.et = f.et; V.val = f.va; V.skey = f.kb; V.sval = f.vb;
         V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge;
-        V.q0 = 0; V.q1 = n;
+        V.q0 = 0; V.q1 = n; V.contig = contig ? 1 : 0; V.p0 = p0;
         if (!useb)
         {
           k_ftpar_u<<<nblocks(nts[k], 256), 256, 0, st>>>(nts[k], t0[k], f.tp, f.hp, f.rho, f.om, f.om0, f.psi, f.nn, f.first, f.tpar);
