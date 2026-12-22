@@ -60,6 +60,8 @@ c     derived constants:
 
       call splinesetup
 
+c     (as in the other routines that read a model: its particles are all in n)
+      corepts=0
       if(myrank.eq.0) write (69,*) 'split: reading startfile1 ', trim(startfile1)
 
       open(12,file=startfile1,form='unformatted')
