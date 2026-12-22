@@ -52,9 +52,15 @@ c     myrank=0 needs the rho, divv values to make the output file
          call wall_time(time1)
          write (69,*) 'checkpt: writing local checkpt file at nit=',
      $        nit
-         open(12,file='restartrad.sph',form='unformatted',err=100)
+c     restartrad.sph is written over each time: a run that was stopped
+c     while it wrote (the time limit of a queue, a full disk) was left
+c     with half a file and no other checkpoint.  So the new one is
+c     written beside it and takes its name when it is whole.
+         open(12,file='restartrad.new',form='unformatted',err=100)
          call dump(12)
-         close (12)
+         close (12,err=100)
+         call replacefile('restartrad.new','restartrad.sph',ierr)
+         if(ierr.ne.0) goto 100
          call wall_time(time2)
          seconds = time2-time1
          write (6,*) 'restartrad:',seconds,'s'
@@ -62,7 +68,27 @@ c     myrank=0 needs the rho, divv values to make the output file
 
       return
 c     error condition:
- 100  stop 'checkpt: error opening unit ???'
+ 100  write(0,*) 'checkpt: error while writing restartrad.sph: '//
+     $     'the one written before, if any, is still there'
+      call mpi_abort(mpi_comm_world,1,ierr)
+      end
+********************************************************************
+      subroutine replacefile(old,new,ierr)
+c     gives the file old the name new, in one operation: whoever opens
+c     new finds the file it was before or the whole of the other one.
+c     ierr is not 0 if it could not be done.
+      use iso_c_binding, only: c_char,c_int,c_null_char
+      implicit none
+      character(len=*) old,new
+      integer ierr
+      interface
+         function c_rename(a,b) bind(c,name='rename') result(i)
+         import
+         character(kind=c_char), intent(in) :: a(*),b(*)
+         integer(c_int) :: i
+         end function c_rename
+      end interface
+      ierr=c_rename(trim(old)//c_null_char,trim(new)//c_null_char)
       end
 ********************************************************************
       subroutine dump(iu)
