@@ -74,6 +74,8 @@ module gravtree
   ! the same, of the nodes and the order only (gt_early with half): gt_start makes the rest
   logical, save :: st_half = .false.
   integer, save :: st_half_n = 0
+  ! and with some of the subtrees left to gt_start too: the gpus had finished the smoothing lengths before the cpus the structure
+  logical, save :: st_part = .false.
   ! the host buffers of the visit that gpu_visit_pack filled, for visit_hfill: the second part of the particles (pb(4,:): 2h, negative for a
   ! point particle) and the nodes (nf(8,:): the largest 2h of the node)
   real(c_float), pointer, contiguous, save :: vp_pb(:,:) => null(), vp_nf(:,:) => null()
@@ -132,6 +134,10 @@ module gravtree
        import :: c_int
        integer(c_int), intent(out) :: ierr
      end subroutine gpu_tree_wait
+     subroutine gpu_sph_solved(yes) bind(C, name='gpu_sph_solved_')
+       import :: c_int
+       integer(c_int), intent(out) :: yes
+     end subroutine gpu_sph_solved
      subroutine gpu_sph_int_gind(g, n) bind(C, name='gpu_sph_int_gind_')
        import :: c_int
        integer(c_int), intent(in) :: g(*)
@@ -153,7 +159,7 @@ contains
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), hp(n), u(n)
     st_early = .false.
     st_half = .false.
-    call make_tree_struct(n, x, y, z, nleaf)
+    call make_tree_struct(n, x, y, z, nleaf, .false.)
     call make_tree_fill(n, am, hp, u)
   end subroutine make_tree
 
@@ -166,11 +172,15 @@ contains
 !     never wrong: gind is a permutation of 1..n whatever the particles do, a node is a set of consecutive places of it, and its size is the radius
 !     of a sphere about its centre of mass that holds all its particles of now.  What the construction alone made and the force does not read
 !     (the boxes and cut dimensions of gtw) goes stale.  With ngravrebuild=1 the branch is never taken and the code is the one without the option.
-  subroutine make_tree_struct(n, x, y, z, nleaf)
+!
+!     mayhalt: the construction may stop when the gpus have solved the smoothing lengths (st_part), and struct_rest makes what is left.
+  subroutine make_tree_struct(n, x, y, z, nleaf, mayhalt)
     integer, intent(in) :: n, nleaf
     real(dp), intent(in) :: x(n), y(n), z(n)
+    logical, intent(in) :: mayhalt
     integer :: i, j
     logical :: reuse
+    st_part = .false.
     reuse = gt_in_step .and. .not. gt_rebuild_now .and. gt_valid .and. n == gt_n .and. nleaf == gt_nleaf
     if (reuse) then
        gt_nreused = gt_nreused + 1
@@ -202,7 +212,36 @@ contains
        gxyz(2,i) = y(i)
        gxyz(3,i) = z(i)
     end do
-    call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2)
+    if (mayhalt) then
+       gt_valid = .false.
+       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, h_solved)
+       st_part = tb_left(gtw)
+       if (st_part) return
+    else
+       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2)
+    end if
+    call struct_end(n, nleaf)
+  end subroutine make_tree_struct
+
+!     true when the gpus have solved the smoothing lengths and the results have arrived
+  logical function h_solved()
+    integer(c_int) :: yes
+    call gpu_sph_solved(yes)
+    h_solved = yes /= 0
+  end function h_solved
+
+!     the subtrees that make_tree_struct left, and the end of it
+  subroutine struct_rest(n, nleaf)
+    integer, intent(in) :: n, nleaf
+    st_part = .false.
+    call tb_rest(gtw, n, gind, gpos, nleaf, 2)
+    call struct_end(n, nleaf)
+  end subroutine struct_rest
+
+!     what follows the construction: the positions in tree order and the places of the particles
+  subroutine struct_end(n, nleaf)
+    integer, intent(in) :: n, nleaf
+    integer :: i
     ! the builder may have needed more node numbers than the estimate of reserve
     if (size(nd,2) < gtw%nidmax) then
        deallocate (nd)
@@ -229,7 +268,7 @@ contains
     gt_n = n
     gt_nleaf = nleaf
     gt_nbuilt = gt_nbuilt + 1
-  end subroutine make_tree_struct
+  end subroutine struct_end
 
 !     advance, before the forces of a step: whether the structure of the tree is made in this step.  rebuild: ngravrebuild (1: every step).  dumped: the checkpoint
 !     restartrad.sph was written since the last step (all the ranks are told by the caller): a run that goes on and one that starts from it make the structure at the
@@ -304,7 +343,7 @@ contains
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), u(n)
     logical, intent(in) :: act(n), blk, half
     ginv_want = .true.
-    call make_tree_struct(n, x, y, z, nleaf)
+    call make_tree_struct(n, x, y, z, nleaf, half)
     if (half) then
        ! (the rest is made by gt_start: the caller has something for the gpus first)
        st_half = .true.
@@ -384,7 +423,10 @@ contains
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), hp(n), u(n), theta
     logical, intent(in) :: act(n), blk
     ginv_want = .true.
-    if (st_half .and. st_half_n == n) call early_rest(n, am, u, act, blk, ilow, ihigh)
+    if (st_half .and. st_half_n == n) then
+       if (st_part) call struct_rest(n, nleaf)
+       call early_rest(n, am, u, act, blk, ilow, ihigh)
+    end if
     st_half = .false.
     if (st_early .and. st_early_n == n) then
        ! the tree and the buffers were made while the gpus solved the smoothing lengths: what comes from h is added
