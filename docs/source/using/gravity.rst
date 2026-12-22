@@ -169,6 +169,29 @@ The structure is also rebuilt after each ``restartrad.sph`` is written, so that 
 from that file gives the same results as one that continued, and whenever the number of
 particles changes.  The setting has no effect with block time steps or with the direct sum.
 
+Calculating the gravity less often
+----------------------------------
+
+The gravitational acceleration of a particle usually changes little from one step to the
+next.  With ``ngravevery = k`` (2 to 16) the code calculates the gravity at most once every
+``k`` steps.  In between, it predicts the acceleration and the potential of each particle by
+linear extrapolation from the last two calculated values.  The other forces are still
+calculated at every step.
+
+* At each calculation the code measures the error that the prediction would have had.  It
+  calculates the gravity again as soon as it expects the relative error to exceed
+  ``gravevtol`` (``1.d-3`` by default).  With ``gravevtol = 0`` only ``ngravevery`` counts.
+* The product of ``ngravevery`` and ``cn1`` is limited to 0.6, or two steps for
+  ``cn1 = 0.3``, because a star at rest slowly gains energy when the same prediction is used
+  for longer.  A larger value is reduced, and ``log0.sph`` says so.
+* The stored values are discarded at each checkpoint, so a restarted run gives the same
+  results as one that was not interrupted.
+* The parameter has no effect with block time steps, in a corotating relaxation (``nrelax``
+  of 2 or more), or without gravity.
+
+The numbers of calculated and predicted steps, and the largest error, are written to
+``log0.sph`` at the end of the run.
+
 Letting the code choose
 -----------------------
 

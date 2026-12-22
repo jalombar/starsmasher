@@ -197,6 +197,14 @@ something changed.  These tell you whether the answer is right.
        same with 4 threads and with ``ngravoverlap`` 0 and 1, ``log0.sph`` counts the steps that
        kept the structure, a run that starts from the checkpoint of step 1000 gives the last dump
        of the run that went on (``k`` 1 and 3), ``-1`` gives the bytes of 16 and says so in ``log0.sph``, and 0 and 17 are refused.
+   * - ``gravity_every``
+     - ``ngravevery = k`` calculates the gravity at most once every ``k`` steps and
+       predicts it in between: ``k = 1`` gives the bytes of the default; with a larger
+       ``k`` the energy is conserved to 1e-3, and the bytes do not depend on the number
+       of threads or on which of the CPUs and the GPU advances the particles; a smaller
+       ``gravevtol`` calculates it more often; a run started from a checkpoint gives the
+       last dump of the one that went on; the energy is conserved too when a black hole
+       swallows gas; block steps turn it off.
    * - ``guard_ngravprocs``
      - Asking for more gravity processes than there are GPUs is clamped rather
        than fatal.

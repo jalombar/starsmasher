@@ -659,7 +659,7 @@
 !     accelerations and the gravity are on the device as soon as the forces and the visit are done: much before they are on the CPU).  That is not so when tstep would smooth the
 !     accelerations over the lists (vdotsm: cn2 or cn4 finite), ramp the step up at the start (nstartramp=1; a restart has it negative and never ramps), or when the visit of the gravity has not been queued yet.
       subroutine gi_arm
-      use gravrate_mod, only: gr_pred,gr_nev,gr_a1,gr_a2
+      use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_a1,gr_a2
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -690,7 +690,7 @@
             armed=1
          endif
       endif
-      if(armed.eq.1 .and. ngr.ne.0 .and. gr_pred) then
+      if(armed.eq.1 .and. ngr.ne.0 .and. gr_pred .and. gr_instep) then
          ngrav=2
       else if(armed.eq.1 .and. ngr.ne.0) then
          call gt_int_early_ok(n,gok)
@@ -714,7 +714,7 @@
          cbf=c_funloc(gi_dtcand_cb)
       endif
 !     (ngravevery>1: the number that the gravity of this step will have when it is kept, or that of the last one kept if this step takes the predicted gravity)
-      if(gr_pred) then
+      if(gr_pred .and. gr_instep) then
          call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
       else
          call gpu_sph_int_grav(ngravevery,gr_nev+1,gr_a1,gr_a2)

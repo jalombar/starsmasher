@@ -1492,6 +1492,7 @@ c     (these make the particles themselves)
 ************************************************************************
       subroutine lfstart
 c     prepare for first leap-frog iteration
+      use gravrate_mod, only: gr_forget
       include 'starsmasher.h'                                          
       integer i,nnotfinite!,status(mpi_status_size)
 
@@ -1520,6 +1521,7 @@ c     it finds no h for a particle, or reads outside its arrays)
       if(nnotfinite().gt.0) call notfinite('the state that the integration starts from')
 
       call gravquant   ! must call for inital set up
+      call gr_forget
       call rho_and_h
       if(ngr.ne.0) call gravforce
       call uvdots                ! evaluate udot and accelerations at half-timestep

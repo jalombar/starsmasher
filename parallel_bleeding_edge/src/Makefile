@@ -250,7 +250,7 @@ gravrate.o: FFLAGS += -ffp-contract=off
 hgcpu.o: FFLAGS += -cpp $(HGDEFS)
 hgroup.o: kdtree2.o
 advance.o: hgroup.o gpusph.o gravrate.o
-balAV3.o gpusph.o gravtree.o main.o: gravrate.o
+balAV3.o gpusph.o gravtree.o init.o main.o: gravrate.o
 main.o: gpusph.o
 tstep.o: dtlimit.inc gpusph.o
 
