@@ -106,6 +106,11 @@
       integer(8), save :: gi_hash=0
 !     the steps in which it was asked and the reasons for which it was not made
       integer, save :: gi_ncall=0, gi_nrefused=0, gi_narm(0:4)=0
+!     gi_limok: the candidates of dt of this step have given the smallest value of each of the four limits of tstep (gi_lim), its first particle
+!     (gi_ilim) and the smallest step (gi_dtall): tstep takes them (and clears it) instead of going through the particles
+      logical, save :: gi_limok=.false.
+      real*8, save :: gi_lim(4)=1.d30, gi_dtall=0.d0
+      integer, save :: gi_ilim(4)=0
 !     ngpusphcheck: what the GPU made, kept to compare with what the CPU makes
       real*8, allocatable, save :: ck_hp(:),ck_rho(:),ck_om(:),ck_om0(:),ck_psi(:),ck_wn(:),hp0(:)
       integer, allocatable, save :: ck_nn(:),ck_first(:),ck_list(:)
@@ -185,6 +190,52 @@
          val(k)=por2(idx(k)+1)
       enddo
       end subroutine gpusph_eosfew
+
+!     the pressures p and the temperatures tt that the device made, for the CPUs: what pressure leaves, but that the m particles idx (from 0)
+!     are made here.  chk=1 (SPHGPU_INTCHECK): the CPUs make all of them, and the run stops at a difference
+      subroutine gpusph_eosget(p,tt,m,idx,chk) bind(C, name='gpusph_eosget_cb')
+      include 'starsmasher.h'
+      real(c_double) p(*),tt(*)
+      integer(c_int) m,idx(*),chk
+      real*8 gmaxdev
+      logical, allocatable :: mine(:)
+      integer i,k
+      if(.not.gw_pres) return
+      if(chk.ne.0) then
+         call pressure
+         gw_pres=.false.
+         allocate(mine(n))
+         mine=.false.
+         do k=1,m
+            mine(idx(k)+1)=.true.
+         enddo
+         do i=n_lower,n_upper
+            if(mine(i) .or. u(i).eq.0.d0) cycle
+            if(same8(p(i),por2(i)) .and. same8(tt(i),tempcache(i))) cycle
+            write(6,*) 'gpusph (SPHGPU_INTCHECK): pressure and temperature of the device and of the CPU differ, particle ',i,&
+                 p(i),por2(i),tt(i),tempcache(i)
+            stop 'SPHGPU_INTCHECK: the pressure of the device'
+         enddo
+         return
+      endif
+      call pressure_memo_set
+!$omp parallel do schedule(static)
+      do i=n_lower,n_upper
+         por2(i)=p(i)
+         if(u(i).ne.0.d0) then
+            tempcache(i)=tt(i)
+            tmemo_u(i)=u(i)
+            tmemo_rho(i)=rho(i)
+            tmemo_mu(i)=meanmolecular(i)
+         endif
+      enddo
+      gmaxdev=0.d0
+!$omp parallel do schedule(static) reduction(max:gmaxdev) if(m.gt.200)
+      do k=1,m
+         call pressure_one(idx(k)+1,gmaxdev)
+      enddo
+      gw_pres=.false.
+      end subroutine gpusph_eosget
 
 !     true if the forces of this step can make the pressure on the device: bit 4 of ngpusph, ideal gas and radiation with u, one rank
 !     and one device with shared steps, the smoothing lengths just made there (gpudone) and the forces about to be made there from the
@@ -594,6 +645,7 @@
       type(c_funptr), save :: cbf
       logical needvdotsm
       external needvdotsm
+      gi_limok=.false.
       armed=0
       ngrav=0
       skiplist=0
@@ -648,16 +700,34 @@
       integer k
       gok=0
       dtmin=1.d30
+      gi_lim=1.d30
+      gi_ilim=0
       do k=1,gm
          call dtlimit(gc(1,k),gc(2,k),gc(3,k),gc(4,k),gc(10,k),gc(5,k),gc(6,k),gc(7,k),gc(8,k),gc(9,k),&
               dtivel,dtiacc,dtiu,dtiacc4,bdt)
          if(.not.(bdt.gt.0.d0 .and. bdt.lt.1.d30)) return
          dtmin=min(dtmin,bdt)
+         call gi_least(1,dtivel,nint(gc(11,k)))
+         call gi_least(2,dtiacc,nint(gc(11,k)))
+         call gi_least(3,dtiu,nint(gc(11,k)))
+         call gi_least(4,dtiacc4,nint(gc(11,k)))
       enddo
+      gi_dtall=dtmin
+      gi_limok=.true.
       if(dtforce.gt.0.d0) dtmin=dtforce
       gdt=dtmin
       gok=1
       end subroutine gi_dtcand_cb
+
+!     limit j of particle i: the smallest so far, and the first particle that has it (what the loop of tstep finds)
+      subroutine gi_least(j,d,i)
+      integer j,i
+      real*8 d
+      if(d.lt.gi_lim(j) .or. (d.eq.gi_lim(j) .and. i.lt.gi_ilim(j))) then
+         gi_lim(j)=d
+         gi_ilim(j)=i
+      endif
+      end subroutine gi_least
 
 !     rho_and_h is done: if the device's call was not collected it is dropped
       subroutine gi_drop
@@ -858,7 +928,7 @@
       if(gw_pres) eoson=1
       if(gw_gravl) eoson=2
       call gpu_sph_eos(eoson,meanmolecular,eosc,c_funloc(gpusph_pres),&
-           c_funloc(gpusph_eosfew),c_funloc(gpusph_fgrav),c_funloc(gpusph_fafter))
+           c_funloc(gpusph_eosfew),c_funloc(gpusph_eosget),c_funloc(gpusph_fgrav),c_funloc(gpusph_fafter))
       if(nt.gt.0) then
 !        (the device may go on by itself from the forces: the integration of the step, with the candidates of dt, see gi_arm)
          call gi_arm

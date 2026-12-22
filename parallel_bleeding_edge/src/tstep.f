@@ -3,6 +3,7 @@ c     update timestep
 c***********************************************************************
       subroutine tstep
       use omp_utils
+      use gpusph_mod, only: gi_limok,gi_lim,gi_ilim,gi_dtall,gi_dbg
       include 'starsmasher.h'
       include 'mpif.h'
       real*8 dtiacc,dtivel,dtvelmin(2),dtaccmin(2),dtiacc4,dtacc4min(2)
@@ -26,7 +27,7 @@ c     the same anyway; the index goes to the log)
       real*8 bvl,bvi,bal,bai,bul,bui,b4l,b4i,bdt,bcvl,bcvi,bcal,bcai,bdtp
       real*8 bdti,blim
       real*8 hpi,vxi,vyi,vzi,uiji,axi,ayi,azi,ui,udoti
-      logical dtcommon
+      logical dtcommon,fromdev
 c     start-up ramp (see below)
       logical ramp,firstcall
       real*8 dtlast
@@ -67,6 +68,22 @@ c     written, are then made with the acceleration itself
          do i=1,ntot
             dtpart(i)=1.d30
          enddo
+      endif
+c     the GPU has already looked for the smallest limits, to go on with the next step by itself (gi_dtcand_cb in gpusph.f90): they are the
+c     ones of the loop below, with the same particles.  With SPHGPU_INTCHECK=1 the loop is made too, and compared.
+      fromdev=gi_limok .and. ncooling.eq.0 .and. nintvar.ne.3 .and. nprocs.eq.1 .and. nblock.eq.0
+      gi_limok=.false.
+      if(fromdev .and. .not.gi_dbg) then
+         mydtvel(1)=gi_lim(1)
+         mydtvel(2)=gi_ilim(1)
+         mydtacc(1)=gi_lim(2)
+         mydtacc(2)=gi_ilim(2)
+         mydtu(1)=gi_lim(3)
+         mydtu(2)=gi_ilim(3)
+         mydtacc4(1)=gi_lim(4)
+         mydtacc4(2)=gi_ilim(4)
+         mydt=gi_dtall
+         goto 500
       endif
       nown=n_upper-n_lower+1
       nb=nblk(nown,redblock_fine)
@@ -178,6 +195,15 @@ c               dtiu=cn3*u(i)/dabs(udot(i) + (ueq(i)-u(i))*(1-exp(-dth/tthermal(
          endif
          mydt=min(mydt,rpart(9,ib))
       enddo
+      if(fromdev) then
+         if(mydtvel(1).ne.gi_lim(1) .or. mydtacc(1).ne.gi_lim(2) .or. mydtu(1).ne.gi_lim(3) .or. mydtacc4(1).ne.gi_lim(4) .or.
+     $        nint(mydtvel(2)).ne.gi_ilim(1) .or. nint(mydtacc(2)).ne.gi_ilim(2) .or. nint(mydtu(2)).ne.gi_ilim(3) .or.
+     $        nint(mydtacc4(2)).ne.gi_ilim(4) .or. mydt.ne.gi_dtall) then
+            write(6,*) 'tstep (SPHGPU_INTCHECK): the limits of the device and of the CPU differ',
+     $           mydtvel,mydtacc,mydtu,mydtacc4,mydt,gi_lim,gi_ilim,gi_dtall
+            stop 'SPHGPU_INTCHECK: the limits of the step'
+         endif
+      endif
 
 
 c     point particles (u=0): the pairwise limits cn5, cn6 (and the softening
@@ -264,6 +290,7 @@ c     particles have no acceleration criterion of their own (cn2=cn4=1e30)
 
 
 c     mpi sync here dt should be min for all processes
+ 500  continue
       call mpi_allreduce(mydt,dt,1,mpi_double_precision,mpi_min, 
      $      mpi_comm_world,ierr)
       if(dtforce.gt.0.d0) dt=dtforce
