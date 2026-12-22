@@ -123,6 +123,7 @@
 !     implements second-order accurate leap-frog sph step
       use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed
       use enout_early_mod, only: eo_ready
+      use gravrate_mod, only: gr_pred
       include 'starsmasher.h'
       include 'mpif.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
@@ -310,10 +311,10 @@
       ! ngravoverlap=1: the gpu starts on the far tiles while the smoothing lengths are solved
 !     the gravity tree: this is a step (ngravrebuild>1 makes the structure of the tree only in some steps, gravtree.f90)
       call gt_step_begin
-      if(ngr.ne.0) call gravfar_start
+      if(ngr.ne.0 .and. .not.gr_pred) call gravfar_start
 !     ngravtree=2 with ngravoverlap=1: gravforce makes the tree of the gravity, whose structure (it depends on the positions only) the
 !     CPUs can make while the GPUs solve the smoothing lengths
-      gw_tree=ngr.ne.0 .and. nusegpus.ne.0 .and. ngravtree.eq.2 .and. ngravoverlap.eq.1
+      gw_tree=ngr.ne.0 .and. nusegpus.ne.0 .and. ngravtree.eq.2 .and. ngravoverlap.eq.1 .and. .not.gr_pred
 !     in the same case rho_and_h starts the gravity itself, as soon as the smoothing lengths are final (before it does the pressure)
       gv_ok=gw_tree
       gv_done=.false.
@@ -327,7 +328,8 @@
 
 !     get potential energy at half-timestep:
 !      if( ngr.ne.0 .and. mod(nit,nitpot).eq.0 ) call gravpot
-      if(ngr.ne.0 .and. .not.gv_done) call gravforce
+!     (gr_pred: the gravity of this step is predicted from the last two that were found, ngravevery>1, gravrate.f90)
+      if(ngr.ne.0 .and. .not.gv_done .and. .not.gr_pred) call gravforce
 
       if(myrank.eq.nprocs-1) call wall_time(time1)
 !     one rank: the sums of enout that do not need the gravity are made while the GPUs do the pair sums of uvdots (nothing that enout

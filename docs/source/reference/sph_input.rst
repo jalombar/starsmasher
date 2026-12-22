@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **116** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **118** settings.
 
 
 .. _sph-input-time-and-output:
@@ -665,6 +665,14 @@ Other settings
      - ``0d0``
      - ``erg``
      - twozone=1 only: >0 places the transition at this radius instead of finding it from A.  <=0: 90% of the first radius beyond 10% of the star's where A=P/rho^(5/3) decreases outward
+   * - ``ngravevery``
+     - ``1``
+     - every run
+     - the gravity is calculated at most once every ngravevery steps, from 1 (the default: at every step) to 16, and in between it is predicted by extrapolating its last two values linearly in time.  ngravevery\*cn1 is at most 0.6, because a star at rest gains energy when the same prediction is used for longer: a larger value is reduced, and log0.sph says so.  Not used with block steps, with nrelax>=2 or without gravity (gravrate.f90)
+   * - ``gravevtol``
+     - ``1.d-3``
+     - every run
+     - ngravevery>1 only: the gravity is calculated again as soon as the relative error of the prediction (root mean square) is expected to be larger than this.  0: no such limit
    * - ``rjumppercent``
      - ``95d0``
      - every run

@@ -8,6 +8,7 @@ c *****************************************
 
       use omp_utils
       use gpusph_mod, only: gi_report
+      use gravrate_mod, only: gr_ncalc,gr_npred,gr_errmax
       include 'starsmasher.h'
       include 'mpif.h'
 
@@ -124,6 +125,10 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
                   call gt_report(nbld,nreu)
                   write(69,*) 'gravity: the structure of the tree was made',nbld,' times and kept for',nreu,' calls (ngravrebuild=',
      $                 ngravrebuild,')'
+               endif
+               if(ngravevery.gt.1) then
+                  write(69,'(a,i0,a,i0,a,i0,a,es9.2)') 'gravity: found in ',gr_ncalc,' steps and predicted in ',gr_npred,
+     $                 ' (ngravevery=',ngravevery,'); largest relative error of a prediction: ',gr_errmax
                endif
                close(22)
                close(69)
@@ -302,6 +307,28 @@ c     with the direct sum or with block steps the value is 1, and the log says s
       endif
       if(ngravrebuild.gt.1 .and. myrank.eq.0) then
          write(69,'(a,i0,a)') 'gravity: ngravrebuild=',ngravrebuild,': the structure of the tree is made every that many steps'
+      endif
+
+c     ngravevery>1: the gravity is found every ngravevery steps and predicted in between (gravrate.f90).  With block steps the steps have no common clock, and a
+c     corotating relaxation moves the stars by hand in every step (cmadj): the value is 1 there, and the log says so
+      if(ngravevery.gt.1 .and. (nblock.eq.1 .or. nrelax.ge.2 .or. ngr.eq.0)) then
+         ngravevery=1
+         if(myrank.eq.0) then
+            write(69,'(a)') 'gravity: ngravevery>1 is not used with block steps, nrelax>=2 or no gravity: ngravevery=1'
+            write(6,'(a)') 'gravity: ngravevery>1 is not used with block steps, nrelax>=2 or no gravity: ngravevery=1'
+         endif
+      endif
+c     The particles that are close to each other bounce in a few times h/c, the time in which the sound crosses a smoothing length, and a step is at most cn1*h/c.  A line that is foll
+c     for too long a part of a bounce feeds it: a star at rest gains energy, little by little and for ever.  It happened with ngravevery*cn1 from 0.9 (alpha=0.1) or 1.8 (alpha=1) on
+      if(ngravevery.gt.1 .and. ngravevery*cn1.gt.0.601d0) then
+         ngravevery=max(1,int(0.601d0/cn1))
+         if(myrank.eq.0) then
+            write(69,'(a,i0)') 'gravity: ngravevery*cn1 is at most 0.6 (a star gains energy with more): ngravevery=',ngravevery
+            write(6,'(a,i0)') 'gravity: ngravevery*cn1 is at most 0.6 (a star gains energy with more): ngravevery=',ngravevery
+         endif
+      endif
+      if(ngravevery.gt.1 .and. myrank.eq.0) then
+         write(69,'(a,i0,a)') 'gravity: ngravevery=',ngravevery,': found every that many steps and predicted in between'
       endif
 
 c     ngravoverlap=-1 (automatic): the overlap of the gpus with the smoothing-length solve is on, except for the direct sum on more

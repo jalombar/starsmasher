@@ -217,7 +217,7 @@ NNMAX ?= $(DEFAULT_NNMAX)
 NTAB ?= $(DEFAULT_NTAB)
 
 # ---------------------------------------------------------------- objects ----
-FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o eos_table_data.o riemann_data.o kdtree2.o cpu_grav_tiles.o advance.o balAV3.o  \
+FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o gravrate.o eos_table_data.o riemann_data.o kdtree2.o cpu_grav_tiles.o advance.o balAV3.o  \
         blockstep.o                                              \
         getderivs.o getTemperature.o gravbal.o                   \
         initialize_hyperbolic.o init.o kernels.o                 \
@@ -245,9 +245,12 @@ endif
 HGDEFS = $(if $(findstring avx2,$(HGFLAGS)),-DHG_AVX2)
 FOBJS += hgroup.o hgcpu.o gpusph.o
 hgroup.o: FFLAGS += -ffp-contract=off $(HGFLAGS)
+# gravrate.f90 (ngravevery>1): the gpu makes the same prediction with separate multiplications and additions, and the two must have the same bits
+gravrate.o: FFLAGS += -ffp-contract=off
 hgcpu.o: FFLAGS += -cpp $(HGDEFS)
 hgroup.o: kdtree2.o
-advance.o: hgroup.o gpusph.o
+advance.o: hgroup.o gpusph.o gravrate.o
+balAV3.o gpusph.o gravtree.o main.o: gravrate.o
 main.o: gpusph.o
 tstep.o: dtlimit.inc gpusph.o
 
@@ -275,8 +278,10 @@ $(LIMITS_FILE): Makefile FORCE
 %.o: %.f starsmasher.h $(LIMITS_FILE)
 	$(FC) -c $(FFLAGS) $<
 
+# the tree gravity (gravtree.f90 and gravpair.f90) is vectorised for the machine it runs on; nothing else is compiled with these flags (the default gravity
+# keeps its bits).  TREEFLAGS= (empty) for a processor without AVX2.  They are given by name, because FFLAGS of gravtree.o would also be those of the files it needs
 %.o :: %.f90 starsmasher.h $(LIMITS_FILE)
-	$(FC) -c $(FFLAGS) $<
+	$(FC) -c $(FFLAGS) $(if $(filter gravtree.o gravpair.o,$@),$(TREEFLAGS)) $<
 
 initialize_parent.o initialize_polyes.o useeostable.o: eos_table_data.o
 advance.o balAV3.o pressure.o riemann.o: riemann_data.o
@@ -285,9 +290,6 @@ balAV3.o: pairbuf.o riemann_data.o gpusph.o gravbal.o
 kdtree2.o: treebuild.o
 advance.o blockstep.o: kdtree2.o
 gravtree.o: treebuild.o gravpair.o
-# the tree gravity is vectorised for the machine it runs on; nothing else is compiled with these flags (the default gravity keeps
-# its bits).  TREEFLAGS= (empty) for a processor without AVX2
-gravtree.o gravpair.o: FFLAGS += $(TREEFLAGS)
 cpu_grav.o blockstep.o: cpu_grav_tiles.o
 
 # the flags of the C file change with MARCH too, so it follows the same file as the Fortran objects
