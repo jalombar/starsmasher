@@ -25,10 +25,15 @@
 !     ek_array holds the positions the tree refers to; ek_tree is the tree, kept until rho_and_h takes it (ek_valid) or discards it.
       module kdearly_mod
       use kdtree2_module
+      use hgroup_mod, only: hgfew
       implicit none
       real(kdkind), allocatable, target, save :: ek_array(:,:)
       type(kdtree2), pointer, save :: ek_tree => null()
       logical, save :: ek_valid = .false.
+!     When the GPU leaves only a few particles (hg_fewmax at most) the tree is not made: their candidates are found by reading all the particles (hg_few_scan in
+!     hgroup.f90).  They are nearly the same ones from one step to the next, so the candidates of those of the last call are found while the GPU solves (few), and
+!     those of the others after it (few2).
+      type(hgfew), save :: few,few2
       contains
       subroutine ek_discard
       if(ek_valid) call kdtree2_destroy(ek_tree)
@@ -55,6 +60,33 @@
       ek_tree => kdtree2_create(ek_array,sort=.false.,rearrange=.true.)
       ek_valid=.true.
       end subroutine rhoh_early_kd
+!     The candidates of the particles numbered io(1:np) in the work of the rank (one rank: the particles themselves), out to the first search of their solve and
+!     a margin.  A particle whose number is not one of the present ones is left out.
+      subroutine rhoh_few(f,np,io)
+      use kdearly_mod
+      use hgroup_mod
+      include 'starsmasher.h'
+      type(hgfew) :: f
+      integer np,io(np),k,m,id(hg_fewmax)
+      real*8 r2(hg_fewmax),hg
+      double precision divv(nmax)
+      common/commdivv/divv
+      m=0
+      do k=1,min(np,hg_fewmax)
+         if(io(k).lt.1 .or. io(k).gt.n) cycle
+         m=m+1
+         id(m)=io(k)
+         hg=max((hp(io(k))-hfloor)*(1.d0+divv(io(k))*dt/3.d0),2.d-6*(hp(io(k))-hfloor))
+         r2(m)=(2.d0*max(hg,hp(io(k)))*1.2d0)**2
+      enddo
+      call hg_few_scan(f,m,id,r2,n,x,y,z)
+      end subroutine rhoh_few
+!     The particles that the last call left to the CPUs (gs_list), while the GPU solves (gpusph_work in gpusph.f90)
+      subroutine rhoh_early_few(np,io)
+      use kdearly_mod
+      integer np,io(np)
+      call rhoh_few(few,np,io)
+      end subroutine rhoh_early_few
 !*********************************************************
 !     What a thread of rho_and_h needs for the particle it is solving: the
 !     candidate neighbours (res(1:ncand), every particle within sqrt(r2last)
@@ -623,6 +655,10 @@
 !     gcheck: ngpusphcheck, the CPU solves everything and compares with what the GPU made.
       logical gpudone,gcheck
       integer gnflag,gltot
+!     fewok: the particles the GPU leaves can be solved from the lists of hg_few_scan (hgroup.f90) if they are few; usefew: they are in this call;
+!     pfew(k): the place of particle k of gs_list in few, or minus its place in few2
+      logical fewok,usefew
+      integer pfew(hg_fewmax),mfew(hg_fewmax),nmfew
 
       if(myrank.eq.nprocs-1) call wall_time(time1)
       gpudone=.false.
@@ -638,8 +674,16 @@
 !     steps: the case in which rho_and_h would make it over the positions it has now)
       call ek_discard
       gw_kd=gs_kdneed .and. nprocs.eq.1 .and. .not.periodic .and. nblock.eq.0
+!     (if they were few, their candidates are found instead: the lists come in the order of the index, as with groups (hgroup>0))
+      fewok=gw_kd .and. hgroup.gt.0 .and. dynhco.eq.0 .and. .not.hcolim
+      if(fewok) fewok=hg_cpu_ok(myrank)
+      gw_few=fewok .and. gs_nlist.gt.0 .and. gs_nlist.le.hg_fewmax
+      if(gw_few) gw_kd=.false.
+      few%np=0
       if(iand(ngpusph,1).ne.0) call gpusph_rhoh(divv,gpudone,gnflag,gltot,gcheck)
       gw_kd=.false.
+      gw_few=.false.
+      usefew=fewok .and. gpudone .and. gnflag.le.hg_fewmax .and. .not.ek_valid
       gs_kdneed=gnflag.gt.0 .or. .not.gpudone
       if(gpudone .and. gnflag.eq.0) go to 7000
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -668,7 +712,7 @@
       ntree=n+nimg
 !     the kd tree made while the GPUs solved (the positions are the ones it was made for)
       if(ek_valid .and. (nimg.ne.0 .or. nprocs.gt.1 .or. nblock.ne.0)) call ek_discard
-      if(.not.ek_valid) then
+      if(.not.ek_valid .and. .not.usefew) then
       allocate(my_array(3,ntree))
 !$omp parallel do simd schedule(static)
       do k=1,n
@@ -706,7 +750,19 @@
       nfb=0
       if(useown) call build_own_tree
 ! this is how you create a tree.
-      if(.not.usebrute .and. .not.useown) then
+      if(usefew) then
+!        no tree: the lists of the particles that were not among those of the last call, now
+         nmfew=0
+         do k=1,gs_nlist
+            pfew(k)=hg_few_find(few,gs_list(k))
+            if(pfew(k).eq.0) then
+               nmfew=nmfew+1
+               mfew(nmfew)=gs_list(k)
+               pfew(k)=-nmfew
+            endif
+         enddo
+         if(nmfew.gt.0) call rhoh_few(few2,nmfew,mfew)
+      else if(.not.usebrute .and. .not.useown) then
          if(ek_valid) then
             tree2 => ek_tree
             nullify(ek_tree)
@@ -846,7 +902,11 @@
 !$omp do schedule(dynamic,1)
             do k2=1,gs_nlist
                if(listfailed()) cycle
-               call solve_particle(gs_list(k2),hsc(it))
+               if(usefew) then
+                  call solve_few(k2,hsc(it))
+               else
+                  call solve_particle(gs_list(k2),hsc(it))
+               endif
             enddo
 !$omp end do
          else
@@ -1497,6 +1557,10 @@
             return
          endif
          s%g%fromgrp=.false.
+         if(usefew) then
+            call scan_search(i,s)
+            return
+         endif
       endif
       if(useown) then
          if(s%r2last.le.rb2(i-n_lower+1)) then
@@ -1546,6 +1610,50 @@
       endif
       call hg_compact(s%g,s%r2last,s%res,s%ncand)
       end subroutine group_fill
+
+!     Particle k of gs_list, with the candidates that hg_few_scan found for it: a group of one (see solve_range)
+      subroutine solve_few(k,s)
+      integer k,p
+      type(hscratch) :: s
+      p=pfew(k)
+      if(p.gt.0) then
+         call hg_few_load(few,p,x,y,z,am,u,s%g)
+         s%g%gcov2=few%cov2(p)
+      else
+         call hg_few_load(few2,-p,x,y,z,am,u,s%g)
+         s%g%gcov2=few2%cov2(-p)
+      endif
+      s%g%cd2ok=.false.
+      s%g%gactive=.true.
+      call solve_particle(-gs_list(k),s)
+      s%g%gactive=.false.
+      end subroutine solve_few
+
+!     A search that goes beyond the list of the particle, when there is no tree: all the particles are read, by this thread
+      subroutine scan_search(i,s)
+      integer i,j,m
+      type(hscratch) :: s
+      real*8 d2
+      m=0
+      do j=1,n
+         d2=(x(j)-x(i))*(x(j)-x(i))+(y(j)-y(i))*(y(j)-y(i))+(z(j)-z(i))*(z(j)-z(i))
+         if(d2.le.s%r2last) then
+            m=m+1
+            if(m.gt.size(s%res)) call grow_res(s)
+            s%res(m)%idx=j
+            s%res(m)%dis=d2
+         endif
+      enddo
+      s%ncand=m
+      end subroutine scan_search
+
+      subroutine grow_res(s)
+      type(hscratch) :: s
+      type(kdtree2_result), allocatable :: tmp(:)
+      allocate(tmp(2*size(s%res)))
+      tmp(1:size(s%res))=s%res
+      call move_alloc(tmp,s%res)
+      end subroutine grow_res
 
 !     Group number ig: hg_ngs consecutive particles of gord.  One search of the tree around the centre of their box, out to the
 !     largest first search of a member (2h of its guess, times 1+fpad, and hg_gpad more) from the farthest member, gives the
