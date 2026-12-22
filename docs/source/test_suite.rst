@@ -195,6 +195,9 @@ something changed.  These tell you whether the answer is right.
      - A NaN or an infinity in the state stops the run at once, with a message
        and an error code, before any file is written; so do a step of zero and one that is lost
        in the last digit of the time.
+   * - ``checkpoint``
+     - A checkpoint that cannot be written stops the run with an error and
+       leaves the ``restartrad.sph`` written before.
    * - ``hdf5_dump``
      - With ``nhdf5=1`` the ``out*.h5`` snapshots hold exactly the numbers of
        the ``out*.sph`` ones, bit for bit, in every column and every entry of

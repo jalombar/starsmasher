@@ -1028,6 +1028,32 @@ def t_notfinite(ctx):
     return 'stopped (%s; a step of zero with a negative internal energy; a step that is lost in the time)' % ', '.join(said)
 
 
+def t_checkpoint(ctx):
+    """restartrad.sph is replaced only by a whole file: when a checkpoint cannot be written the run stops and the one before is still there.
+
+    The checkpoint is written every 1000 steps.  The first run gets past the first of them.  The second goes on from it with something in the
+    way of the next one (a directory with the name of the file that is being written).
+    """
+    d = ctx.dir('checkpoint')
+    s = dict(POLY, n=300, dtout=1000, tf=60)
+    p, _ = run(ctx.exe, d, np=ctx.np, **s)
+    ck, new = os.path.join(d, 'restartrad.sph'), os.path.join(d, 'restartrad.new')
+    if p.returncode or not os.path.exists(ck):
+        raise Fail('the first run ended with code %d and wrote %s checkpoint\n%s' % (p.returncode, 'a' if os.path.exists(ck) else 'no', p.stdout[-500:]))
+    if os.path.exists(new):
+        raise Fail('restartrad.new was left behind')
+    t, parts = read_dump(ck)
+    before = open(ck, 'rb').read()
+    os.mkdir(new)
+    s['tf'] = 60 + 4 * t
+    p, _ = run(ctx.exe, d, np=ctx.np, **s)
+    if p.returncode == 0:
+        raise Fail('the second run could not write its checkpoint and ended as if nothing had happened')
+    if open(ck, 'rb').read() != before:
+        raise Fail('the checkpoint of the first run is not there any more')
+    return 'checkpoint of %d particles at t=%.3g kept when the next could not be written (exit code %d)' % (len(parts), t, p.returncode)
+
+
 def t_startfiles(ctx):
     """Bodies must be read from the names sph.input gives, not from fixed ones.
 
@@ -2372,6 +2398,7 @@ TESTS = {
     'periodic_block':   t_periodic_block,
     'guard_periodic':   t_guard_periodic,
     'notfinite':        t_notfinite,
+    'checkpoint':       t_checkpoint,
     'hdf5_dump':        t_hdf5_dump,
     'restart_dtout':    t_restart_dtout,
     'run_numbers':      t_run_numbers,

@@ -344,6 +344,12 @@ timesteps (``nblock=1``) it is written instead at the first moment all particles
 are in step (every ``dtmaxblk``) at least 1000 substeps after the previous one,
 so that it holds exactly what an ``out*.sph`` written then would.
 
+The new checkpoint is written as ``restartrad.new`` and takes the name
+``restartrad.sph`` when it is whole, so a run stopped while it writes (the time
+limit of a queue, a full disk) still leaves the checkpoint before.  A
+``restartrad.new`` found in the directory of a run that has ended is half a file
+and can be deleted.
+
 If it is present in the directory when a run starts, the code continues from it
 instead of starting afresh.  That makes it a deliberate control as well as a
 safety net: copying any ``out*.sph`` onto ``restartrad.sph`` restarts the run
