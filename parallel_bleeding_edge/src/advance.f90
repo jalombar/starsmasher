@@ -680,6 +680,7 @@
       gw_few=fewok .and. gs_nlist.gt.0 .and. gs_nlist.le.hg_fewmax
       if(gw_few) gw_kd=.false.
       few%np=0
+      gw_ffirst=gw_tree .and. gpusph_ffirst()
       if(iand(ngpusph,1).ne.0) call gpusph_rhoh(divv,gpudone,gnflag,gltot,gcheck)
       gw_kd=.false.
       gw_few=.false.
@@ -960,13 +961,16 @@
       nnvalid=.true.
 !     The smoothing lengths are final: the gravity starts here (ngravtree=2 with ngravoverlap=1: its tree is made and its visit queued
 !     on the GPUs), so that the GPUs work on it while the CPUs do the pressure
+!     (gw_ffirst: not here but from the forces, once their work is queued on the GPU, which has nothing else to do while the CPUs
+!     finish the tree)
+      gw_pres=gpusph_eosok(gpudone)
       if(gv_ok) then
          gv_ok=.false.
          gv_done=.true.
-         call gravforce
+         gw_gravl=gw_ffirst .and. gw_pres
+         if(.not.gw_gravl) call gravforce
       endif
 !     (with the forces on the GPU they make the pressure there, and the CPUs theirs meanwhile: see gw_pres in gpusph.f90)
-      gw_pres=gpusph_eosok(gpudone)
       if(.not.gw_pres) call pressure
       if(blkdist) then
 !     each listed particle's values from the rank that solved it
