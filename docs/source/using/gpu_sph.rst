@@ -206,7 +206,9 @@ uses), finds the smallest, and sends to the CPU the particles within a relative 
 lattice star; the device and the CPU differ by 6.4e-16 at most, measured on 2.4 million particles), with what the formula needs; the CPU makes the exact limit of those with the routine ``tstep`` uses
 (``dtlimit``) and takes the smallest, which is the minimum of ``tstep``, and the device starts on the next step from there, before the sums have come back to the CPU.  ``tstep`` then makes its dt as
 always and the run counts, and drops what the device did, if it is not the same (it never was in the tests).  The candidates are used only if ``cn2`` and ``cn4`` are at their default (no smoothed accelerations),
-the start-up ramp (``nstartramp = 1``) is not active and no particle has u = 0; otherwise the device goes on after ``tstep``, as soon as the CPU has dt.
+the start-up ramp (``nstartramp = 1``) is not active and no particle has u = 0; otherwise the device goes on after ``tstep``, as soon as the CPU has dt.  The device also sends the particles within a relative 1e-12 of the
+smallest value of each of the four limits of ``tstep`` (the ones that the log gives with their particle), and ``tstep`` takes the limits and the step from the exact values of these candidates instead of going through all the particles;
+``SPHGPU_INTCHECK=1`` does both and compares.
 
 It changes no bit: every operation is the one of ``advance`` in the same order, in double precision and without fused multiply-add (a CPU build that fuses, ``MARCH``, does not use the SPH on the GPU at all).  ``tests/run_tests.py gpu_integ`` runs it
 against ``SPHGPU_NOINT=1`` with the energies and the dumps compared byte for byte.  Environment variables:
@@ -226,7 +228,8 @@ The pressure of the forces on the device (one device)
 -----------------------------------------------------
 
 The pair sums of the forces need :math:`p/\rho^2` of every particle, and the device waited while the CPUs found it from the density and u.  With ``ngpusph = 7``, one rank, one device, shared steps, the ideal gas with radiation
-(``neos = 1``) and u as the variable (``nintvar = 2``) the device, which holds both, makes it by itself with the formulas of the CPU, and the CPUs make theirs while the device does the forces.
+(``neos = 1``) and u as the variable (``nintvar = 2``) the device, which holds both, makes it by itself with the formulas of the CPU.  The pressures and the temperatures are copied to the CPUs, which need them for what they write, while the
+device does the forces.
 
 The bits are those of the CPU.  The only operation that CUDA does not give with the bits of the C library is the power 0.25 that starts the iteration for the temperature.  ``sqrt(sqrt())`` is within one unit in the last
 place of it, so the device iterates from that and from the two numbers next to it: where the three end at the same temperature, so does the CPU, whatever its library gives.  The particles for which they do not (one or two in a
@@ -246,6 +249,11 @@ the tree and queue its visit while the device does the pair sums.  The sums of `
 gravity, forces.  On an H100 with 8 threads the
 pericentre of the collision goes from 19.9 to 17.7 ms (-11%) and the star of 499860 particles from 42.4 to 39.2 ms (-8%); on an L40S with 8 threads the step does not get shorter
 by this alone (14.2 and 14.5 ms at the pericentre), but the next section and the tree that gives way to the forces (:doc:`gravity`) need it.
+
+The CPUs take the pressure, the temperature and the limits of the step from the device: the pericentre of the collision goes from 14.5 to 13.4 ms (-8%) (L40S, 8 threads) and
+from 17.7 to 14.6 ms (-17%) (H100, 8 threads), the star of 499860 particles from 29.6 to 26.1 ms (-12%) and from 39.2 to 33.7 ms (-14%).
+The three changes together (the pressure on the device, the forces first, the limits): from 15.5 to 13.4 ms (-14%) and
+from 18.0 to 14.6 ms (-19%) at the pericentre, from 32.2 to 26.1 ms (-19%) and from 39.1 to 33.7 ms (-14%) for the star.
 
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
