@@ -126,7 +126,7 @@ something changed.  These tell you whether the answer is right.
        polytrope with the gravity of the tree on the GPU, ``ngpusph`` 7 and 3, by default, with
        ``SPHGPU_NOINT`` (the step as it was), with ``SPHGPU_INTCHECK`` (every array of the device is
        compared with the CPU's at every step) and with particles left to the CPU
-       (``SPHGPU_FLAGMOD``): the energies of every row and the bytes of every dump are those of the
+       (``SPHGPU_FLAGMOD``), and with 7 in a relaxation too (``nrelax = 1``): the energies of every row and the bytes of every dump are those of the
        step as it was, and ``log0.sph`` says that the device went on and was collected.
    * - ``gpu_rebuild``
      - ``ngravrebuild = k`` makes the structure of the gravity tree every ``k`` steps: an
