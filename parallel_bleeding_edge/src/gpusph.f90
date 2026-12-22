@@ -65,6 +65,9 @@
       logical, save :: gw_kd=.false., gs_kdneed=.true.
 !     gw_few: instead of the tree, the candidates of the particles the last call left (rhoh_few in advance.f90), when they are few
       logical, save :: gw_few=.false.
+!     gw_pres: the pressure of this step has not been made by the CPUs: the forces make it on the device (bit 4 of ngpusph), and the CPUs
+!     their own while the device works
+      logical, save :: gw_pres=.false.
 !     gw_enout: the sums of enout that do not need the gravity (enout_early in output.f) are made while the devices do the pair sums
       logical, save :: gw_enout=.false.
 !     gw_fsend: the velocities are sent to the device while it solves (gpu_sph_fearly), for the forces that follow (set by gpusph_rhoh when the
@@ -117,8 +120,51 @@
 
 !     What the CPUs do while the devices do the pair sums of the forces (called from gpu_sph_forces_, on the thread that calls it)
       subroutine gpusph_fwork() bind(C, name='gpusph_fwork_cb')
+      call gpusph_pres
       if(gw_enout) call enout_early
       end subroutine gpusph_fwork
+
+!     the pressure of the CPUs, if it is still to be made
+      subroutine gpusph_pres() bind(C, name='gpusph_pres_cb')
+      if(gw_pres) call pressure
+      gw_pres=.false.
+      end subroutine gpusph_pres
+
+!     the pressures por2 of the m particles idx (from 0), for the device (see EosState in sph_gpu.cu)
+      subroutine gpusph_eosfew(m,idx,val) bind(C, name='gpusph_eosfew_cb')
+      include 'starsmasher.h'
+      integer(c_int) m,idx(*)
+      real(c_double) val(*)
+      real*8 gmaxdev
+      integer k
+      gmaxdev=0.d0
+!$omp parallel do schedule(static) reduction(max:gmaxdev) if(m.gt.200)
+      do k=1,m
+         call pressure_one(idx(k)+1,gmaxdev)
+         val(k)=por2(idx(k)+1)
+      enddo
+      end subroutine gpusph_eosfew
+
+!     true if the forces of this step can make the pressure on the device: bit 4 of ngpusph, ideal gas and radiation with u, one rank
+!     and one device with shared steps, the smoothing lengths just made there (gpudone) and the forces about to be made there from the
+!     lists it holds.  SPHGPU_NOEOS=1 turns it off (the same bits)
+      logical function gpusph_eosok(gpudone)
+      include 'starsmasher.h'
+      logical gpudone
+      integer nd,l
+      character(len=8) ev
+      integer, save :: noeos=-1
+      gpusph_eosok=.false.
+      if(noeos.lt.0) then
+         call get_environment_variable('SPHGPU_NOEOS',ev,l)
+         noeos=min(l,1)
+      endif
+      if(noeos.ne.0 .or. .not.gpudone .or. .not.gw_vkept) return
+      if(neos.ne.1 .or. nintvar.ne.2 .or. nav.eq.4 .or. nprocs.ne.1 .or. nblock.ne.0) return
+      if(ngpusphcheck.ne.0 .or. gpusph_skiplist().ne.1) return
+      call gpu_sph_ndev(nd)
+      gpusph_eosok=nd.eq.1
+      end function gpusph_eosok
 
 !     one line in log0.sph when the reason why the CPU does the work changes (0: the GPU does it)
       subroutine gpusph_say(what,why,part)
@@ -703,11 +749,14 @@
       integer why,ierr,nt,iw,i,k,ncontig,nlarge,blocks,relaxnoheat,udotother,listcap,useb
       logical allact
       type(c_funptr) :: workfn
+      real*8 eosc(8)
+      integer eoson
       character(len=32) what
       what='the pair sums (forces)'
       done=.false.
       call gpusph_usable(why,2)
       if(why.ne.0) then
+         call gpusph_pres
          call gpusph_say(what,why,2)
 !        (ngpusphcheck=2: the ranks that are not using their GPU still take part in the comparison, see gpusph_cmpidle)
          if(gpusph_cmpidle(why)) then
@@ -772,13 +821,25 @@
       if(gs_fresh .and. ncontig.eq.1 .and. blocks.eq.0) useb=1
       gs_fresh=.false.
       workfn=c_null_funptr
-      if(gw_enout) workfn=c_funloc(gpusph_fwork)
+      if(gw_enout .or. gw_pres) workfn=c_funloc(gpusph_fwork)
+      eosc(1)=gravconst
+      eosc(2)=munit
+      eosc(3)=runit
+      eosc(4)=runit**3.d0
+      eosc(5)=qconst
+      eosc(6)=boltz
+      eosc(7)=arad
+      eosc(8)=punit
+      eoson=0
+      if(gw_pres) eoson=1
+      call gpu_sph_eos(eoson,meanmolecular,eosc,c_funloc(gpusph_pres),c_funloc(gpusph_eosfew))
       if(nt.gt.0) then
 !        (the device may go on by itself from the forces: the integration of the step, with the candidates of dt, see gi_arm)
          call gi_arm
          call gpu_sph_forces(n,nmax,nt,nloop,ncontig,gtp,gtiw,x,y,z,vx,vy,vz,am,u,hp,rho,por2,bonet_omega,bonet_0mega,bonet_psi,&
               nn,first,list,listcap,actblk,blocks,alpha1,beta1,hfloor,gam,nav,nintvar,relaxnoheat,udotother,ngr,useb,ngpusphprec,&
               mvx,mvy,mvz,mgx,mgy,mgz,udot,uijmax,divv,nlarge,workfn,ierr)
+         call gpusph_pres
          if(ierr.ne.0) then
             call gpusph_fail(7)
             call gpusph_say(what,7,2)

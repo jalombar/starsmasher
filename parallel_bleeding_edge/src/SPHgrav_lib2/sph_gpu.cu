@@ -2722,6 +2722,119 @@ inline int key_bits(int n)
   return b;
 }
 
+// The pressure on the device (gpu_sph_eos_).  The forces need p/rho^2 of every particle, which the CPU finds from the density and u once the smoothing lengths are there: the device waits
+// for it.  With one device that holds the results of the smoothing-length call and u, a kernel makes it there from the same formulas (pressure_one and gettemperature: ideal gas and
+// radiation), and the CPU makes its own later, for what it writes, while the forces are made.
+// The bits are the CPU's.  The one operation of the CPU that the device does not have is the power 0.25 that starts the iteration for the temperature, when the radiation holds most of the
+// energy.  sqrt(sqrt()) is within one unit in the last place of it, so the iteration is made from that and from its two neighbours: where the three end at the same temperature, so does the
+// CPU's.  The particles for which they do not (a few in a hundred of those that start from the power) are listed, and the CPU makes their pressure (few) while it waits for the count of the
+// entries of the lists.
+struct EosPar { double g, munit, runit, runit3, qconst, boltz, arad, punit; };
+enum { EOSLIST = 1023 };                // the length of the list that always comes back with its count (a longer one takes another copy)
+struct EosState
+{
+  bool on = false;
+  EosPar p;
+  const double *mu = 0;                 // the mean molecular weights of the CPU
+  void (*need)(void) = 0;               // makes the pressure of the CPU, when the device cannot make it after all
+  void (*few)(int *, int *, double *) = 0;      // makes the pressure of the particles of a list (from 0)
+  double *dmu = 0;                      // the copy of the device, and what it was made from
+  int *dlist = 0, *hlist = 0;           // the count and the list of the particles the CPU has to make (device, pinned)
+  double *dval = 0, *hval = 0;          // their pressures
+  size_t cap = 0;
+  std::vector<double> hmu;
+};
+EosState g_eos;
+
+__device__ inline double eos_newton(double q, double r, double t)
+{
+  for (int k = 0; k < 50; k++)
+  {
+    const double t2 = t * t;
+    const double dx = (t2 * t2 + q * t + r) / (4.0 * (t2 * t) + q);
+    t = t - dx;
+    if (fabs(dx) <= 1.0e-15 * t) break;
+  }
+  return t;
+}
+
+__global__ void k_eos(int nown, const SphOut *out, const double *u, const double *mu, EosPar e, double *por2, int *list)
+{
+  const int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= nown) return;
+  const int i = out[o].idx;
+  const double rho = out[o].rho, ui = u[i];
+  if (ui == 0.0) { por2[i] = 0.0; return; }
+  const double rhocgs = rho * e.munit / e.runit3;
+  const double ucgs = ui * e.g * e.munit / e.runit;
+  const double q = e.qconst * rhocgs / mu[i], r = -ucgs * rhocgs / e.arad;
+  double t = 0.0;
+  if (!(r >= 0.0))
+  {
+    const double s = sqrt(sqrt(-r));
+    const long long b = __double_as_longlong(s);
+    double s0 = __longlong_as_double(b - 1), s1 = s, s2 = __longlong_as_double(b + 1);
+    if (q > 0.0) { const double c = -r / q; s0 = fmin(s0, c); s1 = fmin(s1, c); s2 = fmin(s2, c); }
+    t = eos_newton(q, r, s1);
+    if ((s0 != s1 && eos_newton(q, r, s0) != t) || (s2 != s1 && eos_newton(q, r, s2) != t)) list[1 + atomicAdd(list, 1)] = i;
+  }
+  const double pgas = rhocgs * e.boltz * t / mu[i], t2 = t * t, prad = e.arad * (t2 * t2) / 3.0;
+  por2[i] = (pgas + prad) / (rho * rho) / e.punit;
+}
+
+__global__ void k_eosfew(int m, const int *idx, const double *val, double *por2)
+{
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j < m) por2[idx[j]] = val[j];
+}
+
+// the buffers of k_eos
+void eos_room(Dev &d, int n)
+{
+  if ((size_t)n <= g_eos.cap) return;
+  cudaStreamSynchronize(d.st);
+  dfree(g_eos.dmu); dfree(g_eos.dlist); dfree(g_eos.dval);
+  if (g_eos.hlist) { cudaFreeHost(g_eos.hlist); g_eos.hlist = 0; }
+  if (g_eos.hval) { cudaFreeHost(g_eos.hval); g_eos.hval = 0; }
+  g_eos.hmu.clear();
+  g_eos.cap = 0;
+  const size_t cap = (size_t)n + n / 8 + 1024;
+  dmalloc(g_eos.dmu, cap); dmalloc(g_eos.dlist, cap + 1); dmalloc(g_eos.dval, cap);
+  CK(cudaMallocHost((void **)&g_eos.hlist, (cap + 1) * sizeof(int)));
+  CK(cudaMallocHost((void **)&g_eos.hval, cap * sizeof(double)));
+  g_eos.cap = cap;
+}
+
+// the pressures of the listed particles, made by the CPU (the stream has been waited for, so the count and the start of the list are here)
+void eos_few(Dev &d, FDev &f)
+{
+  int m = g_eos.hlist[0];
+  if (m <= 0) return;
+  if (m > EOSLIST) CK(cudaMemcpy(g_eos.hlist + 1 + EOSLIST, g_eos.dlist + 1 + EOSLIST, (size_t)(m - EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost));
+  (*g_eos.few)(&m, g_eos.hlist + 1, g_eos.hval);
+  CK(cudaMemcpyAsync(g_eos.dval, g_eos.hval, (size_t)m * sizeof(double), cudaMemcpyHostToDevice, d.st));
+  k_eosfew<<<nblocks(m, 128), 128, 0, d.st>>>(m, g_eos.dlist + 1, g_eos.dval, f.por2);
+  CK(cudaGetLastError());
+}
+
+// the mean molecular weights on the device: sent when they are not the ones it has (they change when particles are removed, or in a relaxation with tresplintmuoff)
+void eos_mu(Dev &d, int n)
+{
+  bool same = g_eos.hmu.size() == (size_t)n;
+  if (same)
+  {
+    int bad = 0;
+#pragma omp parallel for schedule(static) reduction(+ : bad)
+    for (int b = 0; b < n; b += 4096)
+      if (memcmp(&g_eos.hmu[b], g_eos.mu + b, (size_t)std::min(4096, n - b) * 8) != 0) bad++;
+    same = bad == 0;
+  }
+  if (same) return;
+  cudaStreamSynchronize(d.st);
+  g_eos.hmu.assign(g_eos.mu, g_eos.mu + n);
+  CK(cudaMemcpy(g_eos.dmu, g_eos.hmu.data(), (size_t)n * 8, cudaMemcpyHostToDevice));
+}
+
 // Copies the lists the last call left on the devices to list() (the places drain would have given them). ierr: 0 ok, 3 error of CUDA or no lists
 void getlists(int *list, int *ierr)
 {
@@ -3833,10 +3946,14 @@ extern "C"
         if (++nchecked == 1 || nchecked % 100 == 0) fprintf(stderr, "SPHGPU_FECHECK: the velocities and u sent early were the ones the CPU holds (%d calls)\n", nchecked);
       }
       g_fe.valid = false;
+      // the pressure made on the device, or by the CPU now if it left it to the device and the device does not hold what it needs
+      const bool eos = g_eos.on && useb && ndev == 1;
+      if (g_eos.on && !eos && g_eos.need) (*g_eos.need)();
+      if (eos) { eos_room(g_dev[0], n); eos_mu(g_dev[0], n); }
       // what is sent: the velocities, u and the pressure term always (unless they were sent early); the rest unless the devices hold it
       Stager stg;
       const size_t o_vx = fe ? 0 : stg.put(vx, (size_t)n * 8), o_vy = fe ? 0 : stg.put(vy, (size_t)n * 8), o_vz = fe ? 0 : stg.put(vz, (size_t)n * 8), o_u = fe ? 0 : stg.put(u, (size_t)n * 8),
-                   o_por2 = stg.put(por2, (size_t)n * 8);
+                   o_por2 = eos ? 0 : stg.put(por2, (size_t)n * 8);
       size_t o_x = 0, o_y = 0, o_z = 0, o_am = 0, o_hp = 0, o_rho = 0, o_om = 0, o_om0 = 0, o_psi = 0, o_nn = 0, o_first = 0, o_list = 0, o_act = 0, o_tp = 0, o_tiw = 0;
       if (!useb)
       {
@@ -3940,7 +4057,13 @@ extern "C"
           H2S(f.vx, o_vx, (size_t)n * 8); H2S(f.vy, o_vy, (size_t)n * 8); H2S(f.vz, o_vz, (size_t)n * 8);
           H2S(f.u, o_u, (size_t)n * 8);
         }
-        H2S(f.por2, o_por2, (size_t)n * 8);
+        if (eos)
+        {
+          CK(cudaMemsetAsync(g_eos.dlist, 0, sizeof(int), st));
+          k_eos<<<nblocks(nt, 256), 256, 0, st>>>(nt, d.out, f.u, g_eos.dmu, g_eos.p, f.por2, g_eos.dlist);
+          CK(cudaMemcpyAsync(g_eos.hlist, g_eos.dlist, (size_t)(1 + EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost, st));
+        }
+        else H2S(f.por2, o_por2, (size_t)n * 8);
         const double *dx_ = f.x, *dy_ = f.y, *dz_ = f.z, *dam_ = f.am;
         if (!useb)
         {
@@ -4031,6 +4154,7 @@ extern "C"
         const bool mk = (k == 0);
         FView &V = views[k];
         CK(cudaStreamSynchronize(st));
+        if (eos) eos_few(d, f);
         ent[k] = f.hE[0];
         if ((size_t)ent[k] > f.ecap) throw SphError(4, "the lists of the forces do not fit in the buffers");
         V.nent = (int)ent[k];
@@ -4155,6 +4279,22 @@ extern "C"
       // The work the caller has for its CPUs while the devices are busy with phase B (work: a function or NULL).  It must read what the caller keeps
       // in its arrays and write nothing that this call writes (mvx.. udot, uijmax, divv) or reads from the CPU's arrays after this point.
       if (work && *work) (*work)();
+      if (eos && g_it.check)
+      {
+        // (a test, SPHGPU_INTCHECK) the pressures of the device are the ones the CPU has just made
+        std::vector<double> a(n);
+        CK(cudaStreamSynchronize(g_dev[0].st));
+        CK(cudaMemcpy(a.data(), g_fdev[0].por2, (size_t)n * 8, cudaMemcpyDeviceToHost));
+        static long long ncalls = 0, nfew = 0, nbad = 0;
+        ncalls++;
+        nfew += g_eos.hlist[0];
+        for (int i = p0 - 1; i < p0 - 1 + nt; i++)
+          if (memcmp(&a[i], &por2[i], 8) != 0 && nbad++ == 0)
+            fprintf(stderr, "StarSmasher (SPHGPU_INTCHECK): the pressure of particle %d differs between the device and the CPU: %.17g, %.17g\n", i + 1, a[i], por2[i]);
+        if (nbad > 0) { fflush(stderr); abort(); }
+        if (ncalls == 1 || ncalls % 100 == 0)
+          fprintf(stderr, "SPHGPU_INTCHECK: the pressures of the device are the CPU's (%lld calls, %.1f particles a call left to the CPU)\n", ncalls, (double)nfew / ncalls);
+      }
       if (g_it.early_ok)
       {
         int_early();
@@ -4338,6 +4478,16 @@ extern "C"
     g_it.gind = gind;
     g_it.ginv_n = *n_;
     g_it.ginv_valid = true;
+  }
+
+  // on=1: the next forces make the pressure on the device if they can (see EosState).  mu: the mean molecular weights; c: the constants in the order of EosPar; need, few: see EosState
+  void gpu_sph_eos_(int *on, double *mu, double *c, void (**need)(void), void (**few)(int *, int *, double *))
+  {
+    g_eos.on = *on != 0;
+    g_eos.mu = mu;
+    memcpy(&g_eos.p, c, sizeof(EosPar));
+    g_eos.need = *need;
+    g_eos.few = *few;
   }
 
   // nrelax=1: the drag of relax.f (on=0: none)
