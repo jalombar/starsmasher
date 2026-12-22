@@ -473,6 +473,11 @@ c     gpu_tree_available first
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
       end
 
+      subroutine gpu_tree_send(n, nnode, nwork, ph, nh)
+      integer n,nnode,nwork
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
       subroutine gpu_tree_launch(n, nnode, nwork, nkernel, theta2)
       integer n,nnode,nwork,nkernel
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'

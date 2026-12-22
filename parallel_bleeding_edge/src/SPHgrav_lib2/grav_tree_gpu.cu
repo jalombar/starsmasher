@@ -940,6 +940,16 @@ __global__ void k_sort_count(const int *work, const float4 *nf, const int n, int
       atomicAdd(&cnt[i], sh[i]);
 }
 
+// 2h of the particles and the largest 2h of the nodes, which came after the rest (gpu_tree_send_), put in their places
+__global__ void k_put_h(const int n, const int nnode, const float *ph, const float *nh, float4 *pb, float4 *nf)
+{
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n || i < nnode; i += gridDim.x * blockDim.x)
+  {
+    if (i < n) pb[i].w = ph[i];
+    if (i < nnode) nf[4 * i + 1].w = nh[i];
+  }
+}
+
 // for each class, the place of its first leaf in the new list: the classes with the larger cells come first (one block of 1024 threads, two classes each)
 __global__ void k_sort_scan(int *cnt)
 {
@@ -1012,6 +1022,7 @@ unsigned char *h_need = NULL;
 int4 *h_ni = NULL;
 int *h_work = NULL;
 D4 *h_out = NULL;
+float *h_ph = NULL, *h_nh = NULL;   // 2h of the particles and of the nodes, when the rest was sent before them (gpu_tree_send_)
 size_t cap_n = 0, cap_node = 0;
 
 // what a device holds
@@ -1019,6 +1030,7 @@ struct TreeDev
 {
   int dev, nsm;
   float4 *pa, *pb, *nf;
+  float *ph, *nh;
   unsigned char *need;
   int4 *ni;
   int *work, *work2, *sortcnt;     // the leaves to do, as the host gave them, and in the order of the first pass; the classes of the counting sort
@@ -1039,7 +1051,7 @@ struct TreeDev
   int plo, phi;      // the particles of those leaves: plo .. phi (0-based, in the order of the tree)
   int nlaunch;
   bool longstk;      // the stack of TREE_STK was not enough once: the kernels with TREE_STKLONG are used from then on
-  TreeDev() : dev(0), nsm(0), pa(NULL), pb(NULL), nf(NULL), need(NULL), ni(NULL), work(NULL), work2(NULL), sortcnt(NULL), out(NULL), counter(NULL), st(NULL),
+  TreeDev() : dev(0), nsm(0), pa(NULL), pb(NULL), nf(NULL), ph(NULL), nh(NULL), need(NULL), ni(NULL), work(NULL), work2(NULL), sortcnt(NULL), out(NULL), counter(NULL), st(NULL),
               cn(0), cnode(0), cwork(0), events(false), counter2(NULL), hcount(NULL), hdone(NULL), hrec(NULL), pdesc(NULL), part(NULL), poolcap(0),
               nk(0), off(0), cnt(0), plo(0), phi(-1), nlaunch(0), longstk(false) { memset(&a1, 0, sizeof(a1)); memset(&a2, 0, sizeof(a2)); }
 };
@@ -1062,6 +1074,7 @@ std::vector<TreeDev> tdev;
 std::vector<double> tspeed;      // leaves per ms of each device, relative to the fastest, smoothed over the calls
 int t_first = 0, t_nd = 1;       // the devices of the call in flight
 int t_pending = 0;
+int t_sent = 0, t_sn = 0, t_snode = 0, t_swork = 0;   // gpu_tree_send_ has queued the copies of a tree of t_sn particles, t_snode nodes and t_swork leaves
 int t_nwork = 0;
 TreeStats *t_host_st = NULL;      // pinned: one for each device, where the counts come back (the copy is asynchronous)
 
@@ -1074,6 +1087,9 @@ void free_host()
   if (h_ni) cudaFreeHost(h_ni);
   if (h_work) cudaFreeHost(h_work);
   if (h_out) cudaFreeHost(h_out);
+  if (h_ph) cudaFreeHost(h_ph);
+  if (h_nh) cudaFreeHost(h_nh);
+  h_ph = h_nh = NULL;
   h_pa = h_pb = h_nf = NULL;
   h_need = NULL;
   h_ni = NULL;
@@ -1119,10 +1135,11 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
   }
   if (n > d.cn)
   {
-    if (d.pa) { cudaFree(d.pa); cudaFree(d.pb); cudaFree(d.need); cudaFree(d.out); }
+    if (d.pa) { cudaFree(d.pa); cudaFree(d.pb); cudaFree(d.need); cudaFree(d.out); cudaFree(d.ph); }
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.pa, n * sizeof(float4)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.pb, n * sizeof(float4)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.need, n));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.ph, n * sizeof(float)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.out, n * sizeof(D4)));
     d.cn = n;
   }
@@ -1131,9 +1148,10 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
   if (nnode > d.cnode)
   {
     const size_t c = nnode + nnode / 4;
-    if (d.nf) { cudaFree(d.nf); cudaFree(d.ni); }
+    if (d.nf) { cudaFree(d.nf); cudaFree(d.ni); cudaFree(d.nh); }
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.nf, c * 4 * sizeof(float4)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.ni, c * sizeof(int4)));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.nh, c * sizeof(float)));
     d.cnode = c;
   }
   if (nwork > d.cwork)
@@ -1251,6 +1269,22 @@ void divide_work(const int nw, const int nd, std::vector<int> &cnt)
       }
 }
 
+// the devices of the calls: their number, and the first one (cur: the current device)
+int tree_devices(const int cur, int &first)
+{
+  const int nd = SPHgrav::ndev > 1 ? SPHgrav::ndev : 1;
+  first = nd > 1 ? SPHgrav::dev0 : cur;
+  if ((int)tdev.size() != nd || t_first != first)
+  {
+    tdev.assign(nd, TreeDev());
+    tspeed.assign(nd, 1.0);
+    for (int k = 0; k < nd; k++)
+      tdev[k].dev = first + k;
+  }
+  t_first = first;
+  return nd;
+}
+
 } // namespace
 
 extern "C"
@@ -1269,6 +1303,13 @@ extern "C"
   void gpu_tree_reserve_(int *n_, int *nnode_, void **pa, void **pb, void **pneed, void **pnf, void **pni, void **pwork, void **pout)
   {
     const size_t n = *n_, nnode = *nnode_;
+    if (t_sent)
+    {
+      // (a tree that was sent and never visited: its copies must not find these buffers half written, or gone)
+      CUDA_SAFE_CALL(cudaSetDevice(tdev[0].dev));
+      CUDA_SAFE_CALL(cudaDeviceSynchronize());
+      t_sent = 0;
+    }
     if (n > cap_n || nnode > cap_node || h_pa == NULL)
     {
       free_host();
@@ -1281,6 +1322,8 @@ extern "C"
       h_ni = (int4 *)hostalloc(nnd * sizeof(int4));
       h_work = (int *)hostalloc(nn * sizeof(int));
       h_out = (D4 *)hostalloc(nn * sizeof(D4));
+      h_ph = (float *)hostalloc(nn * sizeof(float));
+      h_nh = (float *)hostalloc(nnd * sizeof(float));
       cap_n = nn;
       cap_node = nnd;
     }
@@ -1293,23 +1336,53 @@ extern "C"
     *pout = h_out;
   }
 
+  // The buffers that Fortran has filled are complete but for what comes from the smoothing lengths, pb(4,:) and nf(8,:): their copies are queued now, and gpu_tree_launch_ sends only
+  // those two, which the caller puts in ph(n) and nh(nnode) and not in pb and nf.  The buffers must not change until then.  With several devices nothing is queued (what each one
+  // does is known at the launch) and ph and nh come back NULL: the caller goes on with pb and nf.
+  void gpu_tree_send_(int *n_, int *nnode_, int *nwork_, void **ph, void **nh)
+  {
+    const int n = *n_, nnode = *nnode_, nwork = *nwork_;
+    *ph = *nh = NULL;
+    if (nwork <= 0 || t_pending || SPHgrav::ndev > 1) return;
+    int cur = 0, first = 0;
+    CUDA_SAFE_CALL(cudaGetDevice(&cur));
+    tree_devices(cur, first);
+    TreeDev &d = tdev[0];
+    ensure_dev(d, (size_t)n, (size_t)nnode, (size_t)nwork);
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d.pa, h_pa, (size_t)n * sizeof(float4), cudaMemcpyHostToDevice, 0));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d.pb, h_pb, (size_t)n * sizeof(float4), cudaMemcpyHostToDevice, 0));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d.need, h_need, (size_t)n, cudaMemcpyHostToDevice, 0));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d.nf, h_nf, (size_t)nnode * 4 * sizeof(float4), cudaMemcpyHostToDevice, 0));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d.ni, h_ni, (size_t)nnode * sizeof(int4), cudaMemcpyHostToDevice, 0));
+    CUDA_SAFE_CALL(cudaMemcpyAsync(d.work, h_work, (size_t)nwork * sizeof(int), cudaMemcpyHostToDevice, 0));
+    CUDA_SAFE_CALL(cudaSetDevice(cur));
+    t_sent = 1;
+    t_sn = n;
+    t_snode = nnode;
+    t_swork = nwork;
+    *ph = h_ph;
+    *nh = h_nh;
+  }
+
   // Queue the copies, the kernel and the copy back of the result on the devices of the process, and return.
   void gpu_tree_launch_(int *n_, int *nnode_, int *nwork_, int *nkernel_, double *theta2_)
   {
     const int n = *n_, nnode = *nnode_, nwork = *nwork_, nk = *nkernel_;
     assert(!t_pending);
     read_env();
-    int cur = 0;
+    int cur = 0, first = 0;
     CUDA_SAFE_CALL(cudaGetDevice(&cur));
-    int nd = SPHgrav::ndev > 1 ? SPHgrav::ndev : 1;
-    const int first = nd > 1 ? SPHgrav::dev0 : cur;
-    if ((int)tdev.size() != nd || t_first != first)
+    const int dev_sent = t_sent ? tdev[0].dev : -1;
+    const int nd = tree_devices(cur, first);
+    const bool sent = t_sent && nd == 1 && dev_sent == first && t_sn == n && t_snode == nnode && t_swork == nwork;
+    if (t_sent && !sent)
     {
-      tdev.assign(nd, TreeDev());
-      tspeed.assign(nd, 1.0);
-      for (int k = 0; k < nd; k++)
-        tdev[k].dev = first + k;
+      // (the tree of this call is not the one that was sent: it does not happen, but 2h is in ph and nh)
+      fprintf(stderr, "\nStarSmasher: the tree gravity on the gpus was launched for another tree than the one sent.\n\n");
+      fflush(stderr);
+      exit(EXIT_FAILURE);
     }
+    t_sent = 0;
     if (nd > 16)
     {
       fprintf(stderr, "\nStarSmasher: the tree gravity on the gpus is made for at most 16 devices per process, ngpuperrank gives %d.\n\n", nd);
@@ -1318,7 +1391,6 @@ extern "C"
     }
     if (t_host_st == NULL)
       t_host_st = (TreeStats *)hostalloc(16 * sizeof(TreeStats));
-    t_first = first;
     t_nd = nd;
     t_nwork = nwork;
     std::vector<int> cnt;
@@ -1346,7 +1418,13 @@ extern "C"
     {
       TreeDev &d = tdev[k];
       ensure_dev(d, (size_t)n, (size_t)nnode, (size_t)std::max(d.cnt, 1));
-      if (d.cnt > 0)
+      if (d.cnt > 0 && sent)
+      {
+        CUDA_SAFE_CALL(cudaMemcpyAsync(d.ph, h_ph, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, 0));
+        CUDA_SAFE_CALL(cudaMemcpyAsync(d.nh, h_nh, (size_t)nnode * sizeof(float), cudaMemcpyHostToDevice, 0));
+        k_put_h<<<std::min(256, (std::max(n, nnode) + 255) / 256), 256>>>(n, nnode, d.ph, d.nh, d.pb, d.nf);
+      }
+      else if (d.cnt > 0)
       {
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.pa, h_pa, (size_t)n * sizeof(float4), cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.pb, h_pb, (size_t)n * sizeof(float4), cudaMemcpyHostToDevice, 0));
@@ -1354,6 +1432,9 @@ extern "C"
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.nf, h_nf, (size_t)nnode * 4 * sizeof(float4), cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.ni, h_ni, (size_t)nnode * sizeof(int4), cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.work, h_work + d.off, (size_t)d.cnt * sizeof(int), cudaMemcpyHostToDevice, 0));
+      }
+      if (d.cnt > 0)
+      {
         CUDA_SAFE_CALL(cudaMemsetAsync(d.counter, 0, sizeof(int), 0));
         CUDA_SAFE_CALL(cudaMemsetAsync(d.st, 0, sizeof(TreeStats), 0));
         CUDA_SAFE_CALL(cudaMemsetAsync(d.hcount, 0, 2 * sizeof(int), 0));
