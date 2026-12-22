@@ -901,6 +901,7 @@ contains
 !     particles
 !     that were done).
   subroutine gpu_visit_finish(gx, gy, gz, gpot)
+    use gpusph_mod, only: gi_limok
     real(dp), intent(inout) :: gx(*), gy(*), gz(*), gpot(*)
     integer :: i, ig, ierr
     if (.not. gt_pend) stop 'gravtree: gpu_visit_finish without a visit'
@@ -909,10 +910,12 @@ contains
        if (ierr == 1) then
           write (6, '(a)') 'gravtree: the stack of the tree visit on the gpu had no room (see TREE_STK in grav_tree_gpu.cu)'
           stop 'gravtree: no room in the lists of the visit on the gpu'
-       else if (ierr /= 0) then
+       else if (ierr > 0) then
           write (6, '(a)') 'gravtree: the pool of the chunks of the leaves with a long list had no room on the gpu'
           stop 'gravtree: no room in the pool of the visit on the gpu'
        end if
+       ! the visit was done again: the limits of the step that the device made from its first results are not those of these ones (tstep makes them)
+       if (ierr < 0) gi_limok = .false.
     end if
     gt_pend = .false.
 

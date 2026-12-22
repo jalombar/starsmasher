@@ -2460,23 +2460,34 @@ def t_gpu_integ(ctx):
     the sums are equal.  An unrelaxed polytrope (nrelax=0, the gravity of the tree on the GPU) is run with ngpusph=7 and 3: by default, with SPHGPU_NOINT=1 (the step as it was), with SPHGPU_INTCHECK=1 (every
     array the device holds is compared with the CPU's at every step, bit by bit, and the run stops at a difference), and with every 7th particle left to the CPU (SPHGPU_FLAGMOD) with the check and
     without the integration on the device; with 7 also with the pressure for the forces made by the CPU (SPHGPU_NOEOS), with the gravity started before the forces
-    (SPHGPU_GRAVFIRST) and with the construction of the tree never and always interrupted by the forces (SPHGPU_TREESPLIT=0, 1), and all of these in a relaxation with the plain drag (nrelax=1).  The energies of every row and the bytes of every dump must be those of
+    (SPHGPU_GRAVFIRST), with the construction of the tree never and always interrupted by the forces (SPHGPU_TREESPLIT=0, 1), with the forces not queued behind the smoothing lengths
+    (SPHGPU_NOAHEAD), with the step dt of the CPU (SPHGPU_NODTDEV) and with a wrong last bit in every 3rd dt that the device makes (SPHGPU_DTWRONG: what it did with it must be dropped) and with the path of the devices with slow and with fast double precision (SPHGPU_FASTDP), and all of these in a relaxation with the plain drag (nrelax=1); and in a relaxation with the gravity in the dt (cn2) in which every visit of the tree is done again (STARSMASHER_TREE_POOL).  The energies of every row and the bytes of every dump must be those of
     SPHGPU_NOINT=1, and log0.sph must say that the device went on and was collected.
     """
     out = []
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24)
-    paths = (('noeos', {'SPHGPU_NOEOS': '1'}), ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}), ('split0', {'SPHGPU_TREESPLIT': '0'}), ('split1', {'SPHGPU_TREESPLIT': '1'}))
+    paths = (('noeos', {'SPHGPU_NOEOS': '1'}), ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}), ('split0', {'SPHGPU_TREESPLIT': '0'}), ('split1', {'SPHGPU_TREESPLIT': '1'}),
+             ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}), ('dtwrong', {'SPHGPU_DTWRONG': '3', 'SPHGPU_INTCHECK': '1'}),
+             ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}))
+    heavy = {'STARSMASHER_TREE_HEAVY': '24'}
     cases = (('g7', dict(ngpusph=7), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'})) + paths +
-                                      (('fm7check', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_INTCHECK': '1'}), ('fm7off', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_NOINT': '1'}))),
+                                      (('fm7check', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_INTCHECK': '1'}), ('fm7off', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_NOINT': '1'}),
+                                       ('fm7dp0', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_FASTDP': '0'}), ('fm7dp1', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_FASTDP': '1'}),
+                                       ('fm100', {'SPHGPU_FLAGMOD': '100'}), ('fm100check', {'SPHGPU_FLAGMOD': '100', 'SPHGPU_INTCHECK': '1'}), ('fm100off', {'SPHGPU_FLAGMOD': '100', 'SPHGPU_NOINT': '1'}))),
              ('g3', dict(ngpusph=3), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'}))),
-             ('relax', dict(ngpusph=7, nrelax=1, trelax=1.0), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'})) + paths))
+             ('relax', dict(ngpusph=7, nrelax=1, trelax=1.0), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'})) + paths),
+             # the gravity is in the dt (cn2) and the pool of the chunks of the heavy leaves is always too small: each visit is done again after the device has read its results
+             ('redo', dict(ngpusph=7, nrelax=1, trelax=1.0, n=3000, treeacc=0.3, nleafgrav=8, cn2='0.02d0', tf=0.3, dtout=0.3),
+              (('off', dict(heavy, SPHGPU_NOINT='1')), ('default', heavy), ('pool', dict(heavy, STARSMASHER_TREE_POOL='20')),
+               ('poolcheck', dict(heavy, STARSMASHER_TREE_POOL='20', SPHGPU_INTCHECK='1')))))
     names_env = sorted(set(k for _, _, modes in cases for _, env in modes for k in env))
     saved = {k: os.environ.get(k) for k in names_env}
     try:
         for tag, extra, modes in cases:
             ref = None
+            fm = {}
             for mode, env in modes:
                 for k in names_env:
                     os.environ.pop(k, None)
@@ -2484,11 +2495,15 @@ def t_gpu_integ(ctx):
                 d = ctx.dir('gi_%s_%s' % (tag, mode))
                 p, e = run(ctx.exe, d, np=1, **dict(base, **extra))
                 names = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+                if p.returncode != 0 or 'less room than the ones of the entries' in p.stderr:
+                    raise Fail('%s, mode %s: the run stopped (code %d) or complained\n%s' % (tag, mode, p.returncode, (p.stdout + p.stderr)[-1500:]))
+                if mode.startswith('pool') and 'the pool of 20 chunks' not in p.stderr:
+                    raise Fail('%s, mode %s: no visit was done again' % (tag, mode))
                 if not names:
                     raise Fail('ngpusph=%s, mode %s: no dump was written\n%s' % (extra['ngpusph'], mode, (p.stdout + p.stderr)[-800:]))
                 got = (energies(e), [(f, open(os.path.join(d, f), 'rb').read()) for f in names])
-                if mode.startswith('fm7'):
-                    pass            # (compared with the other particle-left-to-the-CPU run, below)
+                if mode.startswith('fm'):
+                    pass            # (compared with the other runs with the same particles left to the CPU, below)
                 elif ref is None:
                     ref = got
                 elif got[0] != ref[0]:
@@ -2504,11 +2519,24 @@ def t_gpu_integ(ctx):
                 if mode == 'off' and m:
                     raise Fail('SPHGPU_NOINT=1 did not turn the integration on the device off')
                 out.append('%s %s: %d rows, %d dumps%s' % (tag, mode, len(got[0]), len(got[1]), ', collected %s of %s' % (m.group(3), m.group(2)) if m else ''))
-                if mode == 'fm7check':
-                    fm = got
-                elif mode == 'fm7off':
-                    if got[0] != fm[0] or got[1] != fm[1]:
-                        raise Fail('with particles left to the CPU the integration on the device changes a bit')
+                a = re.search(r'forces queued behind the smoothing lengths (\d+), used (\d+)', log)
+                b = re.search(r'went on with the dt made there (\d+) times, dt with other bits than the one of the CPU (\d+)', log)
+                if extra['ngpusph'] == 7 and mode in ('default', 'check', 'fm100', 'fm100check') and (not a or int(a.group(2)) == 0):
+                    raise Fail('%s, mode %s: the forces were not queued behind the smoothing lengths (log0.sph: %s)' % (tag, mode, a.group(0) if a else 'no counters'))
+                if mode == 'noahead' and (not a or int(a.group(1)) != 0):
+                    raise Fail('SPHGPU_NOAHEAD=1 did not turn off the forces queued behind the smoothing lengths')
+                if mode == 'default' and (not b or int(b.group(1)) == 0):
+                    raise Fail('%s, mode %s: the device did not go on with the dt it makes (log0.sph: %s)' % (tag, mode, b.group(0) if b else 'no counters'))
+                if mode == 'nodtdev' and (not b or int(b.group(1)) != 0):
+                    raise Fail('SPHGPU_NODTDEV=1 did not turn off the dt made on the device')
+                if mode == 'dtwrong' and (not b or int(b.group(2)) == 0):
+                    raise Fail('SPHGPU_DTWRONG=3: no wrong dt was found')
+                if mode.startswith('fm'):
+                    k = re.match(r'fm\d+', mode).group(0)
+                    if k not in fm:
+                        fm[k] = got
+                    elif got[0] != fm[k][0] or got[1] != fm[k][1]:
+                        raise Fail('with particles left to the CPU (%s) the integration on the device changes a bit' % mode)
     finally:
         for k, v in saved.items():
             if v is None:

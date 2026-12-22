@@ -3585,6 +3585,13 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
   int res = g_fa.nnmax + g_fa.nnmax / 4 > FLRES ? g_fa.nnmax + g_fa.nnmax / 4 : FLRES, lb = 1;
   while ((1 << lb) <= res) lb++;
   if (tb + lb > 31) return;
+  if (f.ccap < f.ecap)      // (ahead_grow and the allocation of the forces keep it so: an entry may have its coefficients at its own number)
+  {
+    static bool said = false;
+    if (!said) fprintf(stderr, "StarSmasher (sph_gpu): the array of the coefficients has less room than the ones of the entries: no forces ahead\n");
+    said = true;
+    return;
+  }
   if (!g_fa.ev)
   {
     CK(cudaEventCreateWithFlags(&g_fa.ev, cudaEventDisableTiming));
@@ -3680,7 +3687,10 @@ bool ahead_usable(const FPar &P, bool ok, int n, const std::vector<SphOut> &psre
 // made as without FAhead, those of the next steps fit.  Nothing of a step is in these arrays when it is called.
 void ahead_grow(Dev &d, FDev &f)
 {
-  const size_t e = g_fa.neede > f.ecap ? g_fa.neede + g_fa.neede / 8 + 1024 : 0, c = g_fa.needc > f.ccap ? g_fa.needc + g_fa.needc / 8 + 1024 : 0;
+  const size_t e = g_fa.neede > f.ecap ? g_fa.neede + g_fa.neede / 8 + 1024 : 0;
+  size_t c = g_fa.needc > f.ccap ? g_fa.needc + g_fa.needc / 8 + 1024 : 0;
+  // (c never has less room than the other arrays: where the coefficients are not in blocks of 32 (cil=0), entry e has its own at c[e])
+  if (std::max(e, f.ecap) > std::max(c, f.ccap)) c = std::max(e, f.ecap);
   g_fa.neede = g_fa.needc = 0;
   if ((e == 0 && c == 0) || g_fa.nogrow) return;
   size_t mfree = 0, mtotal = 0, b1 = 0;
@@ -4633,6 +4643,8 @@ extern "C"
           int ratio = 0;
           CK(cudaDeviceGetAttribute(&ratio, cudaDevAttrSingleToDoublePrecisionPerfRatio, d.id));
           f.fastdp = (ratio > 0 && ratio <= 8) ? 1 : 0;
+          const char *e = getenv("SPHGPU_FASTDP");      // (a test: 0 or 1, the path of the other devices, with the same bits)
+          if (e) f.fastdp = atoi(e) ? 1 : 0;
         }
         // What only the devices with fast double precision use (the layout by warps with one device, the sort beside the pair kernel) is not prepared for the others, or with
         // several devices: the host that launches the work of a device after another loses the time of every launch.
