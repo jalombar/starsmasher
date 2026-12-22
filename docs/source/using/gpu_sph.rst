@@ -255,6 +255,22 @@ from 17.7 to 14.6 ms (-17%) (H100, 8 threads), the star of 499860 particles from
 The three changes together (the pressure on the device, the forces first, the limits): from 15.5 to 13.4 ms (-14%) and
 from 18.0 to 14.6 ms (-19%) at the pericentre, from 32.2 to 26.1 ms (-19%) and from 39.1 to 33.7 ms (-14%) for the star.
 
+The forces queued behind the smoothing lengths (one device)
+-----------------------------------------------------------
+
+When the device goes on by itself with the next step (see above) it has all that the pair sums of the forces need as soon as its smoothing lengths are done: the lists, the velocities, u, and the pressure that it makes.  The CPUs
+came to queue them 1 to 2 ms later (L40S, 8 threads), and the device waited.  Now the pressure, the counts of the entries and the pair kernel are queued together with the smoothing lengths, before these are solved.
+The particles that the CPUs have to solve, and those whose pressure they have to make, are left out: a number of entries (255, or more if a particle that the CPUs solved in the step before had nearly as many neighbours) is set aside for each at its place in the order, and when the CPUs have given what was missing a second kernel makes them
+beside the first.  The entries set aside and not used get no key, so the sums on the neighbours have the same terms in the same order.  If the parameters of the forces are not those of the step before, or the lists do not fit in the
+buffers, what was queued is not used and the forces are made as before (and the buffers are made larger for the steps that follow).  ``SPHGPU_NOAHEAD=1`` turns this off.
+
+The device also goes on with the step dt before the CPUs have seen the candidates of it: it makes dt from them with the formula of ``tstep`` (the root in place of the power 0.25 of the C library) and starts the next step.  The CPUs make
+the exact dt of the same candidates a moment later, as they did; if its bits are others, what the device did is dropped and the step starts from the arrays of the CPUs, and the next time the device waits for them.
+``SPHGPU_NODTDEV=1`` turns this off, and ``SPHGPU_DTWRONG=k`` (a test of the code) makes every k-th dt of the device wrong by its last bit.  Neither changes a bit of the results; ``log0.sph`` counts both at the end of the run.
+
+Measured on an L40S with 8 threads (mean step of 3 repetitions alternated with the code before the change, the same dumps in all of them): the collision of two Suns (199908 particles) at its start 9.79 -> 8.54 ms (-13%), in the middle
+11.67 -> 10.42 (-11%), at the pericentre 11.12 -> 9.83 (-12%) and late 11.58 -> 10.54 (-9%), the star of 499860 particles 21.24 -> 18.62 (-12%).  The star of 2 million particles does not change (105.8 and 105.9 ms).
+
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
 
