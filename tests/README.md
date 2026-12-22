@@ -41,6 +41,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `guard_neighbors` | Exhausting the neighbour list stops the run with a message rather than corrupting memory. |
 | `guard_ngravprocs` | Asking for more gravity processes than there are GPUs is clamped, not fatal. |
 | `periodic` | A fully periodic box conserves momentum and energy and has no density seam at its faces. |
+| `visible_gpus` | The GPUs counted are those `CUDA_VISIBLE_DEVICES` leaves to the run, not all those of the node. |
 | `periodic_block` | Block timesteps in a periodic box agree with shared ones and keep every particle in the box. |
 | `guard_periodic` | A periodic box too small for the kernel stops the run with a message. |
 | `notfinite` | A NaN or an infinity in the state stops the run at once, with a message and an error code, before any file is written; so do a step of zero and one that is lost in the last digit of the time. |

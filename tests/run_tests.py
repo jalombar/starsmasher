@@ -496,6 +496,40 @@ def t_gpu_hilo(ctx):
         close(res[0][i], res[1][i], 1e-6, '%s, ngravhilo=0 vs 1' % name)
     return 'ngravhilo=0 and 1 agree on W, U and Etot to 1e-6'
 
+def t_visible_gpus(ctx):
+    """The GPUs counted are those CUDA_VISIBLE_DEVICES leaves, not all those of the node.
+
+    With one GPU left of eight (a false nvidia-smi and SLURM_GPUS_ON_NODE say eight) and several ranks, the ranks used to ask for GPUs that
+    CUDA does not show them, and the run stopped.
+    """
+    if not ctx.exe.endswith('_gpu_sph') or sh('nvidia-smi -L', check=False).returncode:
+        raise Skip('no GPU')
+    d = ctx.dir('visible_gpus')
+    fake = os.path.join(d, 'bin')
+    os.makedirs(fake)
+    smi = os.path.join(fake, 'nvidia-smi')
+    open(smi, 'w').write('#!/bin/sh\nfor i in 0 1 2 3 4 5 6 7; do echo "GPU $i: test"; done\n')
+    os.chmod(smi, 0o755)
+    old = {k: os.environ.get(k) for k in ('PATH', 'SLURM_GPUS_ON_NODE', 'CUDA_VISIBLE_DEVICES')}
+    try:
+        os.environ['PATH'] = fake + ':' + os.environ['PATH']
+        os.environ['SLURM_GPUS_ON_NODE'] = '8'
+        os.environ['CUDA_VISIBLE_DEVICES'] = (old['CUDA_VISIBLE_DEVICES'] or '0').split(',')[0]
+        p, e = run(ctx.exe, d, np=4, **dict(POLY, n=1000, tf=0.1, ngravprocs=0))
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    if p.returncode:
+        raise Fail('the run ended with code %d\n%s' % (p.returncode, p.stderr[-800:]))
+    log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+    m = re.findall(r'^\s*ngravprocs=\s*(-?\d+)', log, re.M)
+    if not m or int(m[-1]) != 1:
+        raise Fail('one GPU is visible and the gravity processes are %s' % (m[-1] if m else 'not in log0.sph'))
+    return 'one GPU of eight visible: one gravity process of four ranks (%d energies)' % len(energies(e))
+
 def t_gpu_tree(ctx):
     """The tree gravity on the GPU (ngravtree=2) agrees with the tree on the CPUs (ngravtree=1).
 
@@ -1033,6 +1067,7 @@ TESTS = {
     'restart_relax':    t_restart_relax,
     'restart_binary':   t_restart_binary,
     'gpu_hilo':         t_gpu_hilo,
+    'visible_gpus':     t_visible_gpus,
     'gpu_tree':         t_gpu_tree,
     'gravity_auto':     t_gravity_auto,
     'guard_ngravprocs': t_guard_ngravprocs,
