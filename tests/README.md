@@ -47,6 +47,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `hdf5_dump` | `nhdf5=1` writes an `out*.h5` that equals `out*.sph` bit for bit, and `nhdf5=2` the same files without `out*.sph`. Skipped unless the build has HDF5 (`make HDF5=1`, or `--hdf5`) and `h5py` is installed. |
 | `restart_dtout` | A run resumed with another `dtout` writes its next snapshot at the next multiple of it, and warns before it writes over older files. |
 | `run_numbers` | The eleventh start in a directory writes `energy10.sph` and `log10.sph`, ends, and leaves the older files as they are. |
+| `eat_file` | With `reat` positive the records of the swallowed particles are in `eat0.sph` when `sph.opacity` or `sph.eos` is read too, and the table is left as it was. |
 
 The last four exist because each corresponds to a real defect: results that
 depended on rank count, a CPU/GPU disagreement, an unbounded write past the end

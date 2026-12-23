@@ -756,6 +756,66 @@ def t_run_numbers(ctx):
         raise Fail('log10.sph does not name energy10.sph')
     return 'energy10.sph and log10.sph written, the older files untouched'
 
+def write_opacity_table(path):
+    """A constant opacity, in the layout of sph.opacity (log rho, log T, two opacities)."""
+    with open(path, 'w') as f:
+        f.write('# rho bins, temp bins\n# rho, temp, local, pseudo opacity\n5 5\n')
+        for i in range(5):
+            for j in range(5):
+                f.write('%g %g 0.4 0.4\n' % (-18 + 6 * i, 1 + 2 * j))
+
+def write_eos_table(path):
+    """An ionized ideal gas of one composition, in the layout of sph.eos."""
+    mh, kb, mu = 1.67262158e-24, 1.380649e-16, 0.6173
+    with open(path, 'w') as f:
+        f.write('0.70 = X\n0.28 = Y\n0.02 = Z\nabar\nzbar\n')
+        f.write('19 -14 4 1\n11 9 19 1\nnames\nunits\n')
+        for r in range(-14, 5):
+            for u in range(9, 20):
+                logt = math.log10(2.0 / 3.0 * mu * mh / kb) + u
+                f.write('%d %d %.8f %g %.8e\n' % (r, u, logt, mu, 2.0 / 3.0 * 10.0 ** (r + u)))
+
+def t_eat_file(ctx):
+    """With reat>0 the records of the swallowed particles go to eat0.sph, also when tables are read.
+
+    A relaxed star starts close to a point mass that swallows what comes within
+    reat of it, once with radiative cooling (which reads sph.opacity) and once
+    with the tabulated equation of state (which reads sph.eos).  Both times the
+    records must be in eat0.sph and the table must be as it was.
+    """
+    d = ctx.dir('eat_relax')
+    p, _ = run(ctx.exe, d, np=ctx.np, **dict(POLY, n=2000, tf=2, dtout=1))
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the relaxation produced no snapshot to use as a start file\n'
+                   + p.stdout[-800:])
+    for tag, table, writer, extra in (
+            ('cooling', 'sph.opacity', write_opacity_table, dict(ncooling=1)),
+            ('eos', 'sph.eos', write_eos_table, dict(neos=2))):
+        d2 = ctx.dir('eat_' + tag)
+        shutil.copy(snaps[-1], os.path.join(d2, 'star.sph'))
+        path = os.path.join(d2, table)
+        writer(path)
+        before = open(path, 'rb').read()
+        p, _ = run(ctx.exe, d2, np=ctx.np, init="'hyp'", timeout=600, tf=0.05,
+                   dtout=0.05, nrelax=0, startfile1="'star.sph'", mbh='0.02d0',
+                   sep0='0.3d0', rp='0.1d0', e0='1d0', reat='0.15d0', ngravprocs=1,
+                   **extra)
+        log = os.path.join(d2, 'log0.sph')
+        text = open(log).read() if os.path.exists(log) else ''
+        if 'Throwing away' not in text:
+            raise Fail('%s: no particle was swallowed\n' % tag
+                       + (text[-1500:] + p.stdout[-600:] + p.stderr[-600:]))
+        if open(path, 'rb').read() != before:
+            raise Fail('%s: %s was written to' % (tag, table))
+        eat = os.path.join(d2, 'eat0.sph')
+        if not os.path.exists(eat) or os.path.getsize(eat) == 0:
+            raise Fail('%s: eat0.sph is empty (files: %s)'
+                       % (tag, ' '.join(sorted(os.listdir(d2)))))
+        if os.path.exists(os.path.join(d2, 'fort.43')):
+            raise Fail('%s: records were written to fort.43' % tag)
+    return 'eat0.sph holds the records with sph.opacity and with sph.eos, tables unchanged'
+
 # ------------------------------------------------------- periodic boxes ---
 #
 # A periodic run starts from particles written by a script (iname='pbx'), in
@@ -1076,6 +1136,7 @@ TESTS = {
     'hdf5_dump':        t_hdf5_dump,
     'restart_dtout':    t_restart_dtout,
     'run_numbers':      t_run_numbers,
+    'eat_file':         t_eat_file,
 }
 
 # ------------------------------------------------------------------- main ---
