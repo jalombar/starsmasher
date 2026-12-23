@@ -132,7 +132,8 @@ something changed.  These tell you whether the answer is right.
        construction of the tree never or always interrupted by them (``SPHGPU_TREESPLIT``), the forces not queued
        behind the smoothing lengths (``SPHGPU_NOAHEAD``), the dt of the CPU (``SPHGPU_NODTDEV``) and a dt of the
        device with a wrong last bit now and then (``SPHGPU_DTWRONG``), and with the path of the devices with
-       slow and with fast double precision (``SPHGPU_FASTDP`` 0 and 1): the energies of every row and the bytes of every dump are those of the
+       slow and with fast double precision (``SPHGPU_FASTDP`` 0 and 1); and a relaxation with the gravity in the
+       dt (``cn2``) in which every visit of the tree has to be done again (``STARSMASHER_TREE_POOL``): the energies of every row and the bytes of every dump are those of the
        step as it was, and ``log0.sph`` says that the device went on and was collected.
    * - ``gpu_rebuild``
      - ``ngravrebuild = k`` makes the structure of the gravity tree every ``k`` steps: an

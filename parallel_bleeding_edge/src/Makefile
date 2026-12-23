@@ -287,7 +287,7 @@ advance.o balAV3.o blockstep.o kdtree2.o main.o output.o pressure.o relax.o resp
 balAV3.o: pairbuf.o riemann_data.o gpusph.o
 kdtree2.o: treebuild.o
 advance.o blockstep.o: kdtree2.o
-gravtree.o: treebuild.o gravpair.o
+gravtree.o: treebuild.o gravpair.o gpusph.o
 # the tree gravity is vectorised for the machine it runs on; nothing else is compiled with these flags (the default gravity keeps
 # its bits).  TREEFLAGS= (empty) for a processor without AVX2
 gravtree.o gravpair.o: FFLAGS += $(TREEFLAGS)
