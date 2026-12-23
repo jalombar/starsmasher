@@ -61,6 +61,9 @@ something changed.  These tell you whether the answer is right.
      - A relaxation with ``trelax=0`` and ``treloff=0`` restarted before
        ``treloff`` goes on with the same drag timescale and switches the drag
        off at the same time; restarted after it, it stays without drag.
+   * - ``restart_jump``
+     - A restart does not repeat a jump that was made, makes one still pending or newly
+       set later than ``t``, and leaves ``tjumpahead`` at its default otherwise.
    * - ``restart_binary``
      - A corotating binary of two equal stars, detached or in contact, is
        restarted with the particles of each star told apart as before and the

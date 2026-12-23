@@ -146,8 +146,6 @@ c     another time.
             if(myrank.eq.0)write(69,*)'nout changed to',nout
          endif
 
-         if(tjumpahead.gt.0) tjumpahead=-tjumpahead ! negative tjumpahead is so that tjumpahead will not be changed by changetf just because old eint value is not known in changetf
-
          if(t.ge.abs(tf)) then
 c     In case the user is restarting but hasn't made the final time late enough for anything to happen:
             tf=sign(max(abs(tfold),abs(tf)),tf)
@@ -294,6 +292,22 @@ c     1.d30), so take the schedule from there.
             if(myrank.eq.0) write(69,*)
      $           'init: relaxation resumed with trelax=',trelax,
      $           ' treloff=',treloff
+         endif
+
+c     A jump sets tjumpahead back to 1d30 before the next dump.  So a dump
+c     with none pending, restarted with a time in sph.input that t has
+c     already passed, means the jump was made (or the time was never ahead
+c     of this run): do not jump again.  get_input has already negated a
+c     chosen time; the default stays +1d30, as in a run never restarted.
+         if(abs(tjumpahead).lt.1.d30 .and. abs(tjumpaheadold).ge.1.d30
+     $        .and. abs(tjumpahead).lt.t) then
+            if(myrank.eq.0) then
+               write(69,*)'init: tjumpahead=',abs(tjumpahead),
+     $              ' has passed and the dump has no jump pending:'
+               write(69,*)'init: not jumping.  For a new jump set',
+     $              ' tjumpahead later than t=',t
+            endif
+            tjumpahead=1.d30
          endif
 
          if(omega2.eq.0.d0 .or. (nrelax.eq.3 .and. treloff.le.0))
