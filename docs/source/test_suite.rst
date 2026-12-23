@@ -39,7 +39,8 @@ something changed.  These tell you whether the answer is right.
        their velocities from one step to the next, in the three directions.
    * - ``binary_single``
      - ``iname='bps'`` starts the binary and the third star with the velocities
-       asked for (tilted orbit, moving centres of mass), and a restart of a
+       asked for (tilted orbit, moving centres of mass; two stars made from the
+       same model, in the xy plane, in both directions), and a restart of a
        ``hyp`` run keeps its velocities: no rigid rotation is left over from the
        ``omega2`` of a start file.
    * - ``ranks``

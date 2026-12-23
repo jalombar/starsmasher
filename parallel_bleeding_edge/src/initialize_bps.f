@@ -47,7 +47,7 @@ c break.  and that doesn't seem to be happening fortunately!
       real*8 am1chk,am2chk,am3chk
       real*8 lx,ly,lz,ltotbin
       real*8 lonx,lony,lonhatx,lonhaty,lontot
-      real*8 crossx,crossy,crossz,crosstot
+      real*8 crossx,crossy,crossz
       real*8 deltaxbin,deltaybin,deltazbin,deltarbin
       real*8 deltavxbin,deltavybin,deltavzbin
       real*8 mubin
@@ -63,7 +63,8 @@ c break.  and that doesn't seem to be happening fortunately!
       real*8 xnew2,ynew2,znew2
       real*8 deltarbinnew
       integer nbinary,n2
-      logical tweakv
+      logical tweakv,onemodel,instar1
+      integer nleft,nleftmax,nsplit
       real*8 bincomx,bincomy,bincomz
       real*8 bincomvx,bincomvy,bincomvz
       real*8 deltarsphbin
@@ -157,11 +158,11 @@ c      lz=mubin*(deltaxbin*deltavybin-deltaybin*deltavxbin)
      $     lx/ltotbin,ly/ltotbin,lz/ltotbin,ltotbin
 
       costh1=lz/ltotbin ! dot product of lhat and zhat is cos(theta1)
-      sinth1=(1.d0-costh1**2)**0.5d0
-      write(69,*)'theta1=',acos(costh1)
+      sinth1=(lx**2+ly**2)**0.5d0/ltotbin
+      write(69,*)'theta1=',atan2(sinth1,costh1)
       write(69,*)'cos(theta1),sin(theta1)=',costh1,sinth1
-      if(dabs(sin(acos(costh1))/sinth1-1.d0).gt.1.d-15 .or.
-     $     dabs(costh1**2+sinth1**2-1.d0).gt.1.d-15) then
+c     (the tests here and below are written so that a nan does not pass)
+      if(.not.(dabs(costh1**2+sinth1**2-1.d0).le.1.d-12)) then
          write(69,*) 'problem setting theta1'
          stop
       endif
@@ -172,17 +173,26 @@ c     angular momentum vector.  so get lon by taking (z hat)x(angular mom),
 c     that is, the cross product of zhat and the binary's angular momentum
       lonx=-ly
       lony= lx
-      lontot=(lonx**2+lony**2)**0.5d0
-      lonhatx=lonx/lontot
-      lonhaty=lony/lontot
+c     a binary that orbits in the xy plane has no line of nodes: any direction
+c     of the plane will do, and the x axis is taken (then phi1=0 and psi1 is
+c     the angle of the separation vector)
+      if(sinth1.gt.1.d-12) then
+         lontot=(lonx**2+lony**2)**0.5d0
+         lonhatx=lonx/lontot
+         lonhaty=lony/lontot
+      else
+         sinth1=0.d0
+         costh1=sign(1.d0,costh1)
+         lonhatx=1.d0
+         lonhaty=0.d0
+      endif
 c     the angle psi1 is between the separation vector r2-r1 and the line of nodes.
 c     so we can get cos(psi1) from the dot product between these vectors:
       cosps1=(lonhatx*deltaxbin+lonhaty*deltaybin)/deltarbin
 c     and we can get sin(psi1) from the cross product between these vectors:
-      crossx= lony*deltazbin
-      crossy=-lonx*deltazbin
-      crossz= lonx*deltaybin-lony*deltaxbin
-      crosstot=(crossx**2+crossy**2+crossz**2)**0.5d0
+      crossx= lonhaty*deltazbin
+      crossy=-lonhatx*deltazbin
+      crossz= lonhatx*deltaybin-lonhaty*deltaxbin
 
 ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 c     this was bad!  it forces sin(ps1) to be positive
@@ -190,10 +200,10 @@ c     sinps1=crosstot/(lontot*deltarbin)
 c     this was bad!  it forces sin(ps1) to be positive
 ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
-      sinps1=(crossx*lx+crossy*ly+crossz*lz)/(lontot*deltarbin*ltotbin)
+      sinps1=(crossx*lx+crossy*ly+crossz*lz)/(deltarbin*ltotbin)
 
       write(69,*)'cos(psi1),sin(psi1)=',cosps1,sinps1
-      if(dabs(cosps1**2+sinps1**2-1.d0).gt.1.d-15) then
+      if(.not.(dabs(cosps1**2+sinps1**2-1.d0).le.1.d-12)) then
          write(69,*) 'problem setting psi1'
          stop
       endif
@@ -205,7 +215,7 @@ c     and we can get sin(phi1) from the cross product between these vectors...
 c     because lonz=0, the result is particularly simple:
       sinph1=lonhaty
       write(69,*)'cos(phi1),sin(phi1)=',cosph1,sinph1
-      if(dabs(cosph1**2+sinph1**2-1.d0).gt.1.d-15) then
+      if(.not.(dabs(cosph1**2+sinph1**2-1.d0).le.1.d-12)) then
          write(69,*) 'problem setting phi1'
          stop
       endif
@@ -250,12 +260,11 @@ c     determine coefficients of rotation matrix for the binary
       write(69,'(a,3g14.6)')'        star 2 will be at (natural units)',
      $     xnew2*runit/solrad,ynew2*runit/solrad,znew2*runit/solrad
 
-      if(dabs(deltax1/xnew1-1.d0).gt.1.d-4
-     &     .or.dabs(deltay1/ynew1-1.d0).gt.1.d-4
-     &     .or.dabs(deltaz1/znew1-1.d0).gt.1.d-4
-     &     .or.dabs(deltax2/xnew2-1.d0).gt.1.d-4
-     &     .or.dabs(deltay2/ynew2-1.d0).gt.1.d-4
-     &     .or.dabs(deltaz2/znew2-1.d0).gt.1.d-4) then
+c     (differences and not ratios: a coordinate can be zero)
+      if(.not.(max(dabs(deltax1-xnew1),dabs(deltay1-ynew1),
+     &     dabs(deltaz1-znew1),dabs(deltax2-xnew2),
+     &     dabs(deltay2-ynew2),dabs(deltaz2-znew2))
+     &     .le.1.d-4*deltarbin)) then
          write(69,*)'rotation matrix has failed the test. :( '
          write(69,*)'input.bs value           attempted value'
          write(69,*)'----------------------------------------'
@@ -274,7 +283,7 @@ c     determine coefficients of rotation matrix for the binary
 
       deltarbinnew=((xnew2-xnew1)**2+
      $     (ynew2-ynew1)**2+(znew2-znew1)**2)**0.5d0
-      if(dabs(deltarbinnew/deltarbin-1.d0).gt.1.d-15) then
+      if(.not.(dabs(deltarbinnew/deltarbin-1.d0).le.1.d-12)) then
          write(69,*)'rotation matrix will not preserve binary separation'
          stop
       endif
@@ -352,6 +361,15 @@ c      amass1=nbinary
       vzcm2=0.d0
       amtot=0.d0
 
+c     which particles are star 1: those with the cc of the first one, unless
+c     all have the same cc (two stars made from the same model).  Then the
+c     file, which holds star 1 first, is divided where the particles go from
+c     the side of star 1 (x<=0) to that of star 2: at the largest sum over
+c     the first ones of +1 for each on the left and -1 for each on the right
+      onemodel=.true.
+      nleft=0
+      nleftmax=0
+      nsplit=0
       do i=1,nbinary
          read (12) xold,yold,zold,am(i),hp(i),rho(i),vxold,vyold,
      $        vzold,vxdot(i),vydot(i),vzdot(i),u(i),udot(i),
@@ -372,9 +390,28 @@ c         vzold=vzold-vzdot(i)*0.5d0*dtold
          vx(i)=lambda11*vxold + lambda12*vyold + lambda13*vzold+vxcombin
          vy(i)=lambda21*vxold + lambda22*vyold + lambda23*vzold+vycombin
          vz(i)=lambda31*vxold + lambda32*vyold + lambda33*vzold+vzcombin
-         
-c         if(xold.le.0.d0) then
-         if(cc(i).eq.cc(1)) then
+
+         if(cc(i).ne.cc(1)) onemodel=.false.
+         if(xold.le.0.d0) then
+            nleft=nleft+1
+         else
+            nleft=nleft-1
+         endif
+         if(nleft.gt.nleftmax) then
+            nleftmax=nleft
+            nsplit=i
+         endif
+      enddo
+      if(onemodel) write(69,*)'bps: the stars of the binary have the',
+     $     ' same cc: star 1 is the first ',nsplit,' particles'
+
+      do i=1,nbinary
+         if(onemodel) then
+            instar1=i.le.nsplit
+         else
+            instar1=cc(i).eq.cc(1)
+         endif
+         if(instar1) then
             n1=n1+1
             am1=am1+am(i)
             xcm1=xcm1+am(i)*x(i)
@@ -384,7 +421,6 @@ c         if(xold.le.0.d0) then
             vycm1=vycm1+am(i)*vy(i)
             vzcm1=vzcm1+am(i)*vz(i)
          else
-c         else if(xold.gt.0.d0) then
             n2=n2+1
             am2=am2+am(i)
             xcm2=xcm2+am(i)*x(i)
@@ -404,6 +440,11 @@ c         else if(xold.gt.0.d0) then
          write(69,*)'n1+n2.ne.nbinary???'
          stop
       endif
+      if (n1.eq.0 .or. n2.eq.0) then
+         write(69,*)'bps: cannot tell the two stars of ',
+     $        trim(startfile1),' apart: n1,n2=',n1,n2
+         stop
+      endif
 
       xcm1=xcm1/am1
       ycm1=ycm1/am1
@@ -420,7 +461,7 @@ c         else if(xold.gt.0.d0) then
 
 
       deltarsphbin=((xcm2-xcm1)**2+(ycm2-ycm1)**2+(zcm2-zcm1)**2)**0.5d0
-      if(dabs(deltarsphbin/deltarbin-1.d0).gt.1.d-4) then
+      if(.not.(dabs(deltarsphbin/deltarbin-1.d0).le.1.d-4)) then
          write(69,*)'separation from sph.start1u=',deltarsphbin
          write(69,*)'separation from input.bs=',deltarbin
          write(69,*)'the binary in sph.start1u has a much'
@@ -483,22 +524,24 @@ cc     $     vxcm/amtot*(egsol/munit*runit/solrad)**(-0.5d0),
 cc     $     vycm/amtot*(egsol/munit*runit/solrad)**(-0.5d0),
 cc     $     vzcm/amtot*(egsol/munit*runit/solrad)**(-0.5d0)
 c      write(69,*) '...end natural units'
-      if(dabs(xcm/xcombin-1.d0).gt.1.d-12 .or.
-     $     dabs(ycm/ycombin-1.d0).gt.1.d-12 .or.
-     $     dabs(zcm/zcombin-1.d0).gt.1.d-12)then
+c     (differences and not ratios: the center of mass can be at x, y or z=0,
+c     or at rest)
+      if(.not.(max(dabs(xcm-xcombin),dabs(ycm-ycombin),
+     $     dabs(zcm-zcombin)).le.1.d-10*(deltarbin
+     $     +dabs(xcombin)+dabs(ycombin)+dabs(zcombin)))) then
          write(69,*)'center of mass position of binary is not correct'
-         write(69,*) dabs(xcm/xcombin-1.d0)
-         write(69,*) dabs(ycm/ycombin-1.d0)
-         write(69,*) dabs(zcm/zcombin-1.d0)
+         write(69,*) xcm,xcombin
+         write(69,*) ycm,ycombin
+         write(69,*) zcm,zcombin
          stop
       endif
-      if(dabs(vxcm/vxcombin-1.d0).gt.1.d-11 .or.
-     $     dabs(vycm/vycombin-1.d0).gt.1.d-11 .or.
-     $     dabs(vzcm/vzcombin-1.d0).gt.1.d-11)then
+      if(.not.(max(dabs(vxcm-vxcombin),dabs(vycm-vycombin),
+     $     dabs(vzcm-vzcombin)).le.1.d-10*(omeg*deltarbin
+     $     +dabs(vxcombin)+dabs(vycombin)+dabs(vzcombin)))) then
          write(69,*)'center of mass velocity of binary is not correct'
-         write(69,*) vxcm/vxcombin-1.d0
-         write(69,*) vycm/vycombin-1.d0
-         write(69,*) vzcm/vzcombin-1.d0
+         write(69,*) vxcm,vxcombin
+         write(69,*) vycm,vycombin
+         write(69,*) vzcm,vzcombin
          stop
       endif
 
