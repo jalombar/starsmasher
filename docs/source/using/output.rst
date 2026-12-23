@@ -56,7 +56,10 @@ A relaxation writes two more, as a convenience for checking the model:
 
 All are numbered by *stage*, not by rank: a fresh run writes ``log0.sph`` and
 ``energy0.sph``, the first resume writes ``log1.sph`` and ``energy1.sph``, and so
-on.  A resumed run does not append to the earlier file.
+on.  A resumed run does not append to the earlier file.  The numbers go on past
+9 (``energy10.sph``, ``log10.sph``, ...), so a script that reads all the stages
+must sort them by number: by name, ``energy10.sph`` comes before
+``energy2.sph``.
 
 Written every time
 ------------------
