@@ -300,6 +300,65 @@ def t_block_cpu_gpu(ctx):
     return ('t=%g: cpu and gpu agree on W, U and Etot to %.0e '
             '(as few as %.0f%% of particles active per substep)' % (rows[-1][0], tol, 100 * frac))
 
+def read_log(d):
+    path = os.path.join(d, 'log0.sph')
+    return open(path).read() if os.path.exists(path) else ''
+
+def t_restart_relax(ctx):
+    """A relaxation with trelax=0 and treloff=0 keeps its drag schedule when it is restarted.
+
+    A relaxation is run past treloff (about 8 for this star).  Two of its snapshots, one before
+    and one after treloff, are each copied to restartrad.sph in a new folder and run on.  The
+    first must go on with the same trelax and treloff and end with the drag switched off at that
+    treloff, the second must stay without drag, and both must end like the run that was not
+    stopped.
+    """
+    s = dict(POLY, n=2000, tf=10, dtout=1, trelax=0)
+    d = ctx.dir('restart_relax')
+    p, e = run(ctx.exe, d, np=ctx.np, **s)
+    full = energies(e)
+    log = read_log(d)
+    want = [re.search(r'relax:\s+%s\s+=\s*(\S+)' % k, log) for k in ('trelax ', 'treloff')]
+    if not all(want):
+        raise Fail('the first run did not say which schedule it derived\n' + p.stdout[-800:])
+    want = [float(m.group(1)) for m in want]
+    if not 4 < want[1] < 9:
+        raise Fail('treloff=%g: the snapshots used here are not on its two sides' % want[1])
+
+    def near(rows, t):
+        return min(rows, key=lambda r: abs(r[0] - t))
+
+    res = {}
+    for tag, snap in (('during', 'out0003.sph'), ('after', 'out0009.sph')):
+        d2 = ctx.dir('restart_relax_' + tag)
+        shutil.copy(os.path.join(d, snap), os.path.join(d2, 'restartrad.sph'))
+        p2, e2 = run(ctx.exe, d2, np=ctx.np, **s)
+        res[tag] = energies(e2), read_log(d2)
+
+    rows, log2 = res['during']
+    got = re.search(r'init: relaxation resumed with trelax=\s*(\S+)\s+treloff=\s*(\S+)', log2)
+    if not got:
+        raise Fail('restarted at t=3, the run does not say that it takes up the drag schedule\n'
+                   + '\n'.join(l for l in log2.splitlines() if 'trel' in l or 'dynamic' in l)[:800])
+    for k, a, b in zip(('trelax', 'treloff'), got.groups(), want):
+        close(float(a), b, 1e-12, k + ' after the restart')
+    if 'the relaxation is over' in log2 or 'main: going dynamic' not in log2:
+        raise Fail('restarted at t=3, the drag was not left on until treloff')
+    # the kinetic energy while the drag is still on: a drag switched off at t=3 leaves it high
+    T2, T1 = near(rows, 7)[2], near(full, 7)[2]
+    if not 0.5 * T1 < T2 < 2 * T1:
+        raise Fail('kinetic energy at t=7: %.3e restarted, %.3e not stopped' % (T2, T1))
+
+    rows_after, log3 = res['after']
+    if 'relaxation resumed' in log3 or 'the relaxation is over' not in log3 \
+       or 'the drag schedule is derived' in log3:
+        raise Fail('restarted at t=9, past treloff, the run is not left without drag')
+    for tag in res:
+        for i, name in ((1, 'W'), (3, 'U'), (4, 'Etot')):
+            close(res[tag][0][-1][i], full[-1][i], 1e-4, '%s at the end, restart %s' % (name, tag))
+    return ('trelax=%.4g and treloff=%.4g kept by a restart at t=3 (T at t=7 %.2e, not stopped '
+            '%.2e); no drag after a restart at t=9' % (want[0], want[1], T2, T1))
+
 def t_gpu_hilo(ctx):
     """GPU gravity with ngravhilo=1 (the default) and 0 agrees for one star.
 
@@ -750,6 +809,7 @@ TESTS = {
     'relax_ranks':      t_relax_ranks,
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
+    'restart_relax':    t_restart_relax,
     'gpu_hilo':         t_gpu_hilo,
     'gpu_tree':         t_gpu_tree,
     'gravity_auto':     t_gravity_auto,

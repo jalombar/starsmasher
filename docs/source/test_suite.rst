@@ -39,6 +39,10 @@ something changed.  These tell you whether the answer is right.
    * - ``block_cpu_gpu``
      - With block timesteps, where gravity is computed on the active particles
        only, the CPU and GPU builds agree.
+   * - ``restart_relax``
+     - A relaxation with ``trelax=0`` and ``treloff=0`` restarted before
+       ``treloff`` goes on with the same drag timescale and switches the drag
+       off at the same time; restarted after it, it stays without drag.
    * - ``gpu_hilo``
      - GPU gravity with and without the float remainders of the positions
        (``ngravhilo``) agrees for a single star.
