@@ -1390,7 +1390,7 @@ c     The condition is the one main.f uses to decide whether a jump can happen.
       subroutine lfstart
 c     prepare for first leap-frog iteration
       include 'starsmasher.h'                                          
-      integer i!,status(mpi_status_size)
+      integer i,nnotfinite!,status(mpi_status_size)
 
 c     Only nrelax>=2 has a rotating frame.  Several initializers take omega2
 c     (bps also omeg) from the header of a start file.  Left set, it would
@@ -1410,6 +1410,10 @@ c     omega_spin>0 gives counterclockwise spin:
             vy(i)=vy(i)+omega_spin*x(i)
          enddo
       endif
+
+c     (the search of the smoothing lengths cannot work with a NaN: it says that
+c     it finds no h for a particle, or reads outside its arrays)
+      if(nnotfinite().gt.0) call notfinite('the state that the integration starts from')
 
       call gravquant   ! must call for inital set up
       call rho_and_h
