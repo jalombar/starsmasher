@@ -737,6 +737,39 @@ def t_restart_jump(ctx):
         raise Fail('after a restart without tjumpahead the dump records %g, not 1e30' % tj)
     return 'made: not repeated; pending and newly later: one jump each; default stays +1d30'
 
+def t_restart_nintvar(ctx):
+    """A restart after the nintvar=12 switch does not convert u a second time.
+
+    Restarts from dumps written before the switch, in the step before it (with
+    t already past treloff), after it, and in the very step of the switch; the
+    internal energy must follow the run that was not interrupted."""
+    s = dict(POLY, n=2000, nintvar=12, treloff=1, trelax=1, dtout=0.5)
+    runs = {}
+    for tag, extra in (('a', dict(tf=1.7)), ('b', dict(tf=0.2, tswitchtou='0.d0'))):
+        d = ctx.dir('nintvar_' + tag)
+        _, e = run(ctx.exe, d, np=ctx.np, **dict(s, **extra))
+        runs[tag] = d, extra, energies(e)
+    worst = 0.0
+    for tag, dump, switches in (('a', 'out0003.sph', 0), ('b', 'out0000.sph', 0),
+                                ('a', 'out0001.sph', 1), ('a', 'out0002.sph', 1)):
+        d, extra, ref = runs[tag]
+        path = os.path.join(d, dump)
+        if not os.path.exists(path):
+            raise Fail('run %s wrote no %s' % (tag, dump))
+        t = read_dump(path)[0]
+        # past the switch time, so that a switch still to come is made
+        tf = max(t, s['treloff'] if switches else 0.0) + 0.05
+        _, log, rows = restart(ctx, 'nintvar_%s_%s' % (tag, dump[:-4]), path,
+                               **dict(s, **dict(extra, tf=tf)))
+        got = log.count('switched from A to u')
+        what = 'restart from %s of run %s (t=%g)' % (dump, tag, t)
+        if got != switches:
+            raise Fail('%s: u converted %d times, expected %d' % (what, got, switches))
+        for row in (rows[0], rows[-1]):
+            near = min(ref, key=lambda r: abs(r[0] - row[0]))
+            worst = max(worst, close(row[3], near[3], 1e-3, 'U at t=%g, %s' % (row[0], what)))
+    return 'four restarts follow the uninterrupted runs, U to %.1e' % worst
+
 def t_restart_binary(ctx):
     """A restart finds the two stars of a corotating binary of equal masses.
 
@@ -2174,6 +2207,7 @@ TESTS = {
     'block_eat':        t_block_eat,
     'restart_relax':    t_restart_relax,
     'restart_jump':     t_restart_jump,
+    'restart_nintvar':  t_restart_nintvar,
     'restart_binary':   t_restart_binary,
     'gpu_hilo':         t_gpu_hilo,
     'gpu_tree':         t_gpu_tree,

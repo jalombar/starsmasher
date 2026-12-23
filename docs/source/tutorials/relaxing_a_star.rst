@@ -133,6 +133,11 @@ to ten times it.
 
    Mass is conserved and no particles are ejected either way.
 
+   A restart of a ``12`` or ``32`` run keeps the same ``nintvar`` in
+   ``sph.input``.  The dump does not record which variable it holds; the code
+   tells from the sign of ``udot``, which before the handover is never
+   negative, and ``log*.sph`` says so when the dump already holds :math:`u`.
+
    The handover matters because :math:`a` is conserved only while the flow is
    adiabatic.  Once the drag is off and shocks can form, :math:`u` is the
    variable that carries the dissipated energy correctly, so ``12`` gives each
