@@ -745,7 +745,7 @@ c      end
      $     nblock,nbinmax,dtmaxblk,dtforce,nblockfull,nblimit,
      $     nstartramp,twozone,rtwozone,
      $     gravconst,
-     $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,nvpred,computeexclusivemode,ppn,
+     $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,nvpred,hnewton,computeexclusivemode,ppn,
      $     omega_spin,neos,nselfgravity,gam,reat,starmass,starradius,
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
@@ -842,6 +842,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       cn6=0.02d0               ! dt6=cn6*(r_ij/a_ij)^.5 (minimized over all other particles j)
       cn7=4.d0                 ! r_ij=(x_ij^2+y_ij^2+z_ij^2+cn7*h_i^2)^.5
       nvpred=1 ! from how many of the last accelerations (1, 2 or 3) the velocities in the middle of the step, where the forces are calculated, are predicted.  With 2 and 3 the weights are such that the error of first order (with 3 that of second order too) in the work of the predicted velocities cancels, so the energy is conserved better, or as well with a longer step.  1, the default: as before.  Not used with block steps (velpred.f90)
+      hnewton=0.d0 ! the smoothing length of a particle is found with Newton's method, which ends with a step shorter than 2.d-6 times the smoothing length.  With hnewton>0 (3.d-4 is a good value, 1.d-3 the largest) it ends with the first step shorter than hnewton times the smoothing length: the error after a step is about the square of the step, so the smoothing lengths are as accurate with fewer sums over the neighbors, and differ in the last digits.  0, the default: off
 !     the final timestep dt is the minimum of dt_sph and dt_co for all particles i
       computeexclusivemode=0   ! set this to 1 if on machine like grapefree with gpus in compute exclusive mode; set this to 0 on supercomputers like lincoln
       omega_spin=0.d0 ! angular rotation rate of star, used in nrelax=1 relaxations to give a rigidly rotating model
@@ -984,6 +985,7 @@ c     own range of particles
       if(ngravevery.lt.1 .or. ngravevery.gt.16) stop 'init: ngravevery must be from 1 to 16'
       if(gravevtol.lt.0.d0) stop 'init: gravevtol must not be negative'
       if(nvpred.lt.1 .or. nvpred.gt.3) stop 'init: nvpred must be 1, 2 or 3'
+      if(hnewton.lt.0.d0 .or. hnewton.gt.1.d-3) stop 'init: hnewton must be from 0 to 1.d-3'
 c     ngravtree=-1 (automatic): which of 0, 1 and 2 is used is decided in gravtree_auto, called by the first gravquant, when the number of
 c     particles is known; here only whether there is a gpu that can walk the tree is found (ngravgpuok, in the block below)
       ngravgpuok=0
