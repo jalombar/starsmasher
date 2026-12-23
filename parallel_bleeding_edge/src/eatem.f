@@ -25,26 +25,11 @@
       common/oldarrays/uo,vxo,vyo,vzo
       real*8 epotoriginal,ekinbhoriginal
       real*8 epotfinal,ekinbhfinal
-      real*8 range(ntot),grpottot(ntot)
-      integer mygravlength,ierr
-      integer comm_worker
-      common/gravworkers/comm_worker
       real*8 epoteat,ekineat,einteat
       common /eatenenergy/ epoteat,ekineat,einteat
+      logical inside
 
-c     With block steps, rho_and_h, uvdots and gravforce work only on the
-c     particles flagged by the last substep, through its work lists.  Eating
-c     needs every particle, and the lists do not survive the renumbering (as
-c     in jumpahead).
-      if(nblock.eq.1) then
-         do i=1,nmax
-            actblk(i)=.true.
-            refblk(i)=.false.
-         enddo
-         blkdist=.false.
-      endif
       no=ntot
-      ntot=0
       thrownawaymass=0.d0
       thrownawayfx=0.d0
       thrownawayfy=0.d0
@@ -66,6 +51,19 @@ c     in jumpahead).
          write(69,*)'stopping'
          stop
       endif
+c     Block steps: between two substeps the particles are part way through
+c     steps of different lengths.  Nothing is done unless a particle is
+c     inside reat.  Then all are brought to where they are at this time and
+c     the potential of all is computed (after a substep it is there only at a
+c     full synchronization), v-hdt*vdot being their velocity at this time;
+c     the block stepper's own arrays are moved along with the particles.
+      if(nblock.eq.1) then
+         call blkeat_begin(inside)
+         if(.not.inside) return
+         call rho_and_h
+         call eatgrav
+      endif
+      ntot=0
       do i=1,no-1               ! no-1: do not include the black hole yet
          epotoriginal=epotoriginal+am(i)*grpot(i)
          ribh2=(x(i)-x(no))**2+(y(i)-y(no))**2+(z(i)-z(no))**2
@@ -98,6 +96,7 @@ c     in jumpahead).
                tthermal(ntot)=tthermal(i)
                thermaltime(ntot)=thermaltime(i)
             endif
+            if(nblock.eq.1) call blkeat_move(i,ntot)
          else
             thrownawaymass=thrownawaymass+am(i)
             thrownawayfx=thrownawayfx+am(i)*vxdot(i)
@@ -195,53 +194,16 @@ c     always keep the black hole:
       endif
 
       n=ntot
+      if(nblock.eq.1) then
+         call blkeat_move(no,ntot)
+         call blkeat_bh(ntot)
+      endif
 
       if(thrownawaynum.gt.0) then
          call gravquant
+         if(nblock.eq.1) call blkeat_all
          call rho_and_h
-         if(myrank.lt.ngravprocs) then
-c     each processor will compute gravity for its chunk of particles
-            do i=1,ntot
-               range(i) = 4*hp(i)**2;
-               if(u(i).eq.0.d0) range(i)=-range(i)
-            enddo
-            mygravlength=ngrav_upper-ngrav_lower+1
-c     firsthalf/lasthalf_grav_forces are GPU routines; in the CPU build they
-c     are empty stubs (cpu_grav.f), so grpot was never recomputed here and the
-c     mpi_reduce below summed rank 0's already-reduced grpot with the other
-c     ranks' stale partials, giving epotfinal ~2x.  Branch as balAV3.f does.
-            if(nusegpus.eq.1)then
-               if(ngravtree.eq.0) call firsthalf_grav_forces(ntot, ngrav_lower, mygravlength,
-     $              x, y, z, am, range,q,nkernel)
-               call grav_collect(ntot, gx, gy, gz, grpot)
-            else
-               call get_gravity_using_cpus
-            endif
-
-            if(ngravprocs.gt.1) then
-               if(nusegpus.eq.1)then
-c     mygravlength=ngrav_upper-ngrav_lower+1
-                  if(myrank.ne.0) then
-                     call mpi_gatherv(grpot(ngrav_lower), mygravlength, mpi_double_precision,
-     $                    grpot, gravrecvcounts, gravdispls, mpi_double_precision, 0,
-     $                    comm_worker, ierr)
-                  else
-                     call mpi_gatherv(mpi_in_place, mygravlength, mpi_double_precision,
-     $                    grpot, gravrecvcounts, gravdispls, mpi_double_precision, 0,
-     $                    comm_worker, ierr)
-                  endif
-               else
-                  call mpi_reduce(grpot, grpottot, n, mpi_double_precision,
-     $                 mpi_sum, 0, mpi_comm_world, ierr)
-                  if(myrank.eq.0) then
-                     do i=1,n
-                        grpot(i)=grpottot(i)
-                     enddo
-                  endif                  
-               endif
-            endif
-
-         endif
+         call eatgrav
 
          if(myrank.eq.0) then
             i=ntot
@@ -278,7 +240,9 @@ c     derivatives for the post-swallow particle set (rho_and_h was already
 c     called above; on CPUs gravity is computed inside uvdots), and redo the
 c     half-kick, so the first post-swallow step does not run on pre-swallow
 c     forces.  Changes the dynamics slightly.
-         if(ncooling.eq.0) then
+c     Not with block steps: there each particle keeps the acceleration of the
+c     start of its step, and takes the new forces when the step ends.
+         if(ncooling.eq.0 .and. nblock.ne.1) then
             do i=1,ntot
                vx(i)=vx(i)-hdt*vxdot(i)
                vy(i)=vy(i)-hdt*vydot(i)
@@ -294,6 +258,64 @@ c     forces.  Changes the dynamics slightly.
                if(u(i).ne.0.d0) u(i)=u(i)+hdt*udot(i)
             enddo
          endif
+      endif
+      if(nblock.eq.1) call blkeat_end
+
+      return
+      end
+
+********************************************************************
+      subroutine eatgrav
+c     the potential of all the particles, as they are now, on rank 0
+      include 'starsmasher.h'
+      include 'mpif.h'
+      real*8 range(ntot),grpottot(ntot)
+      integer i,mygravlength,ierr
+      integer comm_worker
+      common/gravworkers/comm_worker
+
+      if(myrank.lt.ngravprocs) then
+c     each processor will compute gravity for its chunk of particles
+         do i=1,ntot
+            range(i) = 4*hp(i)**2;
+            if(u(i).eq.0.d0) range(i)=-range(i)
+         enddo
+         mygravlength=ngrav_upper-ngrav_lower+1
+c     firsthalf/lasthalf_grav_forces are GPU routines; in the CPU build they
+c     are empty stubs (cpu_grav.f), so grpot was never recomputed here and the
+c     mpi_reduce below summed rank 0's already-reduced grpot with the other
+c     ranks' stale partials, giving epotfinal ~2x.  Branch as balAV3.f does.
+         if(nusegpus.eq.1)then
+            if(ngravtree.eq.0) call firsthalf_grav_forces(ntot, ngrav_lower, mygravlength,
+     $              x, y, z, am, range,q,nkernel)
+            call grav_collect(ntot, gx, gy, gz, grpot)
+         else
+            call get_gravity_using_cpus
+         endif
+
+         if(ngravprocs.gt.1) then
+            if(nusegpus.eq.1)then
+c     mygravlength=ngrav_upper-ngrav_lower+1
+               if(myrank.ne.0) then
+                  call mpi_gatherv(grpot(ngrav_lower), mygravlength, mpi_double_precision,
+     $                    grpot, gravrecvcounts, gravdispls, mpi_double_precision, 0,
+     $                    comm_worker, ierr)
+               else
+                  call mpi_gatherv(mpi_in_place, mygravlength, mpi_double_precision,
+     $                    grpot, gravrecvcounts, gravdispls, mpi_double_precision, 0,
+     $                    comm_worker, ierr)
+               endif
+            else
+               call mpi_reduce(grpot, grpottot, n, mpi_double_precision,
+     $                 mpi_sum, 0, mpi_comm_world, ierr)
+               if(myrank.eq.0) then
+                  do i=1,n
+                     grpot(i)=grpottot(i)
+                  enddo
+               endif
+            endif
+         endif
+
       endif
 
       return
