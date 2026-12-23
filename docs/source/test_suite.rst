@@ -151,6 +151,11 @@ something changed.  These tell you whether the answer is right.
        starts from the checkpoint of step 1000 gives the last dump of the run that went on; with a
        black hole that swallows gas (``reat``) the energy and the velocity of the black hole are those
        of ``k = 1``; block steps turn the option off; 0, 17 and a negative ``gravevtol`` are refused.
+   * - ``point_mass``
+     - With the tree (``ngravtree = 1`` and 2) the potential and the acceleration of a black
+       hole at three radii from the centre of a star are the exact sums over the particles of the
+       dump, with the same bytes for 1 and 4 threads; for a black hole inside the star they agree
+       with ``ngravtree = 0``.
    * - ``guard_ngravprocs``
      - Asking for more gravity processes than there are GPUs is clamped rather
        than fatal.

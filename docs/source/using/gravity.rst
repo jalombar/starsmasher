@@ -35,6 +35,15 @@ sum, is not antisymmetric in the forces it gives: the total momentum and angular
 momentum of the particles drift slowly, while the total energy is conserved as
 well as with the direct sum.  Use the direct sum where they must stay exact.
 
+The force on a point particle (``u = 0``: a black hole, a compact object, the core
+of a giant) and its potential are always a direct sum over all the particles, with
+``ngravtree = 1`` and 2, as long as there are at most 64 of them.  The error of the
+tree in that potential is small, but in the total energy it is multiplied by the
+mass of the point particle.  A star of 20000 particles that passes a black hole of
+:math:`10^6` solar masses (``rp = 80``, ``treeacc = 0.45``) moved the energy of the
+run by 2.6 times that of the star; with the direct sum for the black hole it moves
+by 0.006, as with ``ngravtree = 0``, and the step takes the same time.
+
 Things to know when running it:
 
 * It does not use a GPU.  Use ``make cpu`` on a node without one; the
