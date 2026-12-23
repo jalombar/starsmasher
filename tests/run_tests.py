@@ -680,6 +680,63 @@ def t_restart_relax(ctx):
     return ('trelax=%.4g and treloff=%.4g kept by a restart at t=3 (T at t=7 %.2e, not stopped '
             '%.2e); no drag after a restart at t=9' % (want[0], want[1], T2, T1))
 
+def header_tjumpahead(path):
+    """tjumpahead as the header of a dump records it."""
+    with open(path, 'rb') as f:
+        return struct.unpack_from(HEADER_FMT, f.read(4 + struct.calcsize(HEADER_FMT)), 4)[13]
+
+def restart(ctx, name, dump, **settings):
+    """Restart from a copy of dump; returns (directory, log, energy rows)."""
+    d = ctx.dir(name)
+    shutil.copy(dump, os.path.join(d, 'restartrad.sph'))
+    p, e = run(ctx.exe, d, np=ctx.np, **settings)
+    log = os.path.join(d, 'log0.sph')
+    if not os.path.exists(log):
+        raise Fail('the restart wrote no log\n' + (p.stdout + p.stderr)[-800:])
+    return d, open(log).read(), energies(e)
+
+def jump_run(ctx):
+    """A relaxed star on a bound orbit around a point mass, which jumps at t=0.1.
+
+    Returns (settings of the encounter, its directory, log, energy rows)."""
+    d = ctx.dir('jump_relax')
+    run(ctx.exe, d, np=ctx.np, **dict(POLY, n=2000, tf=2, dtout=1))
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the relaxation produced no snapshot to use as a start file')
+    d2 = ctx.dir('jump_orbit')
+    shutil.copy(snaps[-1], os.path.join(d2, 'body_one.sph'))
+    s = dict(startfile1="'body_one.sph'", mbh=2, sep0=3, rp=2, e0='0.9d0',
+             nrelax=0, dtout=0.05, ngravprocs=1)
+    p, e = run(ctx.exe, d2, np=ctx.np, init="'hyp'", tf=0.25, tjumpahead=0.1, **s)
+    log = open(os.path.join(d2, 'log0.sph')).read()
+    if log.count('jumping ahead at time') != 1 or 'jumpahead:          ... done' not in log:
+        raise Fail('the run did not jump once\n' + (log + p.stdout)[-1200:])
+    return s, d2, log, energies(e)
+
+def t_restart_jump(ctx):
+    """A restart does not repeat a jump that was made, and makes one still to come."""
+    s, d, _, _ = jump_run(ctx)
+    before = os.path.join(d, 'out0001.sph')    # t=0.05: the jump is still to come
+    after = os.path.join(d, 'out0004.sph')     # t=0.2: the jump was made
+    if not (os.path.exists(before) and os.path.exists(after)):
+        raise Fail('the encounter did not write out0001.sph and out0004.sph')
+    cases = (('made', after, dict(tf=0.3, tjumpahead=0.1), 0),
+             ('pending', before, dict(tf=0.2, tjumpahead=0.1), 1),
+             ('later', after, dict(tf=0.35, tjumpahead=0.3), 1),
+             ('none', after, dict(tf=0.3), 0))
+    for name, dump, extra, want in cases:
+        d2, log, _ = restart(ctx, 'jump_' + name, dump, **dict(s, **extra))
+        got = log.count('jumping ahead at time')
+        if got != want:
+            raise Fail('restart "%s": %d jumps, expected %d' % (name, got, want))
+    # a restart of a run that never asked for a jump keeps the default, 1d30, positive
+    outs = sorted(glob.glob(os.path.join(d2, 'out*.sph')))
+    tj = header_tjumpahead(outs[-1])
+    if tj != 1e30:
+        raise Fail('after a restart without tjumpahead the dump records %g, not 1e30' % tj)
+    return 'made: not repeated; pending and newly later: one jump each; default stays +1d30'
+
 def t_restart_binary(ctx):
     """A restart finds the two stars of a corotating binary of equal masses.
 
@@ -2116,6 +2173,7 @@ TESTS = {
     'block_cpu_gpu':    t_block_cpu_gpu,
     'block_eat':        t_block_eat,
     'restart_relax':    t_restart_relax,
+    'restart_jump':     t_restart_jump,
     'restart_binary':   t_restart_binary,
     'gpu_hilo':         t_gpu_hilo,
     'gpu_tree':         t_gpu_tree,
