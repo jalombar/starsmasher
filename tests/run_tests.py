@@ -1032,7 +1032,7 @@ def t_checkpoint(ctx):
     """restartrad.sph and out*.sph are whole files: when a checkpoint cannot be written the run stops and the one before is still there.
 
     The checkpoint is written every 1000 steps.  The first run gets past the first of them.  The second goes on from it with something in the
-    way of the next one (a directory with the name of the file that is being written).  The third has it in the way of its second snapshot.
+    way of the next one (a directory with the name of the file that is being written), and again with a disk that is full (/dev/full).  The last has the directory in the way of its second snapshot.
     """
     d = ctx.dir('checkpoint')
     s = dict(POLY, n=300, dtout=1000, tf=60)
@@ -1052,13 +1052,22 @@ def t_checkpoint(ctx):
     if open(ck, 'rb').read() != before:
         raise Fail('the checkpoint of the first run is not there any more')
     code = p.returncode
+    os.rmdir(new)
+    full = os.path.exists('/dev/full')
+    if full:                    # a disk without room: every write to this device fails
+        os.symlink('/dev/full', new)
+        p, _ = run(ctx.exe, d, np=ctx.np, **s)
+        if p.returncode == 0:
+            raise Fail('the disk was full and the run ended as if its checkpoint had been written')
+        if os.path.islink(ck) or open(ck, 'rb').read() != before:
+            raise Fail('the disk was full and the checkpoint of the first run is not there any more')
     d = ctx.dir('checkpoint_snapshot')
     os.mkdir(os.path.join(d, 'out0001.new'))
     p, _ = run(ctx.exe, d, np=ctx.np, **dict(s, dtout=1, tf=3))
     left = sorted(os.path.basename(f) for f in glob.glob(os.path.join(d, 'out*.sph')))
     if p.returncode == 0 or left != ['out0000.sph']:
         raise Fail('a snapshot that cannot be written: exit code %d, snapshots %s\n%s' % (p.returncode, left, (p.stdout + p.stderr)[-500:]))
-    return 'checkpoint of %d particles at t=%.3g kept when the next could not be written (exit code %d); no half snapshot' % (len(parts), t, code)
+    return 'checkpoint of %d particles at t=%.3g kept when the next could not be written (exit code %d)%s; no half snapshot' % (len(parts), t, code, ' or the disk was full' if full else '')
 
 
 def t_startfiles(ctx):
