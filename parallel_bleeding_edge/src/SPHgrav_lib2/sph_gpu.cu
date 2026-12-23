@@ -167,6 +167,7 @@ struct SphOut
   int first;  // where the list starts in the list of the device
   int flag;   // 1: the GPU did not do it (the CPU must)
 };
+constexpr double PATCHED = -1.0;      // in wn: the CPU solved this particle and its record was put back with flag=0 for the forces (k_patch); no kernel reads wn
 
 // what the kernels read (by value)
 struct View
@@ -1945,7 +1946,7 @@ void fetch_records()
   for (int o = 0; o < nown; o++)
   {
     const SphOut s = d.hout[o];
-    if (s.flag) continue;
+    if (s.flag || s.wn == PATCHED) continue;      // (solved by the CPU, which has its results already: with the flag of the solve, or as k_patch left it)
     const int i = s.idx;
     H.omega[i] = s.omega;
     H.om0[i] = s.om0;
@@ -4474,7 +4475,7 @@ extern "C"
             const int o = g_bs.frec[k][a];
             const int i = d.hout[o].idx;
             SphOut r = d.hout[o];
-            r.hp = hp[i]; r.rho = rho[i]; r.omega = om[i]; r.om0 = om0[i]; r.psi = psi[i]; r.wn = 0.0; r.nn = nn[i]; r.flag = 0;
+            r.hp = hp[i]; r.rho = rho[i]; r.omega = om[i]; r.om0 = om0[i]; r.psi = psi[i]; r.wn = PATCHED; r.nn = nn[i]; r.flag = 0;
             r.first = (int)(pb + plist[k].size() - (size_t)(o / g_bs.ch) * g_bs.ch * CAP);
             for (int e = 0; e < nn[i]; e++) plist[k].push_back(list[(size_t)first[i] + e]);
             psrec[k].push_back(r);
