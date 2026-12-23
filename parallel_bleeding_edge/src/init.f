@@ -232,6 +232,20 @@ c         endif
             endif
          endif
 
+c     trelax=0 asks relax.f to derive the drag schedule, but it can only do
+c     so at its first call, later than the tests below, which would take
+c     treloff=0 to mean that the relaxation is over.  The dump of a relaxation
+c     still under drag holds the timescale it derived (afterwards it holds
+c     1.d30), so take the schedule from there.
+         if(nrelax.eq.1 .and. nrelaxold.eq.1 .and. trelax.eq.0.d0 .and.
+     $        trelaxold.gt.0.d0 .and. trelaxold.lt.1.d29) then
+            trelax=trelaxold
+            if(treloff.eq.0.d0) treloff=10.d0*trelax
+            if(myrank.eq.0) write(69,*)
+     $           'init: relaxation resumed with trelax=',trelax,
+     $           ' treloff=',treloff
+         endif
+
          if(omega2.eq.0.d0 .or. (nrelax.eq.3 .and. treloff.le.0))
      $        gonedynamic=.true.
 c     ...but a relaxation that has not yet reached treloff is still a relaxation.

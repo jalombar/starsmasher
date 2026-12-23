@@ -83,9 +83,17 @@ to ten times it.
 
 .. note::
 
-   On a resumed run the schedule is derived again from the star as it now is,
-   which has already relaxed and so is slightly smaller than the one it started
-   from.  ``log0.sph`` says so when this happens.
+   A run resumed with ``trelax=0`` does not measure the star again.  The drag
+   timescale travels in the header of the dump, and a relaxation stopped before
+   ``treloff`` goes on with it (and, with ``treloff=0``, switches off ten times
+   it after the start, as before)::
+
+       init: relaxation resumed with trelax=  ...  treloff=  ...
+
+   A dump written after ``treloff`` records that the drag is off, and the
+   resumed run stays without it.  Only a ``treloff`` beyond the time of such a
+   dump asks for more relaxation: the schedule is then derived from the star as
+   it now is, and ``log0.sph`` says so.
 
 .. dropdown:: Integrating the entropic variable while the drag is on, for a smoother model
    :icon: gear
