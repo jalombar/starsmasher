@@ -628,7 +628,7 @@
 !     the first search of a particle reaches this fraction past 2h
       real*8, parameter :: fpad=0.02d0
       integer mylength,irank,ierr
-      real*8 dxfrac
+      real*8 dxfrac,hnr
       logical usebrute
       integer nsolve,nloop,iw
       real*8 hsmall
@@ -845,7 +845,11 @@
          dxfrac=0.5d0
       else
          dxfrac=2.d-5
+!        with hnewton the search may take longer steps: that first step seldom gives the root, and the last one is a Newton step
+         if(hnewton.gt.0.d0) dxfrac=1.d-2
       endif
+!     a Newton step shorter than hnr times the tolerance ends the solve (hnewton): 1 without it
+      hnr=max(1.d0,hnewton/2.d-6)
 
 !     block steps (blkdist): this rank solves its round-robin share of the
 !     active and refreshed particles (wmine), otherwise its own index range
@@ -1031,7 +1035,7 @@
       type(hscratch) :: s
       integer i,j,in,jn,cnt,itab
       integer, parameter :: maxit=50
-      real*8 xq,fq,r2,dist2,hpguess,xacc,dxmax,xl,xh,xtmp,dx,fl,fh,ff,df,ezrtsafe
+      real*8 xq,fq,r2,dist2,hpguess,xacc,dxmax,xl,xh,xtmp,dx,fl,fh,ff,df,ezrtsafe,xnewt,xtol
       real*8 hlowco,hbhco,facco,chico,facfl
          if(iw.lt.0) then
 !     the particle itself, not its number in the work of the rank (the particles of a group)
@@ -1075,6 +1079,7 @@
          endif
 
          xacc=2.d-6*hp(i)
+         xnewt=hnr*xacc
          hpguess=max(hp(i)*(1.d0+divv(i)*dt/3.d0),xacc)
          dxmax=min(max(dxfrac*hp(i),abs(hp(i)*divv(i)*dt)),0.5d0*hpguess)
 
@@ -1092,7 +1097,7 @@
          call bfun(i,r2,fl,df,s)
 
          dx=fl/df
-         if(abs(dx).lt.xacc) then
+         if(abs(dx).lt.xnewt) then
             ezrtsafe=xl-dx
             goto 60908
          elseif(fl.eq.0) then
@@ -1110,7 +1115,7 @@
          call bfun(i,r2,fh,df,s)
          dx=fh/df
          
-         if(abs(dx).lt.xacc) then
+         if(abs(dx).lt.xnewt) then
             ezrtsafe=xh-dx
             goto 60908
          elseif(fh.eq.0) then
@@ -1140,15 +1145,17 @@
          
          do j=1,maxit
 
+            xtol=xnewt
             if( (ezrtsafe-xh)*(ezrtsafe-xl).ge.0.d0) then
                !     it turns out that newton-raphson is not
                !     such a good idea for this step
                !     let's change our next evaluation point
                dx=0.5d0*(xh-xl)
                ezrtsafe=xl+dx
+               xtol=xacc
             endif
             
-            if(abs(dx).lt.xacc) goto 60908
+            if(abs(dx).lt.xtol) goto 60908
             hp(i)=ezrtsafe
 
             r2=4.d0*hp(i)**2.d0

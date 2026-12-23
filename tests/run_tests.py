@@ -1957,6 +1957,52 @@ def t_velocity_prediction(ctx):
                 os.environ[k] = v
     return 'the velocities predicted from several accelerations: ' + '; '.join(out)
 
+def t_hnewton(ctx):
+    """hnewton ends the solve of the smoothing lengths at a longer Newton step: the smoothing lengths are as accurate, with other last digits.
+
+    An unrelaxed polytrope with the direct sum for the gravity.  hnewton=0 must give the bytes of the default.  With hnewton=3.d-4 the smoothing lengths after the first step
+    differ from those of the default by less than 2.d-6 of themselves (the tolerance of the default) for all the particles, and the energy at the end moves by as much as with the default.
+    The bytes must be the same with 1 and 4 threads, and on a GPU with the solve on the CPUs (ngpusph=0) and on the device (ngpusph=1).  A value out of the range is refused.
+    """
+    if not ctx.exe:
+        raise Fail('no executable')
+    cpu = ctx.exe.endswith('_cpu_sph')
+    base = dict(POLY, n=2000, nrelax=0, tf='0.5d0', dtout='0.5d0', ngpusph=0)
+    def go(tag, th=None, **kw):
+        d = ctx.dir('hn_%s' % tag)
+        p, e = run(ctx.exe, d, np=ctx.np, **dict(dict(base, **({'threads': th} if th else {})), **kw))
+        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        if p.returncode or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        E = [float(l.split()[4]) for l in open(e)]
+        return open(f[-1], 'rb').read(), f, max(abs(x / E[0] - 1) for x in E)
+    a, z, b = go('default'), go('zero', hnewton='0.d0'), go('on', hnewton='3.d-4')
+    if a[0] != z[0]:
+        raise Fail('hnewton=0 changes a bit of the default')
+    if a[0] == b[0]:
+        raise Fail('hnewton=3.d-4 changes nothing')
+    one = dict(tf='0.012d0', dtout='0.006d0')
+    h = [[q[4] for q in read_dump(go(t, **dict(one, **kw))[1][0], full=True)[1]] for t, kw in (('h0', {}), ('h1', dict(hnewton='3.d-4')))]
+    far = max(abs(x / y - 1) for x, y in zip(*h))
+    if not 0 < far < 2e-6:
+        raise Fail('the smoothing lengths differ by up to %.1e of themselves, the tolerance is 2e-6' % far)
+    if b[2] > 1.5 * a[2] + 1e-6:
+        raise Fail('the energy moves by %.2e, and by %.2e with the default' % (b[2], a[2]))
+    out = ['the smoothing lengths differ by %.1e at most, the energy moves by %.1e (%.1e with the default)' % (far, b[2], a[2])]
+    if go('threads', th=4, hnewton='3.d-4')[0] != b[0]:
+        raise Fail('the result depends on the number of threads')
+    out.append('the same bytes with 4 threads')
+    if not cpu:
+        if go('device', ngpusph=1, hnewton='3.d-4')[0] != b[0]:
+            raise Fail('the device (ngpusph=1) does not give the bytes of the CPUs')
+        out.append('and on the device')
+    for v in ('-1.d-4', '1.d-2'):
+        p, e = run(ctx.exe, ctx.dir('hn_bad%s' % v), np=1, **dict(base, hnewton=v))
+        if (os.path.exists(e) and os.path.getsize(e) > 0) or 'hnewton must be from 0 to 1.d-3' not in p.stdout + p.stderr:
+            raise Fail('hnewton=%s was not refused with its message\n%s' % (v, (p.stdout + p.stderr)[-500:]))
+    out.append('values out of the range are refused')
+    return 'hnewton: ' + '; '.join(out)
+
 TESTS = {
     'virial':           t_virial,
     'energy':           t_energy,
@@ -1981,6 +2027,7 @@ TESTS = {
     'gpu_rebuild':      t_gpu_rebuild,
     'gravity_every':    t_gravity_every,
     'velocity_prediction': t_velocity_prediction,
+    'hnewton':          t_hnewton,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'startfiles':       t_startfiles,

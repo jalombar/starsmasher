@@ -360,6 +360,7 @@
 !***********************************************************************
       subroutine gpusph_rhoh(divv,done,nflag,ltot,checking)
       include 'starsmasher.h'
+      real*8 hnarg,hdarg
       real*8 divv(*)
       logical done,checking
       integer nflag,ltot
@@ -409,6 +410,10 @@
 !     the integration on the device was started at the end of the step before: is what it made what this call would make?
       if(gi_pending .and. gi_fresh) call gi_check(skinarg,skiplist)
       gi_fresh=.false.
+      hnarg=max(1.d0,hnewton/2.d-6)
+      hdarg=2.d-5
+      if(hnewton.gt.0.d0) hdarg=1.d-2
+      call gpu_sph_hnewton(hnarg,hdarg)
       call gpu_sph_rhoh(n,n_lower,n_upper,nmax,x,y,z,am,u,hp,divv,rho,bonet_omega,bonet_0mega,bonet_psi,bonet_wn,zeta,nn,first,&
            gs_flag,list,listcap,ltot,dt,hfloor,nnopt,nselfgravity,skinarg,skiplist,workfn,ierr)
       gi_pending=.false.

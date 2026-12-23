@@ -157,6 +157,11 @@ something changed.  These tell you whether the answer is right.
        ``SPHGPU_NOINT`` and with ``SPHGPU_INTCHECK``; ``nvpred = 1`` gives the bytes of the default; a run
        that starts from the checkpoint of step 1000 gives the last dump of the run that went on; block
        steps turn the option off; 0 and 4 are refused.
+   * - ``hnewton``
+     - An unrelaxed polytrope with ``hnewton = 3.d-4``: the smoothing lengths of the first step differ from
+       those of the default by less than its tolerance (2e-6 of themselves), the energy moves as much, and
+       the bytes are the same with 1 and 4 threads, on the CPUs and on the device; ``hnewton = 0`` gives the
+       bytes of the default; values out of the range are refused.
    * - ``point_mass``
      - With the tree (``ngravtree = 1`` and 2) the potential and the acceleration of a black
        hole at three radii from the centre of a star are the exact sums over the particles of the

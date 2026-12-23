@@ -239,6 +239,10 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       real*8 dt2,vpax(*),vpay(*),vpaz(*),vqax(*),vqay(*),vqaz(*)
       end
 
+      subroutine gpu_sph_hnewton(hnr,hdrift)
+      real*8 hnr,hdrift
+      end
+
       subroutine gpu_sph_int_drop
       return
       end

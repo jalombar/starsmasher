@@ -79,6 +79,9 @@
 !     nvpred: how many of the last accelerations (1, 2 or 3) the velocities at the half step are predicted from (velpred.f90)
       integer nvpred
       common/velpredpar/nvpred
+!     hnewton: the smoothing length is taken from a Newton step no longer than this fraction of it (0: only from one below the tolerance)
+      real*8 hnewton
+      common/hnewtonpar/hnewton
 !     ngravtree=-1: chosen by gravtree_auto (init.f) when the number of particles is known: ngravtreeauto=-1 takes the limits measured
 !     (auto_limits), 0 or more is the number of particles from which the tree walked on the gpus is taken; ngravgpuok: 0 no gpu,
 !     1 a gpu that can walk the tree, 2 a gpu that cannot.  ngpuclass (input): the class of the GPU for the limits of the automatic
