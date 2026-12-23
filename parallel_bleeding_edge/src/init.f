@@ -130,10 +130,21 @@ c     changetf's end for a jump-ahead run whose star was destroyed (see
 c     there) was saved as tf; it applies again if the star is still gone
          tfrestart=tfold
 
+c     The number of a snapshot is its time in units of dtout (its step in
+c     units of -dtout when dtout<0).  With another dtout go on from the next
+c     one: a lower number would be written at once, over a file that holds
+c     another time.
          if(dtoutold.ne.dtout) then
             if(myrank.eq.0)write(69,*)'nout from restartrad.sph is',nout
-            nout = t/dtout-1
-            if(myrank.eq.0)write(69,*)'nout changed to',nout
+            if(dtout.gt.0.d0) then
+               nout=int(t/dtout)+1
+            else if(dtout.lt.0.d0) then
+               nout=nit/max(1,int(abs(dtout)))+1
+            endif
+            if(myrank.eq.0) then
+               write(69,*)'nout changed to',nout
+               call warnnout
+            endif
          endif
 
          if(tjumpahead.gt.0) tjumpahead=-tjumpahead ! negative tjumpahead is so that tjumpahead will not be changed by changetf just because old eint value is not known in changetf
@@ -1078,6 +1089,31 @@ c      if(myrank.eq.0) write(69,*)'n_lower,n_upper,n',n_lower,n_upper,n
       return
       end
 ************************************************************************
+      subroutine warnnout
+c     The snapshots of a run that goes on with another dtout can meet files
+c     written with the old one: say so before they are written over.
+      include 'starsmasher.h'
+      character*32 outfn
+      logical there
+      integer k,iu
+      if(nout.lt.10000) then
+         write(outfn,'(a,i4.4,a)') 'out',nout,'.sph'
+      else
+         write(outfn,'(a,i0,a)') 'out',nout,'.sph'
+      endif
+      inquire(file=outfn,exist=there)
+      if(.not.there) return
+      do k=1,2
+         iu=0
+         if(k.eq.2) iu=69
+         write(iu,*) 'WARNING: dtout has changed, and the next snapshot is ',
+     $        trim(outfn),', which exists:'
+         write(iu,*) '   the files out*.sph from this number on will be',
+     $        ' written over.  To keep them, move them.'
+         call flush(iu)
+      enddo
+      end
+********************************************************************
       subroutine energy_setup
       include 'starsmasher.h'
       logical energyfilealreadyexists!,strideexists

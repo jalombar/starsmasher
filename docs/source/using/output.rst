@@ -327,6 +327,13 @@ safety net: copying any ``out*.sph`` onto ``restartrad.sph`` restarts the run
 from that snapshot, which is how you back up past a point where something went
 wrong.
 
+The number of an ``out*.sph`` is its time in units of ``dtout`` (its step in units
+of ``-dtout`` when ``dtout`` is negative).  A run resumed with another ``dtout``
+therefore goes on with other numbers, from the next multiple of the new ``dtout``.
+With a larger one they are lower than before, and the snapshots written with the
+old one from that number on are written over: the run says so when it starts if
+the next file is already there.  Move the older snapshots away to keep them.
+
 .. warning::
 
    Because the file is picked up automatically, a leftover ``restartrad.sph``

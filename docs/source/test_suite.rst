@@ -67,6 +67,9 @@ something changed.  These tell you whether the answer is right.
        the header; with ``nhdf5=2`` the same files appear without
        ``out*.sph``; ``restartrad.sph`` stays native.  Skipped unless the
        build has HDF5 and ``h5py`` is installed.
+   * - ``restart_dtout``
+     - A run resumed with another ``dtout`` writes its next snapshot at the next
+       multiple of it, with the right number, and says so when that file exists.
 
 Options::
 

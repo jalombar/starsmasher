@@ -354,6 +354,38 @@ def t_startfiles(ctx):
         raise Fail('tri read %d particles, which is not three equal bodies' % ntot)
     return 'tri read three bodies (%d particles) from non-default file names' % ntot
 
+def t_restart_dtout(ctx):
+    """A run that goes on with another dtout writes its next snapshot at the next multiple of it, and warns before it writes over older files.
+
+    The number of a snapshot is its time over dtout.  The first run writes one at every unit of time.  Resumed at t=8 with dtout=4 the next one is
+    out0003.sph at t=12; out0001.sph and out0002.sph must stay as they are.  Resumed with a negative dtout the number is the step over -dtout.
+    """
+    d = ctx.dir('restart_dtout')
+    s = dict(POLY, n=300, dtout=1, tf=8.5)
+    p, _ = run(ctx.exe, d, np=ctx.np, **s)
+    f = lambda k, q=d: os.path.join(q, 'out%04d.sph' % k)
+    if not os.path.exists(f(8)):
+        raise Fail('the first run did not reach t=8\n%s' % p.stdout[-500:])
+    before = [open(f(k), 'rb').read() for k in range(9)]
+    d2 = ctx.dir('restart_dtout_steps')
+    shutil.copy(f(8), os.path.join(d2, 'restartrad.sph'))
+    shutil.copy(f(8), os.path.join(d, 'restartrad.sph'))
+    p, _ = run(ctx.exe, d, np=ctx.np, **dict(s, dtout=4, tf=12.5))
+    changed = [k for k in range(9) if open(f(k), 'rb').read() != before[k]]
+    t = read_dump(f(3))[0]
+    # (the last snapshot, at tf, has the number after)
+    if [k for k in changed if k < 3] or abs(t - 12) > 0.1:
+        raise Fail('resumed at t=8 with dtout=4: snapshots %s written over, out0003.sph is of t=%.4g' % (changed, t))
+    if 'out0003.sph' not in p.stderr + p.stdout or 'written over' not in p.stderr + p.stdout:
+        raise Fail('no warning that out0003.sph would be written over')
+    p, _ = run(ctx.exe, d2, np=ctx.np, **dict(s, dtout=-100, tf=10))
+    with open(os.path.join(d2, 'restartrad.sph'), 'rb') as g:
+        nit = struct.unpack_from(HEADER_FMT, g.read(4 + struct.calcsize(HEADER_FMT)), 4)[8]
+    names = sorted(os.path.basename(x) for x in glob.glob(os.path.join(d2, 'out*.sph')))
+    if not names or names[0] != 'out%04d.sph' % (nit // 100 + 1) or 'written over' in p.stderr + p.stdout:
+        raise Fail('resumed at step %d with dtout=-100: snapshots %s' % (nit, names))
+    return 'resumed at t=8 with dtout=4: out0003.sph at t=%.4g, with a warning; at step %d with dtout=-100: %s' % (t, nit, names[0])
+
 # ------------------------------------------------------- periodic boxes ---
 #
 # A periodic run starts from particles written by a script (iname='pbx'), in
@@ -653,6 +685,7 @@ TESTS = {
     'periodic_block':   t_periodic_block,
     'guard_periodic':   t_guard_periodic,
     'hdf5_dump':        t_hdf5_dump,
+    'restart_dtout':    t_restart_dtout,
 }
 
 # ------------------------------------------------------------------- main ---
