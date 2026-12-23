@@ -310,6 +310,118 @@ this is the file that says what the code thought it was doing at the time.
    ``example_input`` write their own values (``cn1=.6d0`` or ``.4d0`` and
    ``cn3=0.06d0``) and do not use the defaults.
 
+   **The prediction of the velocities (nvpred).**  Most of the energy error of a
+   run with shared steps does not come from the gravity but from the step.  The
+   forces and the rate of change of ``u`` are found at the half step, with
+   velocities predicted from the acceleration of the step before; the work
+   taken from ``u`` is made with these velocities and the kinetic energy
+   changes with others, and the difference has always the same sign for
+   particles that oscillate, as those inside a star do.  ``nvpred=2`` and
+   ``nvpred=3`` predict from the last two or three accelerations, with weights
+   that cancel that difference at its first order or at its first two
+   (``velpred.f90`` has the derivation).  The step costs the same.
+   ``nvpred=1``, the default, is the code as it was, bit for bit; with 2 and 3
+   the results are other ones, within the error of the method.
+
+   With a smaller error the step can be longer, but only by way of ``cn3``.
+   ``cn1`` is a limit of stability and stays at 0.3 (see below).  The largest
+   :math:`|\Delta E/E|` of whole runs, with the gravity tree on the GPU:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 28 18 18 18 18
+
+      * - run (``tf``)
+        - ``nvpred=1``, 0.3 / 0.1 (default)
+        - ``nvpred=3``, 0.3 / 0.1
+        - ``nvpred=3``, 0.3 / 0.2
+        - ``nvpred=3``, 0.3 / 0.3
+      * - standard, 99954 particles each (30)
+        - 6838 steps, 5.6e-5
+        - 6834 steps, 3.1e-5
+        - 4793 steps, 4.4e-5
+        - 4294 steps, 2.2e-5
+      * - nearly head on, ``rp=0.25`` (45)
+        - 12431 steps, 1.7e-3
+        - 12126 steps, 6.6e-5
+        - 9402 steps, 2.2e-4
+        - 8069 steps, 3.7e-4
+      * - three stars of 99954 particles (30)
+        - 16527 steps, 2.4e-3
+        - 16753 steps, 1.1e-4
+        - 11264 steps, 1.2e-4
+        - 9622 steps, 2.9e-4
+      * - hyperbolic, ``vinf2=1`` (40)
+        - 8262 steps, 5.3e-5
+        - 8290 steps, 3.0e-5
+        - 5972 steps, 3.7e-5
+        - 5363 steps, 3.8e-5
+      * - grazing, ``rp=1.6`` (60)
+        - 9018 steps, 2.8e-5
+        - 9002 steps, 3.5e-5
+        - 7323 steps, 3.2e-5
+        - 6949 steps, 3.1e-5
+      * - 50160 particles each (30)
+        - 5662 steps, 4.8e-5
+        - 5636 steps, 3.1e-5
+        - 3734 steps, 2.9e-5
+        - 3145 steps, 3.4e-5
+      * - 19938 particles each (30)
+        - 3864 steps, 4.4e-5
+        - 3881 steps, 6.6e-5
+        - 2607 steps, 6.2e-5
+        - 2219 steps, 5.9e-5
+      * - one relaxed star of 99954 (40)
+        - 4547 steps, 1.3e-5
+        - 4547 steps, 1.6e-5
+        - 4463 steps, 1.7e-5
+        - 4445 steps, 1.6e-5
+
+   At the end of the standard collision the distance and the velocity of the
+   two stars, the largest density, the radii that enclose 10, 50 and 90% of the
+   mass, the distribution of the entropy and the internal energy differ from
+   those of a run with ``cn1=0.15`` and ``cn3=0.05`` by a few parts in a
+   thousand at most, with the default and with ``nvpred=3`` and 0.3 / 0.3 alike.
+   After the merger of the three stars the radii, the entropy, the mass that is
+   not bound and the internal energy agree to about 1%, as two runs with 0.15
+   and 0.05 do with each other.
+
+   So ``nvpred=3``, ``cn1=0.3d0``, ``cn3=0.3d0`` takes 0.56 to 0.77 of the
+   steps of the default in these collisions and keeps the energy below 4e-4 in
+   all of them.  On one H100 with 27 threads the standard collision takes 37 s
+   instead of 52 to 56 s, the nearly head-on one 63 to 68 s instead of 93 to 95 s
+   and the three stars 104 to 120 s instead of 170 to 205 s (two to four runs
+   each, on a node with other jobs).
+   A star at rest gains nothing: its step is the one of ``cn1``.
+
+   Do not raise ``cn1`` with it.  A light particle of the surface of one star
+   (1.9e-7 of a solar mass) that ends among particles 1500 times heavier at the
+   centre of the other is heated to many times the ``u`` of the gas around it,
+   and it is the particle that ``cn1`` limits.  With ``cn1=0.45`` it is at the
+   edge of the stability of the scheme, and whether it stays there is chance:
+   with 0.45 and 0.2 the nearly head-on collision stopped at t=19.706 with
+   ``nvpred=1`` and finished with 2 and 3.  Particles at that edge are also
+   where a prediction from several accelerations does harm: a polytrope of 10000
+   particles that settles from its lattice drifts by 1.4e-3 with ``nvpred=1``,
+   ``cn1=0.45`` and ``cn3=0.2``, and by 8.0e-3 with ``nvpred=3``; with
+   ``cn1=0.3`` by 2.6e-5 and 8.3e-5, and once relaxed by less than 1e-5 with both.
+
+   The force of the viscosity depends on the velocity, so it is predicted too,
+   and the edge comes nearer with a larger ``alpha``.  A polytrope of 1313
+   particles that settles from its lattice changes its energy by 7e-5 with
+   ``nvpred=3`` and ``alpha=1`` (2.8e-4 with ``nvpred=1``), by 2.7e-3 with
+   ``alpha=1.5`` (3e-4) and by 1.2e-2 with ``alpha=2`` (1.6e-3).  With
+   ``cn1=0.3/alpha`` it is below 1e-4 again in both.  So with ``alpha`` above 1
+   take that ``cn1``; ``log0.sph`` says it when ``alpha*cn1`` is above 0.36.
+
+   The accelerations of the last steps are not in the files.  They are
+   forgotten at every checkpoint (``restartrad.sph``), so a run that restarts
+   from it gives the same bits as the run that went on.  A run that restarts
+   from a copy of an ``out*.sph`` starts without them too, and its bits are not
+   those of the run that wrote it.
+
+   Block steps (``nblock=1``) turn ``nvpred`` off.
+
    **When energy conservation is strongly violated.**  It should vary by about a percent
    or less over a run, and the trace in ``energy*.sph`` is where you see this.  If
    it does not, the usual response is to take smaller steps by tightening the

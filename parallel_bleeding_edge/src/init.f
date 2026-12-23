@@ -636,7 +636,7 @@ c      end
      $     nblock,nbinmax,dtmaxblk,dtforce,nblockfull,nblimit,
      $     nstartramp,twozone,rtwozone,
      $     gravconst,
-     $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,computeexclusivemode,ppn,
+     $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,nvpred,computeexclusivemode,ppn,
      $     omega_spin,neos,nselfgravity,gam,reat,starmass,starradius,
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
@@ -731,6 +731,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       cn5=0.02d0               ! dt5=cn5*r_ij/v_ij (minimized over all other particles j)
       cn6=0.02d0               ! dt6=cn6*(r_ij/a_ij)^.5 (minimized over all other particles j)
       cn7=4.d0                 ! r_ij=(x_ij^2+y_ij^2+z_ij^2+cn7*h_i^2)^.5
+      nvpred=1 ! from how many of the last accelerations the velocities at the half step, where the forces are found, are predicted: 1, 2 or 3.  With 2 and 3 the weights are such that the energy that the prediction gives to the oscillations of the particles cancels at the first order or at the first two (velpred.f90): where the energy error of a run is large (1.d-3) it becomes some twenty times smaller for the same step, where it is below 1.d-4 it stays about as it is, and the step can be longer
 !     the final timestep dt is the minimum of dt_sph and dt_co for all particles i
       computeexclusivemode=0   ! set this to 1 if on machine like grapefree with gpus in compute exclusive mode; set this to 0 on supercomputers like lincoln
       omega_spin=0.d0 ! angular rotation rate of star, used in nrelax=1 relaxations to give a rigidly rotating model
@@ -872,6 +873,7 @@ c     own range of particles
       if(ngravrebuild.eq.0 .or. ngravrebuild.lt.-1 .or. ngravrebuild.gt.16) stop 'init: ngravrebuild must be -1 or from 1 to 16'
       if(ngravevery.lt.1 .or. ngravevery.gt.16) stop 'init: ngravevery must be from 1 to 16'
       if(gravevtol.lt.0.d0) stop 'init: gravevtol must not be negative'
+      if(nvpred.lt.1 .or. nvpred.gt.3) stop 'init: nvpred must be 1, 2 or 3'
 c     ngravtree=-1 (automatic): which of 0, 1 and 2 is used is decided in gravtree_auto, called by the first gravquant, when the number of
 c     particles is known; here only whether there is a gpu that can walk the tree is found (ngravgpuok, in the block below)
       ngravgpuok=0
@@ -1498,6 +1500,7 @@ c     The condition is the one main.f uses to decide whether a jump can happen.
       subroutine lfstart
 c     prepare for first leap-frog iteration
       use gravrate_mod, only: gr_forget
+      use velpred_mod, only: vp_forget
       include 'starsmasher.h'                                          
       integer i!,status(mpi_status_size)
 
@@ -1511,6 +1514,7 @@ c     omega_spin>0 gives counterclockwise spin:
       endif
 
       call gr_forget
+      call vp_forget
       call gravquant   ! must call for inital set up
       call rho_and_h
       if(ngr.ne.0) call gravforce

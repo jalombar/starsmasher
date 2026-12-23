@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **118** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **119** settings.
 
 
 .. _sph-input-time-and-output:
@@ -384,6 +384,10 @@ Timestep control
      - ``4.d0``
      - every run
      - r\_ij=(x\_ij^2+y\_ij^2+z\_ij^2+cn7\*h\_i^2)^.5
+   * - ``nvpred``
+     - ``1``
+     - every run
+     - from how many of the last accelerations the velocities at the half step, where the forces are found, are predicted: 1, 2 or 3.  With 2 and 3 the weights are such that the energy that the prediction gives to the oscillations of the particles cancels at the first order or at the first two (velpred.f90): where the energy error of a run is large (1.d-3) it becomes some twenty times smaller for the same step, where it is below 1.d-4 it stays about as it is, and the step can be longer
    * - ``nblock``
      - ``0``
      - every run

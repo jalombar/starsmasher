@@ -8,6 +8,7 @@ c     synchronizations most particles hold velocities and u predicted
 c     for the current substep.  So write instead at the first full
 c     synchronization at least nitch substeps after the last checkpoint,
 c     where the state is exactly what an out*.sph dump holds.
+      use velpred_mod, only: vp_forget
       include 'starsmasher.h'                                          
       include 'mpif.h'
       integer nitch,itype
@@ -28,6 +29,8 @@ c      if (mod(nit,nitch).eq.0 .or. t.ge.32661.425d0) then
       endif
       if (writeit) then
          nitlast=nit
+c     a run that starts from this file has no accelerations of the steps before (nvpred=2 or 3, velpred.f90): the run that goes on forgets them
+         call vp_forget
 
 c     myrank=0 needs the rho, divv values to make the output file
          mylength=n_upper-n_lower+1

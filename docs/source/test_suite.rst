@@ -151,6 +151,12 @@ something changed.  These tell you whether the answer is right.
        starts from the checkpoint of step 1000 gives the last dump of the run that went on; with a
        black hole that swallows gas (``reat``) the energy and the velocity of the black hole are those
        of ``k = 1``; block steps turn the option off; 0, 17 and a negative ``gravevtol`` are refused.
+   * - ``velocity_prediction``
+     - Two unrelaxed polytropes collide with ``nvpred = 2`` and 3: the energy error is at least three times
+       smaller than with ``nvpred = 1``, and the bytes are the same with 1 and 4 threads, with
+       ``SPHGPU_NOINT`` and with ``SPHGPU_INTCHECK``; ``nvpred = 1`` gives the bytes of the default; a run
+       that starts from the checkpoint of step 1000 gives the last dump of the run that went on; block
+       steps turn the option off; 0 and 4 are refused.
    * - ``point_mass``
      - With the tree (``ngravtree = 1`` and 2) the potential and the acceleration of a black
        hole at three radii from the centre of a star are the exact sums over the particles of the

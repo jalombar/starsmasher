@@ -1873,6 +1873,90 @@ def t_gravity_every(ctx):
                 os.environ[k] = v
     return 'the gravity found every k steps: ' + '; '.join(out)
 
+def t_velocity_prediction(ctx):
+    """nvpred=2 and 3 predict the velocities at the half step from the last two or three accelerations: a smaller energy error for the same steps.
+
+    Two unrelaxed polytropes collide with ngravtree=2 and ngpusph=7.  nvpred=1 (the default, and written) must give the bytes of the
+    code without the option.  nvpred=2 and 3 must give an energy error at least three times smaller than nvpred=1, and the same bytes with
+    1 and 4 threads, with the step as the CPU makes it (SPHGPU_NOINT) and with the check of the device against the CPU
+    (SPHGPU_INTCHECK).  A run that starts from the checkpoint of step 1000 gives the last dump of the run that went on.  With alpha=2
+    log0.sph asks for a smaller cn1.  Block steps turn it off and say so, and other values are refused.
+    """
+    out = []
+    exe = ctx.exe
+    saved = {k: os.environ.get(k) for k in ('SPHGPU_NOINT', 'SPHGPU_INTCHECK')}
+    d0 = ctx.dir('vp_star')
+    p, e = run(exe, d0, np=1, **dict(POLY, n=2000, tf=5, dtout=5))
+    star = sorted(glob.glob(os.path.join(d0, 'out*.sph')))[-1]
+    base = dict(POLY, nrelax=0, tf=6, dtout=3, sep0=1, rp='0.1d0', e0='1d0', init="'hyp'", ngravtree=2, treeacc=0.3, nleafgrav=24, ngpusph=7)
+    base.pop('n')
+
+    def go(tag, env={}, threads=None, **kw):
+        for k in saved:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('vp_' + tag)
+        for k in '12':
+            shutil.copy(star, os.path.join(d, 'sph.start%su' % k))
+        p, e = run(exe, d, np=1, threads=threads, **dict(base, **kw))
+        f = [open(x, 'rb').read() for x in sorted(glob.glob(os.path.join(d, 'out*.sph')))]
+        if not f:
+            raise Fail('%s: no dump was written\n%s' % (tag, (p.stdout + p.stderr)[-800:]))
+        en = energies(e)
+        return en, f, max(abs(x[4] - en[0][4]) for x in en) / abs(en[0][4]), open(os.path.join(d, 'log0.sph'), errors='replace').read()
+    try:
+        e0, f0, r0, log = go('default')
+        e1, f1, r1, log = go('one', nvpred=1)
+        if e1 != e0 or f1 != f0:
+            raise Fail('nvpred=1 changes the energies or a dump of the default')
+        for np in (2, 3):
+            e2, f2, r2, log = go('p%d' % np, nvpred=np)
+            if f2 == f1 or 'nvpred=%d: the velocities are predicted' % np not in log:
+                raise Fail('nvpred=%d gave the bytes of nvpred=1, or log0.sph does not name it' % np)
+            if not r2 * 3 < r1:
+                raise Fail('the energy moves by %.2e of the total with nvpred=%d and by %.2e with nvpred=1: less than three times smaller' % (r2, np, r1))
+            out.append('the energy moves by %.1e in %d steps with nvpred=%d, by %.1e in %d with nvpred=1' % (r2, len(e2), np, r1, len(e1)))
+            for tag, kw in (('t4', dict(threads=4)), ('noint', dict(env={'SPHGPU_NOINT': '1'})), ('check', dict(env={'SPHGPU_INTCHECK': '1'}))):
+                e, f, r, log = go('p%d%s' % (np, tag), nvpred=np, **kw)
+                if e != e2 or f != f2:
+                    raise Fail('nvpred=%d with %s does not give the bytes of nvpred=%d with the defaults' % (np, tag, np))
+        out.append('the same bytes with 4 threads, without the integration on the device and with its check')
+        long = dict(POLY, n=2000, nrelax=0, tf=12, dtout='1.d30', ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, nvpred=3)
+        d = [ctx.dir('vp_long'), ctx.dir('vp_restart')]
+        for k in saved:
+            os.environ.pop(k, None)
+        run(exe, d[0], np=1, **long)
+        ck = os.path.join(d[0], 'restartrad.sph')
+        if not os.path.exists(ck):
+            raise Fail('the long run wrote no checkpoint (it needs more than 1000 steps)')
+        shutil.copy(ck, d[1])
+        run(exe, d[1], np=1, **long)
+        last = [open(sorted(glob.glob(os.path.join(x, 'out*.sph')))[-1], 'rb').read() for x in d]
+        if len(last[0]) != len(last[1]) or last[0][:88] != last[1][:88] or last[0][96:] != last[1][96:]:      # (without tjumpahead in the header)
+            raise Fail('the last dump of the run that starts from the checkpoint of step 1000 differs from the one of the run that went on')
+        out.append('a run started from the checkpoint of step 1000 gives the last dump of the run that went on')
+        said = ['take cn1=0.3/alpha=' in go('alpha%d' % i, nvpred=3, tf=0.1, dtout=0.1, **kw)[3] for i, kw in enumerate((dict(alpha='2.d0', beta='4.d0'), dict(alpha='2.d0', beta='4.d0', cn1='0.15d0'), {}))]
+        if said != [True, False, False]:
+            raise Fail('log0.sph does not ask for a smaller cn1 with alpha=2, or asks for it where it is not needed: %s' % said)
+        out.append('with alpha=2 log0.sph asks for a smaller cn1')
+        short = dict(tf=0.5, dtout=0.5, nblock=1)
+        b1, b2 = go('block1', **short), go('block3', nvpred=3, **short)
+        if b1[:2] != b2[:2] or 'nvpred>1 is not used with block steps' not in b2[3]:
+            raise Fail('with block steps nvpred=3 changes a bit, or log0.sph does not say that it is not used')
+        out.append('block steps turn it off')
+        for v in (0, 4):
+            p, e = run(exe, ctx.dir('vp_bad%d' % v), np=1, **dict(POLY, nvpred=v))
+            if (os.path.exists(e) and os.path.getsize(e) > 0) or 'nvpred must be 1, 2 or 3' not in p.stdout + p.stderr:
+                raise Fail('nvpred=%d was not refused with its message\n%s' % (v, (p.stdout + p.stderr)[-500:]))
+        out.append('0 and 4 are refused')
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the velocities predicted from several accelerations: ' + '; '.join(out)
+
 TESTS = {
     'virial':           t_virial,
     'energy':           t_energy,
@@ -1896,6 +1980,7 @@ TESTS = {
     'gpu_integ':        t_gpu_integ,
     'gpu_rebuild':      t_gpu_rebuild,
     'gravity_every':    t_gravity_every,
+    'velocity_prediction': t_velocity_prediction,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'startfiles':       t_startfiles,
