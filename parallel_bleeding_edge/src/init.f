@@ -1172,11 +1172,7 @@ c     written with the old one: say so before they are written over.
       include 'starsmasher.h'
       logical energyfilealreadyexists!,strideexists
       integer filenum
-      character*11 energyfile
-      character*8 logfile
-      character*8 eatfile
-      character*8 eccfile
-      character*14 jumpfile
+      character*32 energyfile,logfile,eatfile,eccfile,jumpfile
       character*8 pctlabel
       logical autotf,autojump
       common/autotfblock/autotf,autojump
@@ -1189,30 +1185,33 @@ c     written with the old one: say so before they are written over.
          do while(energyfilealreadyexists)
             filenum=filenum+1
             if(myrank.eq.0) write(energyfile,101)filenum
- 101        format('energy',i1.1,'.sph')
+c     i0: a number of any length.  With a fixed width the eleventh start
+c     would get energy*.sph, and the twelfth would find that name taken for
+c     every number and search for ever
+ 101        format('energy',i0,'.sph')
             inquire(file=energyfile,exist=energyfilealreadyexists)
          enddo
       
          write(logfile,103)filenum
- 103     format('log',i1.1,'.sph')
+ 103     format('log',i0,'.sph')
          open(22,file=energyfile,status='unknown')
          open(69,file=logfile,status='unknown')
-         write(69,*)'writing energy data to ',energyfile
-         write(69,*)'writing log data to ',logfile
+         write(69,*)'writing energy data to ',trim(energyfile)
+         write(69,*)'writing log data to ',trim(logfile)
          if(reat.gt.0) then
             write(eatfile,104)filenum
- 104        format('eat',i1.1,'.sph')
+ 104        format('eat',i0,'.sph')
             open(43,file=eatfile,status='unknown')
-            write(69,*)'writing eat data to ',eatfile
+            write(69,*)'writing eat data to ',trim(eatfile)
          endif
 c     changetf analyses the system at every output when jumping or an automatic
 c     tf is on, and writes the result to unit 23.  Numbered like energy*.sph,
 c     so a restart starts a new file instead of overwriting the old one.
          if(autotf .or. autojump) then
             write(eccfile,105)filenum
- 105        format('ecc',i1.1,'.sph')
+ 105        format('ecc',i0,'.sph')
             open(23,file=eccfile,status='unknown')
-            write(69,*)'writing orbit data to ',eccfile
+            write(69,*)'writing orbit data to ',trim(eccfile)
 c           Name the radius columns by rjumppercent: rstar95_1 for 95.
             if(rjumppercent.eq.nint(rjumppercent)) then
                write(pctlabel,'(i0)') nint(rjumppercent)
@@ -1233,9 +1232,9 @@ c     enout writes the energies from either side of every jump to unit 34.
 c     The condition is the one main.f uses to decide whether a jump can happen.
          if(autotf .or. autojump .or. tjumpahead.lt.0.d0) then
             write(jumpfile,106)filenum
- 106        format('jumpahead',i1.1,'.sph')
+ 106        format('jumpahead',i0,'.sph')
             open(34,file=jumpfile,status='unknown')
-            write(69,*)'writing jump energies to ',jumpfile
+            write(69,*)'writing jump energies to ',trim(jumpfile)
          endif
       endif
       end

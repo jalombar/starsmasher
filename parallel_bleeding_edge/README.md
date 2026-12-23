@@ -408,7 +408,7 @@ Move the 3D MESA SPH initial profiles into the Collision directory
 You can use the scripts in the `bin/` folder. There's another `README.md` file
 there.
 
-Besides that, plotting quantities `energy?.sph` can help you to understand for instance
+Besides that, plotting quantities `energy*.sph` can help you to understand for instance
 how many passages there are before merger. The columns in that file are as follows, with 
 all quantities in code units (G=Msun=Rsun=1):
 

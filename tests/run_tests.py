@@ -724,6 +724,38 @@ def t_restart_dtout(ctx):
         raise Fail('resumed at step %d with dtout=-100: snapshots %s' % (nit, names))
     return 'resumed at t=8 with dtout=4: out0003.sph at t=%.4g, with a warning; at step %d with dtout=-100: %s' % (t, nit, names[0])
 
+def t_run_numbers(ctx):
+    """The eleventh start in a directory writes energy10.sph and log10.sph.
+
+    Every start takes the next free number.  The directory already holds the
+    files of the numbers 0 to 9, and also energy*.sph and log*.sph, the names a
+    number that does not fit its format would give.  None of them may change,
+    and the run must end: the time limit makes a search for a free name that
+    never ends a failure.
+    """
+    d = ctx.dir('run_numbers')
+    old = ['%s%s.sph' % (stem, k) for stem in ('energy', 'log')
+           for k in list(range(10)) + ['*']]
+    for name in old:
+        open(os.path.join(d, name), 'w').write('kept %s\n' % name)
+    try:
+        p, _ = run(ctx.exe, d, np=ctx.np, timeout=300,
+                   **dict(POLY, n=2000, tf=1, dtout=1))
+    except subprocess.TimeoutExpired:
+        raise Fail('the run did not end: no free number for energy*.sph was found')
+    for name in old:
+        if open(os.path.join(d, name)).read() != 'kept %s\n' % name:
+            raise Fail('%s of an earlier run was overwritten' % name)
+    for name in ('energy10.sph', 'log10.sph'):
+        path = os.path.join(d, name)
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            raise Fail('%s was not written\n' % name + (p.stdout + p.stderr)[-800:])
+    energies(os.path.join(d, 'energy10.sph'))
+    if not re.search(r'writing energy data to energy10\.sph',
+                     open(os.path.join(d, 'log10.sph')).read()):
+        raise Fail('log10.sph does not name energy10.sph')
+    return 'energy10.sph and log10.sph written, the older files untouched'
+
 # ------------------------------------------------------- periodic boxes ---
 #
 # A periodic run starts from particles written by a script (iname='pbx'), in
@@ -1043,6 +1075,7 @@ TESTS = {
     'notfinite':        t_notfinite,
     'hdf5_dump':        t_hdf5_dump,
     'restart_dtout':    t_restart_dtout,
+    'run_numbers':      t_run_numbers,
 }
 
 # ------------------------------------------------------------------- main ---
