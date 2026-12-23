@@ -8,6 +8,7 @@ Using StarSmasher
    gravity
    gpu_sph
    autotune
+   time_steps
    input
    output
    hdf5

@@ -3101,6 +3101,14 @@ struct IntState
   // a relaxation with nrelax=1 (relax.f): the drag that uvdots adds last to the accelerations, -(v - ospin x r) / tdrag
   int drag = 0;
   double ospin = 0.0, tdrag = 1.0;
+  // nvpred=2 or 3 (velpred.f90): the accelerations of the last steps are used in the predictor too.  vp: nvpred; vkept: how many of them there are (0, 1 or 2); vdt2: the length of the step before
+  // this one; hpa: the CPU's arrays (three of the last predictor, three of the one before); pa: the device's
+  int vp = 1, vkept = 0;
+  double vdt2 = 0.0;
+  double *hpa[6] = {0, 0, 0, 0, 0, 0}, *pa[6] = {0, 0, 0, 0, 0, 0};
+  size_t pacap = 0;
+  double *hstp = 0;                    // pinned, as hst
+  bool vseed = false;                  // pa is new
 };
 IntState g_it;
 
@@ -3160,6 +3168,9 @@ struct IntK
   double *x, *y, *z, *u, *fu, *vx, *vy, *vz, *vxo, *vyo, *vzo, *uo;
   double dth, dthnew, dt;
   const double *dtp;                                 // if not 0, where dt is on the device (dthnew is half of it)
+  double *pa[6];                                     // nvpred=2 or 3: the accelerations of the last two predictors (0: nvpred=1)
+  int vp, vkept;
+  double vdt2;
   unsigned long long *hash;
 };
 
@@ -3249,9 +3260,42 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
     const double xn = __dadd_rn(K.x[i], __dmul_rn(dt, vxn));
     const double yn = __dadd_rn(K.y[i], __dmul_rn(dt, vyn));
     const double zn = __dadd_rn(K.z[i], __dmul_rn(dt, vzn));
-    const double vxp = __dadd_rn(vxn, __dmul_rn(dthnew, ax));
-    const double vyp = __dadd_rn(vyn, __dmul_rn(dthnew, ay));
-    const double vzp = __dadd_rn(vzn, __dmul_rn(dthnew, az));
+    double gx = ax, gy = ay, gz = az;
+    if (K.vp > 1)
+    {
+      // (velpred.f90, vp_begin; the step before had the length 2 dth.  Without vkept what is in the arrays may not be numbers)
+      double b = 0.0, c = 0.0;
+      if (K.vkept > 0)
+      {
+        const double e1 = __dmul_rn(dt, dt), s2 = __dadd_rn(dt, __dmul_rn(2.0, K.dth)), e2 = __dmul_rn(s2, s2);
+        b = __ddiv_rn(e1, __dadd_rn(e2, -e1));
+        if (K.vp == 3 && K.vkept > 1)
+        {
+          const double s3 = __dadd_rn(s2, K.vdt2), e3 = __dmul_rn(s3, s3);
+          const double b3 = __dadd_rn(__ddiv_rn(__dmul_rn(e2, e3), __dmul_rn(__dadd_rn(e2, -e1), __dadd_rn(e3, -e1))), -1.0);
+          const double c3 = -__ddiv_rn(__dmul_rn(e1, e2), __dmul_rn(__dadd_rn(e3, -e1), __dadd_rn(e3, -e2)));
+          if (b3 <= 1.0 && c3 >= -1.0)
+          {
+            b = b3;
+            c = c3;
+          }
+        }
+        b = fmin(1.0, b);
+      }
+      const double a1[3] = {ax, ay, az};
+      double g[3];
+      for (int k = 0; k < 3; k++)
+      {
+        const double a2 = K.vkept ? K.pa[k][i] : 0.0, a3 = K.vkept ? K.pa[k + 3][i] : 0.0;
+        g[k] = __dadd_rn(__dadd_rn(a1[k], __dmul_rn(b, __dadd_rn(a1[k], -a2))), __dmul_rn(c, __dadd_rn(a2, -a3)));
+        K.pa[k + 3][i] = a2;
+        K.pa[k][i] = a1[k];
+      }
+      gx = g[0]; gy = g[1]; gz = g[2];
+    }
+    const double vxp = __dadd_rn(vxn, __dmul_rn(dthnew, gx));
+    const double vyp = __dadd_rn(vyn, __dmul_rn(dthnew, gy));
+    const double vzp = __dadd_rn(vzn, __dmul_rn(dthnew, gz));
     double uon = K.uo[i], up = un;
     if (un != 0.0)
     {
@@ -3553,6 +3597,26 @@ int int_prepare(bool early)
     cudaStreamSynchronize(st);   // (the buffer may still be on its way from the last seed)
     for (int a = 0; a < 4; a++) memcpy(g_it.hst + (size_t)a * n, src[a], (size_t)n * 8);
     for (int a = 0; a < 4; a++) CK(cudaMemcpyAsync(dst[a], g_it.hst + (size_t)a * n, (size_t)n * 8, cudaMemcpyHostToDevice, st));
+  }
+  if (g_it.vp > 1)
+  {
+    if ((size_t)n > g_it.pacap)
+    {
+      cudaStreamSynchronize(st);
+      g_it.pacap = 0;
+      for (int a = 0; a < 6; a++) { dfree(g_it.pa[a]); dmalloc(g_it.pa[a], g_it.cap); }
+      if (g_it.hstp) { cudaFreeHost(g_it.hstp); g_it.hstp = 0; }
+      CK(cudaMallocHost((void **)&g_it.hstp, 6 * g_it.cap * sizeof(double)));
+      g_it.pacap = g_it.cap;
+      g_it.vseed = true;
+    }
+    if ((seed || g_it.vseed) && g_it.vkept)
+    {
+      cudaStreamSynchronize(st);
+      for (int a = 0; a < 6; a++) memcpy(g_it.hstp + (size_t)a * n, g_it.hpa[a], (size_t)n * 8);
+      for (int a = 0; a < 6; a++) CK(cudaMemcpyAsync(g_it.pa[a], g_it.hstp + (size_t)a * n, (size_t)n * 8, cudaMemcpyHostToDevice, st));
+    }
+    g_it.vseed = false;
   }
   CK(cudaMemsetAsync(g_it.dhash, 0, sizeof(unsigned long long), st));
   k_int_pre<<<nblocks(n, 256), 256, 0, st>>>(n, nlow, f.out, d.divv, g_it.udot, g_it.uij, g_it.dhash);
@@ -3883,6 +3947,8 @@ void int_launch(double dt, double dthnew, const double *dtp)
   K.x = d.x; K.y = d.y; K.z = d.z; K.u = d.u; K.fu = f.u; K.vx = f.vx; K.vy = f.vy; K.vz = f.vz;
   K.vxo = g_it.vxo; K.vyo = g_it.vyo; K.vzo = g_it.vzo; K.uo = g_it.uo;
   K.dth = A.dth; K.dthnew = dthnew; K.dt = dt; K.dtp = dtp;
+  K.vp = g_it.vp; K.vkept = g_it.vkept; K.vdt2 = g_it.vdt2;
+  for (int a = 0; a < 6; a++) K.pa[a] = g_it.vp > 1 ? g_it.pa[a] : 0;
   K.hash = g_it.dhash;
   k_int_step<<<nblocks(n, 256), 256, 0, st>>>(K);
   CK(cudaGetLastError());
@@ -5178,6 +5244,17 @@ extern "C"
     g_it.drag = *on != 0;
     g_it.ospin = *ospin;
     g_it.tdrag = *tdrag;
+  }
+
+  // nvpred=2 or 3 (velpred.f90): nvpred, how many accelerations of the steps before there are, the length of the step before this one, and the CPU's arrays of them (nothing writes them until
+  // the next predictor)
+  void gpu_sph_int_vpred_(int *np, int *kept, double *dt2, double *ax, double *ay, double *az, double *bx, double *by, double *bz)
+  {
+    g_it.vp = *np;
+    g_it.vkept = *kept;
+    g_it.vdt2 = *dt2;
+    double *a[6] = {ax, ay, az, bx, by, bz};
+    for (int k = 0; k < 6; k++) g_it.hpa[k] = a[k];
   }
 
   // Before the forces of a step: what the device needs to go on by itself from them (see IntState).  cb: Fortran, the exact dt from the candidates (gi_dtcand_cb).  The arrays are the

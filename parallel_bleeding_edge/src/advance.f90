@@ -124,6 +124,7 @@
       use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed
       use enout_early_mod, only: eo_ready
       use gravrate_mod, only: gr_pred
+      use velpred_mod, only: vp_begin,vp_on,vp_n,vp_b,vp_c,vpax,vpay,vpaz,vqax,vqay,vqaz
       include 'starsmasher.h'
       include 'mpif.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
@@ -219,6 +220,9 @@
       gsend=.false.
       if(ngr.ne.0) gsend=gi_allowed()
       call gt_int_mark(gsend)
+!     (nvpred=2 or 3: the accelerations of the last steps were forgotten, after a checkpoint for instance, and what the device made in advance was made with them)
+      if(vp_on .and. vp_n.eq.0) call gi_drop
+      call vp_begin(nvpred,n,dt)
       if(gi_pending) then
 !        the same loop, with the sum of the check of what the device made in advance (gi_hash14 in gpusph.f90, written out here: a call for each particle would not be
 !        inlined).  The device has done the corrector and the predictor already; the sum is added over the particles modulo 2**64, in any order.  (the integration on the device
@@ -232,9 +236,22 @@
             vxo(i)=vx(i)           ! store old value of vx
             vyo(i)=vy(i)           ! store old value of vy
             vzo(i)=vz(i)           ! store old value of vz
-            vx(i)=vx(i)+dth*vxdot(i) ! update vx to half-timestep
-            vy(i)=vy(i)+dth*vydot(i) ! update vy to half-timestep
-            vz(i)=vz(i)+dth*vzdot(i) ! update vz to half-timestep
+            if(vp_on) then
+               ! nvpred=2 or 3: with the last two or three accelerations (velpred.f90)
+               vx(i)=vx(i)+dth*(vxdot(i)+vp_b*(vxdot(i)-vpax(i))+vp_c*(vpax(i)-vqax(i)))
+               vy(i)=vy(i)+dth*(vydot(i)+vp_b*(vydot(i)-vpay(i))+vp_c*(vpay(i)-vqay(i)))
+               vz(i)=vz(i)+dth*(vzdot(i)+vp_b*(vzdot(i)-vpaz(i))+vp_c*(vpaz(i)-vqaz(i)))
+               vqax(i)=vpax(i)
+               vpax(i)=vxdot(i)
+               vqay(i)=vpay(i)
+               vpay(i)=vydot(i)
+               vqaz(i)=vpaz(i)
+               vpaz(i)=vzdot(i)
+            else
+               vx(i)=vx(i)+dth*vxdot(i) ! update vx to half-timestep
+               vy(i)=vy(i)+dth*vydot(i) ! update vy to half-timestep
+               vz(i)=vz(i)+dth*vzdot(i) ! update vz to half-timestep
+            endif
             if(u(i).ne.0.d0) then
                uo(i)=u(i)             ! store old value of u
                u(i)=u(i)+dth*udot(i)  ! update u to half-timestep
@@ -275,9 +292,21 @@
          vxo(i)=vx(i)           ! store old value of vx
          vyo(i)=vy(i)           ! store old value of vy
          vzo(i)=vz(i)           ! store old value of vz
-         vx(i)=vx(i)+dth*vxdot(i) ! update vx to half-timestep
-         vy(i)=vy(i)+dth*vydot(i) ! update vy to half-timestep
-         vz(i)=vz(i)+dth*vzdot(i) ! update vz to half-timestep
+         if(vp_on) then
+            vx(i)=vx(i)+dth*(vxdot(i)+vp_b*(vxdot(i)-vpax(i))+vp_c*(vpax(i)-vqax(i)))
+            vy(i)=vy(i)+dth*(vydot(i)+vp_b*(vydot(i)-vpay(i))+vp_c*(vpay(i)-vqay(i)))
+            vz(i)=vz(i)+dth*(vzdot(i)+vp_b*(vzdot(i)-vpaz(i))+vp_c*(vpaz(i)-vqaz(i)))
+            vqax(i)=vpax(i)
+            vpax(i)=vxdot(i)
+            vqay(i)=vpay(i)
+            vpay(i)=vydot(i)
+            vqaz(i)=vpaz(i)
+            vpaz(i)=vzdot(i)
+         else
+            vx(i)=vx(i)+dth*vxdot(i) ! update vx to half-timestep
+            vy(i)=vy(i)+dth*vydot(i) ! update vy to half-timestep
+            vz(i)=vz(i)+dth*vzdot(i) ! update vz to half-timestep
+         endif
          if(u(i).ne.0.d0) then
             uo(i)=u(i)             ! store old value of u
             if(ncooling.eq.0)then
