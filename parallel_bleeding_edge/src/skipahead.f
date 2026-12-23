@@ -715,8 +715,8 @@ c     make file m1m2rp.sph with masses and radius
          close(30)
       endif
 
+c     lfstart leaves t half a step ahead of the positions, as in any step
       call lfstart
-      t=t+0.5d0*dt
 c     The block stepper's per-particle bins, step starts and half-step
 c     velocities belong to the particles as they were before the jump.  Have it
 c     start again from the shared-step state that lfstart has just set up.
