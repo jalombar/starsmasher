@@ -7,6 +7,7 @@ Using StarSmasher
    running
    gravity
    gpu_sph
+   faster_settings
    autotune
    input
    output
