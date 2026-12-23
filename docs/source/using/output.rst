@@ -346,9 +346,10 @@ so that it holds exactly what an ``out*.sph`` written then would.
 
 The new checkpoint is written as ``restartrad.new`` and takes the name
 ``restartrad.sph`` when it is whole, so a run stopped while it writes (the time
-limit of a queue, a full disk) still leaves the checkpoint before.  A
-``restartrad.new`` found in the directory of a run that has ended is half a file
-and can be deleted.
+limit of a queue, a full disk) still leaves the checkpoint before.  The
+``out*.sph`` are written in the same way, as ``out*.new``, so an ``out*.sph`` is
+always whole.  A ``*.new`` found in the directory of a run that has ended is half
+a file and can be deleted.
 
 If it is present in the directory when a run starts, the code continues from it
 instead of starting afresh.  That makes it a deliberate control as well as a
