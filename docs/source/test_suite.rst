@@ -200,6 +200,9 @@ something changed.  These tell you whether the answer is right.
    * - ``restart_dtout``
      - A run resumed with another ``dtout`` writes its next snapshot at the next
        multiple of it, with the right number, and says so when that file exists.
+   * - ``run_numbers``
+     - The eleventh start in a directory writes ``energy10.sph`` and
+       ``log10.sph``, ends, and leaves the older files as they are.
 
 Options::
 
