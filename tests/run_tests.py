@@ -283,6 +283,150 @@ def t_held_pair(ctx):
                    '(the largest velocity is %.1e)' % (*worst, fast))
     return 'the velocities follow the accelerations within %.0e of the largest one' % max(1e-16, max(worst) / fast)
 
+def t_binary_single(ctx):
+    """iname='bps' starts with the velocities asked for, and a restart of hyp keeps them.
+
+    bps takes a binary relaxed in the corotating frame and reads omega2 from its
+    dump.  If omega2 stays set, the main loop takes the run for a corotating one
+    that is being released, and replaces every velocity by a rigid rotation about
+    z: orbital tilt, motion of the binary and velocity of the third star are lost.
+    """
+    def snapshot(path):
+        data = open(path, 'rb').read()
+        hdr = struct.unpack_from(HEADER_FMT, data, 4)
+        pos = struct.unpack_from('<i', data, 0)[0] + 8
+        parts = []
+        for _ in range(hdr[0]):
+            parts.append(struct.unpack_from(PART_FMT, data, pos + 4))
+            pos += struct.calcsize(PART_FMT) + 8
+        return hdr, parts
+
+    def dist(a, b):
+        return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+    def com(parts, c):
+        """sum over the particles of am * (component c) / sum of am"""
+        return sum(p[3] * p[c] for p in parts) / sum(p[3] for p in parts)
+
+    def last_dump(d, p, what):
+        snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        if not snaps:
+            raise Fail('%s wrote no snapshot\n%s' % (what, (p.stdout + p.stderr)[-800:]))
+        return snaps[-1]
+
+    # two relaxed stars of different masses: bps tells them apart by cc
+    stars = []
+    for name, m, r, n in (('one', '0.2d0', '0.2d0', 600), ('two', '0.1d0', '0.1d0', 400)):
+        d = ctx.dir('bps_star_' + name)
+        s = dict(POLY, n=n, tf=1, dtout=1, starmass=m, starradius=r)
+        p, _ = run(ctx.exe, d, np=ctx.np, **s)
+        stars.append(last_dump(d, p, 'the relaxation of star ' + name))
+
+    # the two as a corotating binary at separation 1
+    d = ctx.dir('bps_binary')
+    shutil.copy(stars[0], os.path.join(d, 'sph.start1u'))
+    shutil.copy(stars[1], os.path.join(d, 'sph.start2u'))
+    p, _ = run(ctx.exe, d, np=ctx.np, init="'2cr'", nrelax=2, sep0=1, sepfinal=1,
+               treloff='1.d30', tf=0.1, dtout=0.1, ngravprocs=1)
+    binary = last_dump(d, p, '2cr')
+    hdr, parts = snapshot(binary)
+    omega2 = hdr[18]
+    if not omega2 > 0:
+        raise Fail('the corotating binary has omega2=%r in its header' % omega2)
+    omega = math.sqrt(omega2)
+    halves = ([q for q in parts if q[0] < 0], [q for q in parts if q[0] >= 0])
+    m1, m2 = (sum(q[3] for q in h) for h in halves)
+    sep = dist(*([com(h, c) for c in range(3)] for h in halves))
+
+    # the third star is a copy of star two; its own offsets are taken out
+    shdr, single = snapshot(stars[1])
+    m3 = sum(q[3] for q in single)
+    off = [com(single, c) for c in range(3)]
+    voff = [com(single, 6 + c) - 0.5 * shdr[17] * com(single, 9 + c) for c in range(3)]
+
+    # tilted orbit: rotation Rz(phi) Rx(theta) Rz(psi) of the corotating frame
+    theta, phi, psi = 0.7, 0.5, 0.9
+    ct, st, cf, sf, cp, sp = (math.cos(theta), math.sin(theta), math.cos(phi),
+                              math.sin(phi), math.cos(psi), math.sin(psi))
+    ex = (cf * cp - ct * sp * sf, sf * cp + ct * sp * cf, st * sp)
+    ey = (-cf * sp - ct * cp * sf, -sf * sp + ct * cp * cf, st * cp)
+    x3 = (3.0, 2.0, 1.5)
+    vb = (0.03, -0.04, 0.02)                  # velocity of the binary's centre of mass
+    xb = [-m3 * a / (m1 + m2) for a in x3]    # total centre of mass and momentum zero
+    v3 = [-(m1 + m2) * a / m3 for a in vb]
+    a1, a2 = -sep * m2 / (m1 + m2), sep * m1 / (m1 + m2)
+    want = [(m, [xb[c] + a * ex[c] for c in range(3)],
+                [vb[c] + omega * a * ey[c] for c in range(3)])
+            for m, a in ((m1, a1), (m2, a2))]
+    want.append((m3, list(x3), v3))
+    line = lambda v: ' '.join('%.17g' % a for a in v) + '\n'
+    text = ''
+    for k, (m, x, v) in enumerate(want):
+        if k == 2:
+            x = [x[c] - off[c] for c in range(3)]
+            v = [v[c] - voff[c] for c in range(3)]
+        text += {0: 'binary:\n', 1: '', 2: 'single:\n'}[k] + line([m]) + line(x) + line(v)
+
+    vorb = omega * sep
+
+    def check(path, what):
+        hdr, parts = snapshot(path)
+        nbin = len(parts) - len(single)
+        bodies = [[q for q in parts[:nbin] if q[16] == parts[0][16]],
+                  [q for q in parts[:nbin] if q[16] != parts[0][16]],
+                  parts[nbin:]]
+        got = [[com(b, 6 + c) for c in range(3)] for b in bodies]
+        err = [dist(g, w[2]) / vorb for g, w in zip(got, want)]
+        x12 = [com(bodies[1], c) - com(bodies[0], c) for c in range(3)]
+        v12 = [got[1][c] - got[0][c] for c in range(3)]
+        l = (x12[1] * v12[2] - x12[2] * v12[1], x12[2] * v12[0] - x12[0] * v12[2],
+             x12[0] * v12[1] - x12[1] * v12[0])
+        norm = math.sqrt(sum(a * a for a in l))
+        incl = math.acos(max(-1.0, min(1.0, l[2] / norm))) if norm else float('nan')
+        # the bodies have moved for a few steps: the orbit turns by omega*t
+        if not (max(err) < 2e-2 and abs(incl - theta) < 2e-2):
+            raise Fail('%s (t=%.3g): the velocities are not the ones asked for\n' % (what, hdr[9])
+                       + ''.join('    %-6s got %s, asked %s\n'
+                                 % (n, ['%.4f' % a for a in g], ['%.4f' % a for a in w[2]])
+                                 for n, g, w in zip(('star 1', 'star 2', 'third'), got, want))
+                       + '    inclination got %.4f rad, asked %.4f' % (incl, theta))
+        return max(err), incl
+
+    d = ctx.dir('bps_run')
+    shutil.copy(binary, os.path.join(d, 'sph.start1u'))
+    shutil.copy(stars[1], os.path.join(d, 'sph.start2u'))
+    open(os.path.join(d, 'input.bs'), 'w').write(text)
+    p, _ = run(ctx.exe, d, np=ctx.np, init="'bps'", nrelax=0, tf=0.01, dtout=0.01,
+               ngravprocs=1)
+    err, incl = check(last_dump(d, p, 'bps'), 'bps')
+
+    # hyp does not use omega2, but reads it with the header of a start file, here
+    # the corotating binary as second body.  Its dumps must not carry it on: a
+    # restart would replace the velocities.
+    d = ctx.dir('bps_hyp')
+    shutil.copy(stars[0], os.path.join(d, 'sph.start1u'))
+    shutil.copy(binary, os.path.join(d, 'sph.start2u'))
+    s = dict(nrelax=0, tf=0.02, dtout=0.01, sep0=8, rp=1, e0=1, ngravprocs=1)
+    p, _ = run(ctx.exe, d, np=ctx.np, init="'hyp'", **s)
+    last_dump(d, p, 'hyp')
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if len(snaps) < 2:
+        raise Fail('hyp wrote %d snapshot(s), 2 expected' % len(snaps))
+    d2 = ctx.dir('bps_hyp_restart')
+    shutil.copy(snaps[0], os.path.join(d2, 'restartrad.sph'))
+    p, _ = run(ctx.exe, d2, np=ctx.np, init="'hyp'", **s)
+    (h1, a), (h2, b) = snapshot(snaps[-1]), snapshot(last_dump(d2, p, 'the restart of hyp'))
+    scale = math.sqrt(sum(q[6] ** 2 + q[7] ** 2 + q[8] ** 2 for q in a) / len(a))
+    dv = max(dist(q[6:9], r[6:9]) for q, r in zip(a, b)) / scale
+    if not (abs(h1[9] - h2[9]) < 1e-3 and dv < 1e-2):
+        raise Fail('restart of a hyp run: at t=%.4g the velocities differ from those of the '
+                   'run without restart (t=%.4g) by up to %.2e of the rms speed %.3f\n'
+                   '    omega2 in the header of the dump restarted from: %.6g'
+                   % (h2[9], h1[9], dv, scale, snapshot(snaps[0])[0][18]))
+    return ('bps: velocities of the three stars as asked within %.1e of the orbital speed, '
+            'inclination %.3f rad (asked %.1f); restart of hyp: velocities within %.1e'
+            % (err, incl, theta, dv))
+
 def t_ranks(ctx):
     """The answer must not depend on the number of MPI ranks."""
     out = {}
@@ -1965,6 +2109,7 @@ TESTS = {
     'h_search':         t_h_search,
     'quiet':            t_quiet,
     'held_pair':        t_held_pair,
+    'binary_single':    t_binary_single,
     'ranks':            t_ranks,
     'relax_ranks':      t_relax_ranks,
     'cpu_gpu':          t_cpu_gpu,
