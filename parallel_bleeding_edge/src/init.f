@@ -1243,7 +1243,7 @@ c     The condition is the one main.f uses to decide whether a jump can happen.
       subroutine lfstart
 c     prepare for first leap-frog iteration
       include 'starsmasher.h'                                          
-      integer i!,status(mpi_status_size)
+      integer i,nnotfinite!,status(mpi_status_size)
 
 c     omega_spin>0 gives counterclockwise spin:
       if(omega_spin.ne.0.d0 .and. nrelax.eq.1) then
@@ -1253,6 +1253,10 @@ c     omega_spin>0 gives counterclockwise spin:
             vy(i)=vy(i)+omega_spin*x(i)
          enddo
       endif
+
+c     (the search of the smoothing lengths cannot work with a NaN: it says that
+c     it finds no h for a particle, or reads outside its arrays)
+      if(nnotfinite().gt.0) call notfinite('the state that the integration starts from')
 
       call gravquant   ! must call for inital set up
       call rho_and_h
