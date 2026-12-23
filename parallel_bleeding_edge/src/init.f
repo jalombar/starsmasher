@@ -34,6 +34,7 @@ c     initialization of run (new or restart)
       common /eatenenergy/ epoteat,ekineat,einteat
       integer lastnumstars
       common /starcount/ lastnumstars
+      real*8 udotlow,udotsize
 
       erad=0d0
       epoteat=0d0
@@ -186,6 +187,28 @@ c         endif
          endif
          read(12) nchk
          close(12)
+
+c     nintvar=12 or 32: the dump does not say whether the switch to u was
+c     made, and its t does not either (a dump with t past the switch time may
+c     have been written in the step before the switch).  udot does: until the
+c     switch it is only the heating by artificial viscosity, never negative,
+c     and from the step of the switch on it has the pdV work of the gas that
+c     expands.  The threshold leaves room for rounding in the former.
+         if(iswitchtou.eq.1) then
+            udotlow=0.d0
+            udotsize=0.d0
+            do i=1,ntot
+               udotlow=min(udotlow,udot(i))
+               udotsize=max(udotsize,abs(udot(i)))
+            enddo
+            if(udotlow.lt.-1.d-8*udotsize) then
+               nintvar=2
+               iswitchtou=0
+               if(myrank.eq.0) write(69,*)
+     $              'init: the dump was written after the switch to u:',
+     $              ' going on with nintvar=2'
+            endif
+         endif
 
          corepts1=(corepts+1)/2
          n=ntot-corepts

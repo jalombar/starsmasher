@@ -64,6 +64,9 @@ something changed.  These tell you whether the answer is right.
    * - ``restart_jump``
      - A restart does not repeat a jump that was made, makes one still pending or newly
        set later than ``t``, and leaves ``tjumpahead`` at its default otherwise.
+   * - ``restart_nintvar``
+     - With ``nintvar=12``, restarts from dumps written before and after the switch
+       to ``u``, also in the step of the switch, convert it once in all.
    * - ``restart_binary``
      - A corotating binary of two equal stars, detached or in contact, is
        restarted with the particles of each star told apart as before and the
