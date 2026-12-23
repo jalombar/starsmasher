@@ -9,7 +9,8 @@ c     initialization of run (new or restart)
       integer corepts
       real*8 hcoold,hfloorold,tfold,dtoutold,
      $     alphaold,betaold,trelaxold
-      logical restart
+      logical restart,separated
+      real*8 amsum,best
       character*3 iname
       namelist /initt/ iname
       common /inittcom/ iname
@@ -185,12 +186,50 @@ c         endif
 
 c     use these lines of code if doing binaries for triple collisions:
             n1=1
-            do while(cc(n1).eq.cc(1))
+            do while(n1.lt.ntot)
+               if(cc(n1+1).ne.cc(1) .or. u(n1+1).eq.0.d0) exit
                n1=n1+1
-               if(u(n1).eq.0.d0) goto 168
             enddo
- 168        continue
-            n1=n1-1
+c     cc marks the mass of a star, so two stars of the same mass and without
+c     point particles cannot be told apart by it.  The dump of a binary still
+c     lists star 1 first.  If the stars do not overlap in x, star 1 is the
+c     particles at x<0 and star 2 those at x>0, whatever their masses.  If
+c     they do (contact, or a frame that has turned), the two masses are equal,
+c     so star 1 ends where the running sum of am reaches half of the total.
+            if(n1.eq.ntot .and. nrelaxold.ge.2) then
+               n1=0
+               do while(n1.lt.ntot)
+                  if(x(n1+1).ge.0.d0) exit
+                  n1=n1+1
+               enddo
+               separated=n1.gt.0 .and. n1.lt.ntot
+               do i=n1+1,ntot
+                  if(x(i).le.0.d0) separated=.false.
+               enddo
+               if(.not.separated) then
+                  amtot=0.d0
+                  do i=1,ntot
+                     amtot=amtot+am(i)
+                  enddo
+                  amsum=0.d0
+                  best=amtot
+                  do i=1,ntot-1
+                     amsum=amsum+am(i)
+                     if(abs(2.d0*amsum-amtot).lt.best) then
+                        best=abs(2.d0*amsum-amtot)
+                        n1=i
+                     endif
+                  enddo
+               endif
+               if(myrank.eq.0) then
+                  write(69,*) 'init: both stars have the same cc, so star 1'
+                  if(separated) then
+                     write(69,*) 'init: is taken to be the particles at x<0'
+                  else
+                     write(69,*) 'init: is taken to hold half of the mass'
+                  endif
+               endif
+            endif
             if(myrank.eq.0) write(69,*)
      $         'number of particles in star 1 is n1=',n1
          else

@@ -31,6 +31,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `cpu_gpu` | The CPU and GPU builds agree. |
 | `block_cpu_gpu` | With block timesteps, where gravity is computed on the active particles only, the CPU and GPU builds agree. |
 | `restart_relax` | A relaxation with `trelax=0` and `treloff=0` that is restarted keeps its drag schedule before `treloff`, and stays without drag after it. |
+| `restart_binary` | A restarted corotating binary of two equal masses finds the particles of each star and holds the separation. |
 | `gpu_hilo` | GPU gravity with and without the float remainders of the positions (`ngravhilo`) agrees for a single star. |
 | `gpu_tree` | The tree gravity on the GPU (`ngravtree=2`) agrees with the tree on the CPUs (`ngravtree=1`) for the same opening angle and leaf size: energies, accelerations and potentials of a relaxed star; a second GPU run divides most leaves in chunks (`STARSMASHER_TREE_HEAVY`, below). |
 | `gravity_auto` | `ngravtree=-1` chooses the gravity from the number of particles (GPU build: the direct sum below `ngravtreeauto`, the tree walked on the GPU from it up; CPU build: the tree on the CPUs), says so in `log0.sph`, and gives exactly the energies of the value it chose, set by hand. |
