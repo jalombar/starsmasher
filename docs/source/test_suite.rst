@@ -157,6 +157,15 @@ something changed.  These tell you whether the answer is right.
        ``SPHGPU_NOINT`` and with ``SPHGPU_INTCHECK``; ``nvpred = 1`` gives the bytes of the default; a run
        that starts from the checkpoint of step 1000 gives the last dump of the run that went on; block
        steps turn the option off; 0 and 4 are refused.
+   * - ``gravity_order``
+     - ``ngravorder = 4``, one order more in the far field of the gravity tree: the accelerations
+       and potentials after one step are compared with those of the direct sum.  All the runs start
+       from the same snapshot of a polytrope, with the particles moved a little at random and one in
+       200 put far from the star.  ``3``, written, gives the bytes of the default; the errors of
+       ``4`` are at most half of those of ``3`` at ``treeacc = 0.45`` and a quarter at 0.25
+       (measured: 0.26 and 0.09), and those of ``4`` at 0.60 at most 1.5 times those of ``3`` at
+       0.45 (measured: 0.95); with a GPU build the tree on the GPU agrees with the one on the CPUs
+       to 1% of the error of the tree; 2 and 5 are refused.
    * - ``hnewton``
      - An unrelaxed polytrope with ``hnewton = 3.d-4``: the smoothing lengths of the first step differ from
        those of the default by less than its tolerance (2e-6 of themselves), the energy moves as much, and

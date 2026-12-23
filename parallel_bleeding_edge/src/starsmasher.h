@@ -70,6 +70,9 @@
 !     -1 is replaced in gravquant (main.f)
       integer ngravrebuild
       common/gravrebuildpar/ngravrebuild
+!     ngravorder: the order of the expansion of the far field in the gravity tree, 3 or 4 (gravtree.f90)
+      integer ngravorder
+      common/gravorderpar/ngravorder
 !     ngravevery: the gravity is found in one step of every ngravevery and predicted in the others (gravrate.f90); 1 = every step
       integer ngravevery
       common/graveverypar/ngravevery

@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **120** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **121** settings.
 
 
 .. _sph-input-time-and-output:
@@ -454,6 +454,10 @@ Parallelism and GPUs
      - ``1``
      - every run
      - ngravtree=1 or 2: how often the structure of the gravity tree (which particles share a node, and which node is the parent of which) is made, in steps.  1: every step, the default: the option is off unless it is written in sph.input, because it is faster only with few cpu threads for each gpu (see below) and changes the last digits.  k from 2 to 16: every k steps; in between the old structure is used with the positions, masses and smoothing lengths of the step (the sizes and moments of the nodes are made again each step, so the nodes only get less compact: more of them are opened, the accuracy of treeacc is kept).  The steps of a cycle use the structure made in its first one, at most k-1 steps old.  The structure is also made at the first step after the checkpoint restartrad.sph is written (every 1000 steps), so a run that goes on and one that starts from that file give the same bits; the result does not depend on how often out\*.sph are written.  The result differs from k=1 in the last digits of the forces, and does not depend on the number of threads, the gpus or ngravoverlap.  It makes the step of the gpu shorter only where the cpus are what the gpu waits for, that is with few threads for each gpu: the whole collision of two Suns was 19% shorter with 8 threads on an H100 and on an L40S, and the same within 1% with 63 threads on an H100.  -1: automatic, 16 for the tree on the gpus (ngravtree=2) with at most 32 threads for each gpu and 1 otherwise, written in log0.sph; the result then depends on the number of threads only through that limit.  Not used with block steps (nblock=1) or the direct sum (ngravtree=0), which give 1
+   * - ``ngravorder``
+     - ``3``
+     - every run
+     - ngravtree=1 or 2: the order of the series of the far field, 3 or 4.  4 adds the octupole of the nodes and one more derivative of their force: at the same treeacc the errors are 4 to 7 times smaller, and with treeacc=0.60 the forces are still more accurate than those of 3 at 0.45 while the gravity takes less time.  Changes the result at the level of the error of the tree
    * - ``ngravevery``
      - ``1``
      - every run

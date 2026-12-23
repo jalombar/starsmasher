@@ -196,6 +196,46 @@ move (8.1e-5).  With 0.8 nothing more is gained, and the orbital energy of the t
 value: the 4 s it costs in this run were not thought worth forces that are less accurate.  ``treeacc = 0.55`` in ``sph.input`` is the value to try where the time matters more.  This is one collision at one
 resolution; the error of a tree depends on the model.
 
+A far field of higher order
+---------------------------
+
+``ngravorder = 4`` adds one term to the far field of the tree (``ngravtree = 1`` and ``2``): a node is replaced by its mass, quadrupole and octupole, and the force at the particles of a leaf is a series with
+one more derivative.  At the same opening angle the error of the force is several times smaller, so a larger angle can be used, with fewer particles summed one by one.  The default, ``ngravorder = 3``, gives
+the bits of the code before the option existed.
+
+Relative error of the acceleration of all the particles against the direct sum, median and 99th percentile (the collision of two Suns above, near the pericentre and late, and a star of 500000 particles;
+``ngravtree = 2``, ``nleafgrav = 24``):
+
+=================================== ================= ================= =================
+setting                             pericentre        late              star 500k
+=================================== ================= ================= =================
+``treeacc = 0.45`` (the default)    8.9e-4, 6.3e-3    8.6e-4, 7.8e-3    5.4e-4, 4.5e-3
+``ngravorder = 4, treeacc = 0.45``  1.3e-4, 1.2e-3    1.1e-4, 1.4e-3    6.4e-5, 8.7e-4
+``ngravorder = 4, treeacc = 0.55``  2.5e-4, 2.6e-3    1.9e-4, 2.8e-3    1.2e-4, 2.0e-3
+``ngravorder = 4, treeacc = 0.60``  3.3e-4, 4.0e-3    2.3e-4, 4.0e-3    1.4e-4, 2.8e-3
+``ngravorder = 4, treeacc = 0.70``  5.2e-4, 6.5e-3    3.4e-4, 6.1e-3    2.1e-4, 4.5e-3
+=================================== ================= ================= =================
+
+(These errors are those of all the particles of one step; the table above has the means of a probe of 1000 particles over a window.)
+
+``ngravorder = 4, treeacc = 0.60`` is the setting to try: every column is better than the default, and the tree takes about a third less time on the GPU.  With a larger angle the time hardly falls,
+because the softening lengths decide what is near.
+
+Time of a step, one L40S with 8 threads, ``ngpusph = 7`` (two runs of each, which agree to 1%):
+
+=================================== ================= ================= ================= =================
+setting                             pericentre        between the two   late              star 2 million
+=================================== ================= ================= ================= =================
+``treeacc = 0.45`` (the default)    9.0 ms            9.4 ms            9.8 ms            77.4 ms
+``ngravorder = 4, treeacc = 0.45``  9.1 ms            9.4 ms            9.9 ms            78.3 ms
+``ngravorder = 4, treeacc = 0.55``  8.5 ms            9.1 ms            9.2 ms            70.7 ms
+``ngravorder = 4, treeacc = 0.60``  8.3 ms            9.0 ms            8.8 ms            68.2 ms
+=================================== ================= ================= ================= =================
+
+With ``treeacc`` from 0.57 up (and the usual number of neighbours) a leaf that has more than 224 leaves near it is divided in groups of particles, each with a visit of its own.  Such a leaf is made of particles
+that are far apart or have a very large softening length, as those thrown out by a collision, and without the division it would be summed with nearly the whole system: at the pericentre 38 leaves of 11865 held 9%
+of all the pairs.
+
 Making the structure of the tree less often
 -------------------------------------------
 

@@ -60,6 +60,7 @@
 // gpu_tree_launch_ queues everything (copies, kernel, copy back) on the devices and returns, gpu_tree_wait_ waits and says if the stack or
 // the pool of the chunks had no room.  Nothing is allocated again unless the problem grows.
 #include <cassert>
+#include <cfloat>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -132,6 +133,8 @@ struct TreeArgs
   const float4 *pb;          // x y z (lo parts) and 2h (negative for a point particle)
   const unsigned char *need; // 1 for the particles whose force is wanted
   const float4 *nf;          // 4 float4 for each node: com hi and size; com lo and hmax; mass and qxx qxy qxz; qyy qyz qzz and 0
+  int maxnear;               // ngravorder=4: a group of particles with more near leaves than this is divided in two (at most TREE_NEARCAP - 32; 0: none is divided)
+  const float4 *no;          // ngravorder=4: 2 float4 more for each node, its third moments without their traces: oxxx oxxy oxxz oxyy; oxyz oyyy oyyz and 0
   const int4 *ni;            // left child, right child (the left one is -1 for a leaf), first and last particle
   const int *work;           // the leaves to do
   int nwork;
@@ -313,6 +316,119 @@ __device__ __forceinline__ void expand_taylor(const float (&f)[20], const float 
          t3 / 3.0f;
 }
 
+// ngravorder=4: one order more than m2l_add in the expansion (the octupole of the node, the gradient of the force of its quadrupole, the third derivatives of the force of its mass).
+// Every tensor of the derivatives of 1/r has no trace, so of each one only the components with at most one z are kept, and the second and third moments of the node are taken without
+// their traces.  Added to f: [0] the sum of m/r, [1:4] its gradient, the acceleration, [4:9] its second derivatives xx xy xz yy yz, [9:16] the third ones xxx xxy xxz xyy xyz yyy yyz,
+// [16:25] the fourth ones xxxx xxxy xxxz xxyy xxyz xyyy xyyz yyyy yyyz.  (m2l4_loop of gravtree.f90 has the same expressions.)
+__device__ __forceinline__ void m2l4_add(float (&f)[25], const float dx, const float dy, const float dz, const float dr1, const float4 q0, const float4 q1, const float4 o0, const float4 o1)
+{
+  const float m = q0.x;
+  const float dr2 = dr1 * dr1;
+  const float u3 = dr1 * dr2, u5 = 3.0f * u3 * dr2, u7 = 5.0f * u5 * dr2, u9 = 7.0f * u7 * dr2;
+  // the quadrupole without its trace, times the vector from the node to the leaf
+  const float t = (q0.y + q1.x + q1.z) * (1.0f / 3.0f);
+  const float qxx = q0.y - t, qyy = q1.x - t, qzz = q1.z - t, qxy = q0.z, qxz = q0.w, qyz = q1.y;
+  const float px = qxx * dx + qxy * dy + qxz * dz;
+  const float py = qxy * dx + qyy * dy + qyz * dz;
+  const float pz = qxz * dx + qyz * dy + qzz * dz;
+  const float s2 = px * dx + py * dy + pz * dz;
+  // the octupole times the same vector, twice
+  const float xx = dx * dx, yy = dy * dy, zz = dz * dz, xy = dx * dy, xz = dx * dz, yz = dy * dz;
+  const float oxxx = o0.x, oxxy = o0.y, oxxz = o0.z, oxyy = o0.w, oxyz = o1.x, oyyy = o1.y, oyyz = o1.z;
+  const float oxzz = -(oxxx + oxyy), oyzz = -(oxxy + oyyy), ozzz = -(oxxz + oyyz);
+  const float wx = oxxx * xx + oxyy * yy + oxzz * zz + 2.0f * (oxxy * xy + oxxz * xz + oxyz * yz);
+  const float wy = oxxy * xx + oyyy * yy + oyzz * zz + 2.0f * (oxyy * xy + oxyz * xz + oyyz * yz);
+  const float wz = oxxz * xx + oyyz * yy + ozzz * zz + 2.0f * (oxyz * xy + oxzz * xz + oyzz * yz);
+  const float s3 = wx * dx + wy * dy + wz * dz;
+  f[0] += m * dr1 + 0.5f * u5 * s2 + (1.0f / 6.0f) * u7 * s3;
+  const float c1 = -(m * u3 + 0.5f * u7 * s2 + (1.0f / 6.0f) * u9 * s3);
+  const float h7 = 0.5f * u7;
+  f[1] += c1 * dx + u5 * px + h7 * wx;
+  f[2] += c1 * dy + u5 * py + h7 * wy;
+  f[3] += c1 * dz + u5 * pz + h7 * wz;
+  const float mu5 = m * u5, mu7 = m * u7, mu9 = m * u9;
+  const float c2 = mu5 + 0.5f * u9 * s2, e2 = m * u3 + h7 * s2;
+  f[4] += c2 * xx - e2 - 2.0f * u7 * dx * px + u5 * qxx;
+  f[5] += c2 * xy - u7 * (dx * py + dy * px) + u5 * qxy;
+  f[6] += c2 * xz - u7 * (dx * pz + dz * px) + u5 * qxz;
+  f[7] += c2 * yy - e2 - 2.0f * u7 * dy * py + u5 * qyy;
+  f[8] += c2 * yz - u7 * (dy * pz + dz * py) + u5 * qyz;
+  const float ax = mu5 - mu7 * xx, ay = mu5 - mu7 * yy;
+  f[9] += dx * (ax + 2.0f * mu5);
+  f[10] += dy * ax;
+  f[11] += dz * ax;
+  f[12] += dx * ay;
+  f[13] -= mu7 * xy * dz;
+  f[14] += dy * (ay + 2.0f * mu5);
+  f[15] += dz * ay;
+  const float bx = mu9 * xx - mu7, by = mu9 * yy - mu7;
+  f[16] += xx * (bx - 5.0f * mu7) + 3.0f * mu5;
+  f[17] += xy * (bx - 2.0f * mu7);
+  f[18] += xz * (bx - 2.0f * mu7);
+  f[19] += bx * yy - mu7 * xx + mu5;
+  f[20] += yz * bx;
+  f[21] += xy * (by - 2.0f * mu7);
+  f[22] += xz * by;
+  f[23] += yy * (by - 5.0f * mu7) + 3.0f * mu5;
+  f[24] += yz * (by - 2.0f * mu7);
+}
+
+// The force and the potential at (x,y,z) from the centre of the leaf from the series of m2l4_add (expand4 of gravtree.f90)
+__device__ __forceinline__ void expand4(const float (&f)[25], const float x, const float y, const float z, float &fxi, float &fyi, float &fzi, float &poti)
+{
+  // the fourth derivatives times the vector: a tensor of three indices without trace
+  const float axxx = f[16] * x + f[17] * y + f[18] * z;
+  const float axxy = f[17] * x + f[19] * y + f[20] * z;
+  const float axxz = f[18] * x + f[20] * y - (f[16] + f[19]) * z;
+  const float axyy = f[19] * x + f[21] * y + f[22] * z;
+  const float axyz = f[20] * x + f[22] * y - (f[17] + f[21]) * z;
+  const float ayyy = f[21] * x + f[23] * y + f[24] * z;
+  const float ayyz = f[22] * x + f[24] * y - (f[19] + f[23]) * z;
+  // times the vector again, and the third derivatives times it: two indices
+  const float bxx = axxx * x + axxy * y + axxz * z, bxy = axxy * x + axyy * y + axyz * z, bxz = axxz * x + axyz * y - (axxx + axyy) * z;
+  const float byy = axyy * x + ayyy * y + ayyz * z, byz = axyz * x + ayyz * y - (axxy + ayyy) * z;
+  const float cxx = f[9] * x + f[10] * y + f[11] * z, cxy = f[10] * x + f[12] * y + f[13] * z, cxz = f[11] * x + f[13] * y - (f[9] + f[12]) * z;
+  const float cyy = f[12] * x + f[14] * y + f[15] * z, cyz = f[13] * x + f[15] * y - (f[10] + f[14]) * z;
+  // the terms of the acceleration of order 1, 2 and 3
+  const float gx = f[4] * x + f[5] * y + f[6] * z, gy = f[5] * x + f[7] * y + f[8] * z, gz = f[6] * x + f[8] * y - (f[4] + f[7]) * z;
+  const float hx = cxx * x + cxy * y + cxz * z, hy = cxy * x + cyy * y + cyz * z, hz = cxz * x + cyz * y - (cxx + cyy) * z;
+  const float ix = bxx * x + bxy * y + bxz * z, iy = bxy * x + byy * y + byz * z, iz = bxz * x + byz * y - (bxx + byy) * z;
+  fxi = f[1] + gx + 0.5f * hx + (1.0f / 6.0f) * ix;
+  fyi = f[2] + gy + 0.5f * hy + (1.0f / 6.0f) * iy;
+  fzi = f[3] + gz + 0.5f * hz + (1.0f / 6.0f) * iz;
+  poti = -(f[0] + (x * (f[1] + 0.5f * gx + (1.0f / 6.0f) * hx + (1.0f / 24.0f) * ix) + y * (f[2] + 0.5f * gy + (1.0f / 6.0f) * hy + (1.0f / 24.0f) * iy) +
+                   z * (f[3] + 0.5f * gz + (1.0f / 6.0f) * hz + (1.0f / 24.0f) * iz)));
+}
+
+// The far field of a leaf with the expansion of order 3 (as Phantom) or of order 4 (O4: ngravorder=4)
+template<bool O4>
+struct Far
+{
+  static const int N = 20;
+  static __device__ __forceinline__ void add(float (&f)[N], const TreeArgs &a, const int s, const float dx, const float dy, const float dz, const float dr1)
+  {
+    const float4 q0 = __ldg(&a.nf[4 * s + 2]), q1 = __ldg(&a.nf[4 * s + 3]);
+    m2l_add(f, dx, dy, dz, dr1, q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z);
+  }
+  static __device__ __forceinline__ void eval(const float (&f)[N], const float dx, const float dy, const float dz, float &fx, float &fy, float &fz, float &pt)
+  {
+    expand_taylor(f, dx, dy, dz, fx, fy, fz, pt);
+  }
+};
+template<>
+struct Far<true>
+{
+  static const int N = 25;
+  static __device__ __forceinline__ void add(float (&f)[N], const TreeArgs &a, const int s, const float dx, const float dy, const float dz, const float dr1)
+  {
+    m2l4_add(f, dx, dy, dz, dr1, __ldg(&a.nf[4 * s + 2]), __ldg(&a.nf[4 * s + 3]), __ldg(&a.no[2 * s]), __ldg(&a.no[2 * s + 1]));
+  }
+  static __device__ __forceinline__ void eval(const float (&f)[N], const float dx, const float dy, const float dz, float &fx, float &fy, float &fz, float &pt)
+  {
+    expand4(f, dx, dy, dz, fx, fy, fz, pt);
+  }
+};
+
 // A chunk of a heavy leaf, or -1 if none is ready.  In the first pass the chunks are written while others are taken: hcount[2] is the number of chunks that are ready and not taken, and
 // only a warp that has taken one off it gets the next number, so the numbers given are never more than the chunks written.  The chunk of that number can be one that is still being written
 // (they are not finished in their order): its warp is at work and waits for nothing, so it comes.  A warp can leave with a chunk still there: the second pass (no leaves) does it.
@@ -335,22 +451,48 @@ __device__ inline int take_chunk(const TreeArgs &a)
   return c;
 }
 
+// ngravorder=4: a group of particles of a leaf that is ready to be visited (see tree_loop), or -1 if there is none.  hcount[2] is the number of them that are ready and not taken; it is never
+// below zero, so a warp that has written one and comes here after its own group finds it, unless another warp has taken it: none is left behind.
+__device__ inline int take_group(const TreeArgs &a)
+{
+  if (a.nwork != 0 && !a.early) return -1;
+  int v = *(volatile int *)&a.hcount[2];
+  while (v > 0)
+  {
+    const int o = atomicCAS(&a.hcount[2], v, v - 1);
+    if (o == v)
+    {
+      const int c = atomicAdd(a.counter2, 1);
+      while (*(volatile int *)&a.pdesc[c].w != a.tag) { }
+      __threadfence();
+      return c;
+    }
+    v = o;
+  }
+  return -1;
+}
+
 // What the kernel does.  CHUNK = false: the leaves, one warp for each leaf of the list work.  A leaf whose list of near leaves is very long (more than a.hv entries at one of the times the
 // list is done) is not done to the end by its warp: the near leaves that were already done (the first of the list, in the order of the visit) are its "head", added to the far field and
 // written to out; the others go to the pool, in chunks of TREE_CHUNK consecutive entries of the list.  CHUNK = true: the chunks, until there is none; the entries of a chunk are summed and
 // the sums go to part.  The warp that is the last to finish with a leaf (its visit or one of its chunks) adds the sums of its chunks, in their order, to the head, so the result does not
 // depend on who did what, nor on the number of devices.
-template<int NK, bool CHUNK, int STK>
+// CUT (ngravorder=4 and a.maxnear > 0): nothing is done in chunks.  A leaf with more than a.maxnear near leaves is one whose particles are far apart, or have a large softening length: its warp stops the
+// visit, divides the particles in two groups at the middle of the longest side of their box, goes on with the first one, which has its own centre, size and softening length, and leaves the second
+// one to any warp that has no more leaves (CHUNK = true: the groups).  A group is divided again by the same rule, down to one particle.  What is done depends on the positions only.
+template<int NK, bool CHUNK, int STK, bool O4, bool CUT>
 __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int *const stk, int *const farl, int *const nearl, float4 *const ta, float4 *const tb)
 {
   const unsigned lt = (1u << lane) - 1u;
   const float th2 = a.theta2;
+  const bool LIST = CHUNK && !CUT;      // the chunks of the lists of the heavy leaves
+  const bool GROUP = CHUNK && CUT;      // the groups of the leaves that were divided
 
   for (;;)
   {
     int w = 0, leaf, hslot = 0, ncn = 0;
     if (lane == 0)
-      w = CHUNK ? take_chunk(a) : atomicAdd(a.counter, 1);
+      w = GROUP ? take_group(a) : LIST ? take_chunk(a) : atomicAdd(a.counter, 1);
     w = __shfl_sync(FULLMASK, w, 0);
     if (CHUNK)
     {
@@ -370,7 +512,7 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
     }
     const int4 li = __ldg(&a.ni[leaf]);
     const int l0 = li.z, u0 = li.w;
-    const float4 La = __ldg(&a.nf[4 * leaf]), Lb = __ldg(&a.nf[4 * leaf + 1]);
+    float4 La = __ldg(&a.nf[4 * leaf]), Lb = __ldg(&a.nf[4 * leaf + 1]);     // the centre, the size and the largest 2h of what is visited: the leaf, or a group of its particles (CUT)
     // a leaf of more than 32 particles (only points that coincide can make one) is done in passes of 32 and is never divided in chunks
     const bool onepass = (u0 - l0) < 32;
 
@@ -379,9 +521,9 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
     {
       const int pidx = c0 + lane;
       const bool has = pidx <= u0;
-      const bool nd_i = has && __ldg(&a.need[pidx]) != 0;
-      const unsigned needmask = __ballot_sync(FULLMASK, nd_i);
-      if (needmask == 0)
+      const bool want = has && __ldg(&a.need[pidx]) != 0;
+      const unsigned wantmask = __ballot_sync(FULLMASK, want);
+      if (wantmask == 0)
         continue;
       float4 qa = make_float4(0.0f, 0.0f, 0.0f, 0.0f), qb = qa;
       if (has)
@@ -391,6 +533,77 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
       }
       const float hi = fabsf(qb.w);
       const float h2i = hi * hi;
+
+      // CUT: the lanes of the group that is visited (all of them: the leaf), and if it has to be divided
+      unsigned gm = GROUP ? (unsigned)ncn : FULLMASK;
+      bool cut = false;
+      for (;;)       // (more than once only if the group is divided)
+      {
+      if (CUT && (cut || gm != FULLMASK))
+      {
+        const float4 Na = __ldg(&a.nf[4 * leaf]), Nb = __ldg(&a.nf[4 * leaf + 1]);
+        if (gm == FULLMASK)
+          gm = __ballot_sync(FULLMASK, has);
+        const float vx = (qa.x - Na.x) + (qb.x - Nb.x), vy = (qa.y - Na.y) + (qb.y - Nb.y), vz = (qa.z - Na.z) + (qb.z - Nb.z);
+        float x0, y0, z0, x1, y1, z1;
+        bool in;
+        for (;;)
+        {
+          in = (gm >> lane) & 1u;
+          x0 = in ? vx : FLT_MAX; y0 = in ? vy : FLT_MAX; z0 = in ? vz : FLT_MAX;
+          x1 = in ? vx : -FLT_MAX; y1 = in ? vy : -FLT_MAX; z1 = in ? vz : -FLT_MAX;
+          for (int o = 16; o > 0; o >>= 1)
+          {
+            x0 = fminf(x0, __shfl_xor_sync(FULLMASK, x0, o)); y0 = fminf(y0, __shfl_xor_sync(FULLMASK, y0, o)); z0 = fminf(z0, __shfl_xor_sync(FULLMASK, z0, o));
+            x1 = fmaxf(x1, __shfl_xor_sync(FULLMASK, x1, o)); y1 = fmaxf(y1, __shfl_xor_sync(FULLMASK, y1, o)); z1 = fmaxf(z1, __shfl_xor_sync(FULLMASK, z1, o));
+          }
+          if (!cut)
+            break;
+          cut = false;
+          const float ex = x1 - x0, ey = y1 - y0, ez = z1 - z0;
+          const int ax = ez > fmaxf(ex, ey) ? 2 : ey > ex ? 1 : 0;
+          const float v = ax == 0 ? vx : ax == 1 ? vy : vz;
+          const float mid = 0.5f * (ax == 0 ? x0 + x1 : ax == 1 ? y0 + y1 : z0 + z1);
+          unsigned m1 = __ballot_sync(FULLMASK, in && v <= mid);
+          if (m1 == 0u || m1 == gm)       // (points that coincide: the first half of them)
+          {
+            const int half = __popc(gm) / 2;
+            m1 = __ballot_sync(FULLMASK, in && __popc(gm & lt) < half);
+          }
+          const unsigned m2 = gm & ~m1;
+          gm = (wantmask & m1) ? m1 : m2;
+          if ((wantmask & m1) && (wantmask & m2) && lane == 0)
+          {
+            // the second one is for any warp
+            const int b = atomicAdd(&a.hcount[1], 1);
+            atomicAdd(&a.st->nchunks, 1ull);
+            if (b < a.poolcap)
+            {
+              a.pdesc[b].y = (int)m2;
+              a.pdesc[b].z = leaf;
+              __threadfence();
+              *(volatile int *)&a.pdesc[b].w = a.tag;
+              __threadfence();
+              atomicAdd(&a.hcount[2], 1);
+            }
+            else
+              atomicOr(&a.st->err, 2);
+          }
+          __syncwarp();
+        }
+        const float cx = 0.5f * (x0 + x1), cy = 0.5f * (y0 + y1), cz = 0.5f * (z0 + z1);
+        const float rx = vx - cx, ry = vy - cy, rz = vz - cz;
+        float rr = in ? rx * rx + ry * ry + rz * rz : 0.0f, hm = in ? hi : 0.0f;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+          rr = fmaxf(rr, __shfl_xor_sync(FULLMASK, rr, o));
+          hm = fmaxf(hm, __shfl_xor_sync(FULLMASK, hm, o));
+        }
+        La.w = sqrtf(rr) * 1.000001f;
+        Lb = make_float4(Nb.x + cx, Nb.y + cy, Nb.z + cz, hm);
+      }
+      const unsigned needmask = CUT ? (wantmask & gm) : wantmask;
+      const bool nd_i = (needmask >> lane) & 1u;
 
       // A leaf with at most 16 lanes at work (in the second pass too: the chunk of the list of a heavy leaf) does its list near two entries at a time (flush_near_grp): the lane 16*g + s of the warp, s < nt, takes the
       // target particle s of the leaf (the s-th lane that has its force wanted), whose data come here by shuffles, and the source leaf e + g of the list.  oslot: the number of the
@@ -419,9 +632,9 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
         gpid = c0 + gsrc;
       }
 
-      float f[20];
+      float f[Far<O4>::N];
 #pragma unroll
-      for (int k = 0; k < 20; k++)
+      for (int k = 0; k < Far<O4>::N; k++)
         f[k] = 0.0f;
       tds sax, say, saz, spt;
       int sp = 1;
@@ -444,8 +657,7 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
             const float dy = (La.y - sa.y) + (Lb.y - sb.y);
             const float dz = (La.z - sa.z) + (Lb.z - sb.z);
             const float dr1 = rsqrt_ftz(dx * dx + dy * dy + dz * dz);
-            const float4 q0 = __ldg(&a.nf[4 * s + 2]), q1 = __ldg(&a.nf[4 * s + 3]);
-            m2l_add(f, dx, dy, dz, dr1, q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z);
+            Far<O4>::add(f, a, s, dx, dy, dz, dr1);
           }
         }
         if (fin)
@@ -781,7 +993,7 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
         }
       };
 
-      if (CHUNK)
+      if (LIST)
       {
         // the list near is the one of the chunk, and there is no visit
         for (int i = lane; i < ncn; i += 32)
@@ -791,10 +1003,10 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
       }
 
       // the visit
-      if (!CHUNK && lane == 0)
+      if (!LIST && lane == 0)
         stk[0] = 0;
       __syncwarp();
-      while (!CHUNK && sp > 0)
+      while (!LIST && sp > 0)
       {
         const int np = min(sp, 32);
         const bool act = lane < np;
@@ -846,12 +1058,17 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
         }
         sp = ovf ? 0 : sp + 2 * nopen;
         __syncwarp();
+        if (CUT && nnear > a.maxnear && onepass && (gm & (gm - 1u)) != 0u && l0 < u0)
+        {
+          cut = true;
+          break;
+        }
         if (nfar > TREE_FARCAP - 32)
           flush_far(false);
         if (nnear > TREE_NEARCAP - 32)
         {
           // a leaf with a very long list of near leaves is not done here: from the first time the list is that long on, the entries go to the pool
-          if (onepass && !heavy && nflushed + nnear > a.hv)
+          if (!CUT && onepass && !heavy && nflushed + nnear > a.hv)
           {
             heavy = true;
             if (lane == 0)
@@ -871,11 +1088,13 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
           }
         }
       }
-      if (!CHUNK)
+      if (CUT && cut)
+        continue;
+      if (!LIST)
         flush_far(true);
       if (!heavy)
         flush_near();
-      if (CHUNK)
+      if (LIST)
       {
         // the sums of this chunk
         if (nd_i)
@@ -894,7 +1113,7 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
           last = atomicAdd(&a.hdone[hslot], 1) == -1 ? 1 : 0;
         if (__shfl_sync(FULLMASK, last, 0))
           finish_heavy();
-        continue;
+        break;
       }
       if (heavy)
       {
@@ -906,7 +1125,7 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
 
       // the coefficients of the Taylor series added over the lanes, in an order that is always the same
 #pragma unroll
-      for (int k = 0; k < 20; k++)
+      for (int k = 0; k < Far<O4>::N; k++)
       {
         float v = f[k];
 #pragma unroll
@@ -920,7 +1139,7 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
         const float dy = (qa.y - La.y) + (qb.y - Lb.y);
         const float dz = (qa.z - La.z) + (qb.z - Lb.z);
         float tx, ty, tz, tp;
-        expand_taylor(f, dx, dy, dz, tx, ty, tz, tp);
+        Far<O4>::eval(f, dx, dy, dz, tx, ty, tz, tp);
         D4 o;
         o.x = sax.d() + (double)tx;
         o.y = say.d() + (double)ty;
@@ -946,13 +1165,15 @@ __device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int
         if (__shfl_sync(FULLMASK, last, 0))
           finish_heavy();
       }
+      break;
+      }
     }
   }
 }
 
 // The kernel: the leaves, and then the chunks of the heavy ones that are ready (take_chunk).  The second pass is the same kernel with no leaves (nwork = 0): the chunks that the first one has
 // left.  The two loops are apart, not one loop for both: what one needs does not take registers from the other.
-template<int NK, int STK>
+template<int NK, int STK, bool O4, bool CUT>
 __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
 {
   __shared__ int s_stk[TREE_WARPS][STK];
@@ -963,8 +1184,8 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
   if (a.nwork > 0)
-    tree_loop<NK, false, STK>(a, lane, s_stk[wid], s_far[wid], s_near[wid], s_ta[wid], s_tb[wid]);
-  tree_loop<NK, true, STK>(a, lane, s_stk[wid], s_far[wid], s_near[wid], s_ta[wid], s_tb[wid]);
+    tree_loop<NK, false, STK, O4, CUT>(a, lane, s_stk[wid], s_far[wid], s_near[wid], s_ta[wid], s_tb[wid]);
+  tree_loop<NK, true, STK, O4, CUT>(a, lane, s_stk[wid], s_far[wid], s_near[wid], s_ta[wid], s_tb[wid]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -1087,6 +1308,10 @@ __global__ void k_sort_put(const int *work, const float4 *nf, const int n, int *
 
 // host buffers (pinned, portable: every device of the process copies from and to them)
 float4 *h_pa = NULL, *h_pb = NULL, *h_nf = NULL;
+float4 *h_no = NULL;                // the third moments of the nodes (ngravorder=4)
+size_t cap_no = 0;
+bool t_o4 = false;                  // the tree of the next launch has them (gpu_tree_order4_)
+int t_maxnear = 0;                  // and the number of near leaves above which a group is divided (0: none)
 unsigned char *h_need = NULL;
 int4 *h_ni = NULL;
 int *h_work = NULL;
@@ -1220,6 +1445,8 @@ struct TreeDev
 {
   int dev, nsm;
   float4 *pa, *pb, *nf;
+  float4 *no;             // room for cno nodes
+  size_t cno;
   float *ph, *nh;
   unsigned char *need;
   int4 *ni;
@@ -1245,7 +1472,7 @@ struct TreeDev
   int plo, phi;      // the particles of those leaves: plo .. phi (0-based, in the order of the tree)
   int nlaunch;
   bool longstk;      // the stack of TREE_STK was not enough once: the kernels with TREE_STKLONG are used from then on
-  TreeDev() : dev(0), nsm(0), pa(NULL), pb(NULL), nf(NULL), ph(NULL), nh(NULL), need(NULL), ni(NULL), work(NULL), work2(NULL), sortcnt(NULL), out(NULL), counter(NULL), st(NULL),
+  TreeDev() : dev(0), nsm(0), pa(NULL), pb(NULL), nf(NULL), no(NULL), cno(0), ph(NULL), nh(NULL), need(NULL), ni(NULL), work(NULL), work2(NULL), sortcnt(NULL), out(NULL), counter(NULL), st(NULL),
               cn(0), cnode(0), cwork(0), events(false), counter2(NULL), hcount(NULL), hdone(NULL), hrec(NULL), pdesc(NULL), cnext(NULL), clist(NULL), part(NULL), poolcap(0), ptpart(NULL), cpt(0), tag(0),
               nk(0), off(0), cnt(0), plo(0), phi(-1), nlaunch(0), longstk(false) { memset(&a1, 0, sizeof(a1)); memset(&a2, 0, sizeof(a2)); }
 };
@@ -1356,6 +1583,13 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.nh, c * sizeof(float)));
     d.cnode = c;
   }
+  if (t_o4 && nnode > d.cno)
+  {
+    const size_t c = nnode + nnode / 4;
+    if (d.no) cudaFree(d.no);
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.no, c * 2 * sizeof(float4)));
+    d.cno = c;
+  }
   if (nwork > d.cwork)
   {
     const size_t c = nwork + nwork / 4;
@@ -1371,11 +1605,11 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     set_pool(d, pool);
 }
 
-template<int NK, int STK>
+template<int NK, int STK, bool O4, bool CUT>
 void launch_variant(TreeDev &d, const TreeArgs &args)
 {
   int occ = 0;
-  CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, tree_kernel<NK, STK>, TREE_WARPS * 32, 0));
+  CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, tree_kernel<NK, STK, O4, CUT>, TREE_WARPS * 32, 0));
   occ = std::max(occ, 1);
   // the first pass has a block for four leaves of the call (not more than can be resident); the second pass does not know how many chunks there are, and the leaves of a device are few when it
   // holds heavy leaves (see the speed in gpu_tree_wait_), so it has as many blocks as can be resident
@@ -1393,21 +1627,29 @@ void launch_variant(TreeDev &d, const TreeArgs &args)
     k_sort_put<<<sb, 256>>>(args.work, args.nf, args.nwork, d.sortcnt, d.work2);
     a.work = d.work2;
   }
-  tree_kernel<NK, STK><<<blocks, TREE_WARPS * 32>>>(a);
+  tree_kernel<NK, STK, O4, CUT><<<blocks, TREE_WARPS * 32>>>(a);
+}
+
+template<int STK, bool O4, bool CUT>
+void launch_nk_stk(TreeDev &d, const TreeArgs &args, const int nk)
+{
+  if (nk == 0)      launch_variant<0, STK, O4, CUT>(d, args);
+  else if (nk == 1) launch_variant<1, STK, O4, CUT>(d, args);
+  else              launch_variant<2, STK, O4, CUT>(d, args);
 }
 
 template<int STK>
-void launch_nk_stk(TreeDev &d, const TreeArgs &args, const int nk)
+void launch_order(TreeDev &d, const TreeArgs &args, const int nk)
 {
-  if (nk == 0)      launch_variant<0, STK>(d, args);
-  else if (nk == 1) launch_variant<1, STK>(d, args);
-  else              launch_variant<2, STK>(d, args);
+  if (args.no && args.maxnear > 0) launch_nk_stk<STK, true, true>(d, args, nk);
+  else if (args.no)                launch_nk_stk<STK, true, false>(d, args, nk);
+  else                             launch_nk_stk<STK, false, false>(d, args, nk);
 }
 
 void launch_nk(TreeDev &d, const TreeArgs &args, const int nk)
 {
-  if (d.longstk) launch_nk_stk<TREE_STKLONG>(d, args, nk);
-  else           launch_nk_stk<TREE_STK>(d, args, nk);
+  if (d.longstk) launch_order<TREE_STKLONG>(d, args, nk);
+  else           launch_order<TREE_STK>(d, args, nk);
 }
 
 // the two passes of a call on a device: the leaves, then the chunks of the heavy leaves that are left
@@ -1546,6 +1788,22 @@ extern "C"
     *pout = h_out;
   }
 
+  // ngravorder=4: the buffer for the third moments of the nnode nodes of the tree that is being filled, no(8,nnode) real*4 (see TreeArgs); called after gpu_tree_reserve_.
+  // maxnear: a group of particles with more near leaves than this is divided (see tree_loop); 0: none is
+  void gpu_tree_order4_(int *nnode_, int *maxnear, void **pno)
+  {
+    t_maxnear = std::max(0, std::min(*maxnear, TREE_NEARCAP - 32));
+    const size_t nnode = *nnode_;
+    if (nnode > cap_no)
+    {
+      if (h_no) cudaFreeHost(h_no);
+      cap_no = std::max(nnode + nnode / 4, (size_t)1024);
+      h_no = (float4 *)hostalloc(cap_no * 2 * sizeof(float4));
+    }
+    t_o4 = true;
+    *pno = h_no;
+  }
+
   // The buffers that Fortran has filled are complete but for what comes from the smoothing lengths, pb(4,:) and nf(8,:): their copies are queued now, and gpu_tree_launch_ sends only
   // those two, which the caller puts in ph(n) and nh(nnode) and not in pb and nf.  The buffers must not change until then.  With several devices nothing is queued (what each one
   // does is known at the launch) and ph and nh come back NULL: the caller goes on with pb and nf.
@@ -1563,6 +1821,7 @@ extern "C"
     CUDA_SAFE_CALL(cudaMemcpyAsync(d.pb, h_pb, (size_t)n * sizeof(float4), cudaMemcpyHostToDevice, 0));
     CUDA_SAFE_CALL(cudaMemcpyAsync(d.need, h_need, (size_t)n, cudaMemcpyHostToDevice, 0));
     CUDA_SAFE_CALL(cudaMemcpyAsync(d.nf, h_nf, (size_t)nnode * 4 * sizeof(float4), cudaMemcpyHostToDevice, 0));
+    if (t_o4) CUDA_SAFE_CALL(cudaMemcpyAsync(d.no, h_no, (size_t)nnode * 2 * sizeof(float4), cudaMemcpyHostToDevice, 0));
     CUDA_SAFE_CALL(cudaMemcpyAsync(d.ni, h_ni, (size_t)nnode * sizeof(int4), cudaMemcpyHostToDevice, 0));
     CUDA_SAFE_CALL(cudaMemcpyAsync(d.work, h_work, (size_t)nwork * sizeof(int), cudaMemcpyHostToDevice, 0));
     CUDA_SAFE_CALL(cudaSetDevice(cur));
@@ -1657,6 +1916,7 @@ extern "C"
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.pb, h_pb, (size_t)n * sizeof(float4), cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.need, h_need, (size_t)n, cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.nf, h_nf, (size_t)nnode * 4 * sizeof(float4), cudaMemcpyHostToDevice, 0));
+        if (t_o4) CUDA_SAFE_CALL(cudaMemcpyAsync(d.no, h_no, (size_t)nnode * 2 * sizeof(float4), cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.ni, h_ni, (size_t)nnode * sizeof(int4), cudaMemcpyHostToDevice, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.work, h_work + d.off, (size_t)d.cnt * sizeof(int), cudaMemcpyHostToDevice, 0));
       }
@@ -1674,6 +1934,8 @@ extern "C"
         args.pb = d.pb;
         args.need = d.need;
         args.nf = d.nf;
+        args.no = t_o4 ? d.no : NULL;
+        args.maxnear = t_o4 ? t_maxnear : 0;
         args.ni = d.ni;
         args.work = d.work;
         args.nwork = d.cnt;
@@ -1765,7 +2027,7 @@ extern "C"
         const size_t need = (size_t)t_host_st[k].nchunks;
         fprintf(stderr, "gpu_tree: the pool of %lu chunks of the heavy leaves was full (%lu needed): the call is done again on device %d\n", (unsigned long)d.poolcap,
                 (unsigned long)need, d.dev);
-        set_pool(d, need + need / 4 + 64);
+        set_pool(d, need + (d.a1.maxnear > 0 ? need : need / 4) + 64);
         d.a1.poolcap = (int)std::min(d.poolcap, (size_t)0x3fffffff);
         d.a1.part = d.part;
         d.a1.pdesc = d.pdesc;
