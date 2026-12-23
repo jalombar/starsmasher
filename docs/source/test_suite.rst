@@ -34,6 +34,11 @@ something changed.  These tell you whether the answer is right.
    * - ``held_pair``
      - The particles of a held pair of two equal stars (``nrelax=2``) keep
        their velocities from one step to the next, in the three directions.
+   * - ``binary_single``
+     - ``iname='bps'`` starts the binary and the third star with the velocities
+       asked for (tilted orbit, moving centres of mass), and a restart of a
+       ``hyp`` run keeps its velocities: no rigid rotation is left over from the
+       ``omega2`` of a start file.
    * - ``ranks``
      - The answer does not depend on how many MPI ranks are used.
    * - ``relax_ranks``
