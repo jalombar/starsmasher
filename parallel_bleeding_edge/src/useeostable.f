@@ -1,7 +1,7 @@
       subroutine readineostable
       use eos_table_data
       include 'starsmasher.h'
-      integer iu,irho,ix
+      integer iu,irho,ix,itab
       integer numrhothis,numuthis
       real*8, allocatable :: rhotable(:), utable(:)
       real*8 rhotablelast,utablelast,xtablelast
@@ -10,8 +10,10 @@
       real*8 steprhotest,steputest !, ugas, pgas
 
       if(myrank.eq.0) write(69,*)'about to read EOS file ',trim(eosfile)
-      open (43,file=eosfile)
-      read(43,*, err=98) numx,xtable1,xtablelast,stepx
+c     a unit nobody else has: opening a unit that is in use closes what was
+c     open on it, and 43 is the eat*.sph file of a run with reat>0
+      open (newunit=itab,file=eosfile)
+      read(itab,*, err=98) numx,xtable1,xtablelast,stepx
  8    if(myrank.eq.0)
      $     write(69,*)'There are',numx,
      $     'hydrogen abundances, ranging from',xtable1,'to',
@@ -21,14 +23,14 @@
      $     write(69,*)'EOS file is for a single composition'
       numx=1
       stepx=0
-      rewind(43)
+      rewind(itab)
  102  continue
 
       do ix=1,numx
 
-         read(43,*) xxx
-         read(43,*) yyy
-         read(43,*) zzz
+         read(itab,*) xxx
+         read(itab,*) yyy
+         read(itab,*) zzz
 c     see equation (2-15) of clayton:
          eosmu=1.67262158d-24/(2*xxx+0.75d0*yyy+0.5d0*zzz)
          if(myrank.eq.0) then
@@ -41,10 +43,10 @@ c     write(69,*)'reading ',trim(eosfile)
             stop
          endif
          do i=1,2
-            read(43,*)
+            read(itab,*)
          enddo
-         read(43,*) numrhothis,rhotable1,rhotablelast,steprho
-         read(43,*) numuthis,utable1,utablelast,stepu
+         read(itab,*) numrhothis,rhotable1,rhotablelast,steprho
+         read(itab,*) numuthis,utable1,utablelast,stepu
          if(ix.eq.1) then
             numrho=numrhothis
             numu=numuthis
@@ -56,12 +58,12 @@ c     write(69,*)'reading ',trim(eosfile)
             stop
          endif
          do i=1,2
-            read(43,*)
+            read(itab,*)
          enddo
          
          do irho=1,numrho
             do iu=1,numu
-               read(43,*) rhotable(irho),utable(iu),
+               read(itab,*) rhotable(irho),utable(iu),
      $              (eostable(iu,irho,ix,i),i=1,3)
                eostable(iu,irho,ix,1)=10d0**eostable(iu,irho,ix,1) ! record temperature instead of log temperature
                eostable(iu,irho,ix,2)=eostable(iu,irho,ix,2)*1.67262158d-24 ! record mean molecular mass in cgs units
@@ -118,7 +120,7 @@ c               endif
 
       enddo
 
-      close(43)
+      close(itab)
 
       if(myrank.eq.0) write(69,*) 'readineostable: exiting'
          
