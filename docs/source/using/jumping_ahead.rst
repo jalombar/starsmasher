@@ -164,6 +164,14 @@ passage jumps once the star has receded that far.  It can go in from the start, 
 added later and the run resumed from ``restartrad.sph``, which is useful when
 you would rather look at the first passage before committing to a jump time.
 
+A restart reads ``tjumpahead`` from ``sph.input`` again, and the dump says
+whether a jump was still pending.  A time later than the dump's ``t`` is
+honoured, whether or not the run has jumped before.  A time that ``t`` has
+already passed makes the jump only if the dump still had one pending; otherwise
+it is taken as already made and ``log*.sph`` says ``not jumping``, so the line
+can stay in ``sph.input`` across restarts.  To jump as soon as possible after a
+restart, give a time just after the dump's ``t``.
+
 Choosing when to jump
 ---------------------
 
