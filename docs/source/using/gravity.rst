@@ -143,6 +143,15 @@ angular momentum exactly, and conserves the energy as well as the direct sum doe
 one process with the OpenMP build: every process builds the whole tree, so one process
 for each GPU repeats the work.
 
+Point particles and the tree
+----------------------------
+
+The force on a point particle, such as a black hole or the core of a giant, and its potential
+are a direct sum over all the particles, also when the other particles use the tree
+(``ngravtree = 1`` or 2).  A point particle can hold most of the mass, and the error of its
+potential would then be a large error of the total energy.  With more than 64 point particles
+the tree is used for them too.
+
 Reusing the structure of the tree
 ---------------------------------
 
