@@ -59,12 +59,17 @@ module gravtree
   implicit none
   private
   public :: gt_forces, gt_gpu, gt_start, gt_finish, gt_pend, gt_early, gt_int_mark_m, gt_int_ok_m, gt_int_early_ok_m
-  public :: gt_step_begin_m, gt_step_end_m, gt_dumped_m, gt_dumped_take_m, gt_report_m
+  public :: gt_step_begin_m, gt_step_end_m, gt_dumped_m, gt_dumped_take_m, gt_report_m, gt_o4
   integer, parameter :: dp = kind(1.d0)
   integer, parameter :: lenf = 20
+  ! and for the expansion of order 4 (ngravorder=4)
+  integer, parameter :: lenf4 = 25
   ! node data: 1:3 centre of mass, 4 size, 5 hmax, 6 mass, 7:12 second moments (xx,xy,xz,yy,yz,zz)
   integer, parameter :: nfd = 12
   integer, parameter :: stackmax = 1024
+  ! ngravorder=4: the particles of a leaf that has more near leaves than this are divided in groups (walk_leaf, and tree_loop
+  ! of SPHgrav_lib2/grav_tree_gpu.cu); 0: none is divided (gt_order)
+  integer, public :: maxnear4 = 0
   ! leaves handed to a thread at a time
   integer, parameter :: leafchunk = 4
   ! the point particles whose force is a direct sum: at most maxpt, pt_n of them in this tree (0 if there are more), at the places pt_i of
@@ -120,6 +125,10 @@ module gravtree
   ! the particles in tree order
   real(dp), allocatable, save :: xt(:), yt(:), zt(:), mt(:), ht(:), h2t(:), ft(:)
   real(dp), allocatable, save :: nd(:,:)
+  ! ngravorder=4 (gt_o4): the third moments of the nodes about their centre of mass, xxx xxy xxz xyy xyz xzz yyy yyz yzz zzz, and their buffer for the gpus
+  logical, save :: gt_o4 = .false.
+  real(dp), allocatable, save :: no3(:,:)
+  real(c_float), pointer, contiguous, save :: po4(:,:) => null()
   integer, allocatable, save :: leaves(:), leafcnt(:), leafoff(:)
 
   ! the lists of a thread: mb nodes (dx dy dz q0 and the second moments), nb sources that are Newtonian for the whole leaf
@@ -139,6 +148,11 @@ module gravtree
        integer(c_int), intent(in) :: n, nnode
        type(c_ptr), intent(out) :: pa, pb, pneed, pnf, pni, pwork, pout
      end subroutine gpu_tree_reserve
+     subroutine gpu_tree_order4(nnode, maxnear, pno) bind(C, name='gpu_tree_order4_')
+       import :: c_int, c_ptr
+       integer(c_int), intent(in) :: nnode, maxnear
+       type(c_ptr), intent(out) :: pno
+     end subroutine gpu_tree_order4
      subroutine gpu_tree_send(n, nnode, nwork, ph, nh) bind(C, name='gpu_tree_send_')
        import :: c_int, c_ptr
        integer(c_int), intent(in) :: n, nnode, nwork
@@ -271,6 +285,13 @@ contains
     if (size(nd,2) < gtw%nidmax) then
        deallocate (nd)
        allocate (nd(nfd,gtw%nidmax))
+    end if
+    if (gt_o4) then
+       if (.not. allocated(no3)) allocate (no3(10,size(nd,2)))
+       if (size(no3,2) < size(nd,2)) then
+          deallocate (no3)
+          allocate (no3(10,size(nd,2)))
+       end if
     end if
 !$omp parallel do simd schedule(static)
     do i = 1, n
@@ -532,7 +553,8 @@ contains
        wb(it)%capm = 2048
        wb(it)%capn = 4096
        wb(it)%capc = 4096
-       allocate (wb(it)%mb(2056,10), wb(it)%nb(4104,4), wb(it)%cb(4104,8), wb(it)%ci(4104), wb(it)%sb(4104,6), wb(it)%si(4104))
+       allocate (wb(it)%mb(2056,merge(17,10,gt_o4)))
+       allocate (wb(it)%nb(4104,4), wb(it)%cb(4104,8), wb(it)%ci(4104), wb(it)%sb(4104,6), wb(it)%si(4104))
        allocate (wb(it)%stack(stackmax))
     end if
   end subroutine walk_setup
@@ -642,7 +664,73 @@ contains
        nd(11,id) = nd(11,a) + nd(11,b) + ma*day*daz + mb*dby*dbz
        nd(12,id) = nd(12,a) + nd(12,b) + ma*daz*daz + mb*dbz*dbz
     end if
+    if (gt_o4) call node_third(id)
   end subroutine node_moments
+
+!     The third moments of node id about its centre of mass (after node_moments has made the others): from its particles if it is a leaf, from
+!     the second and third moments of its two children otherwise.
+  subroutine node_third(id)
+    integer, intent(in) :: id
+    integer :: i, k, c
+    real(dp) :: dx, dy, dz, m, t(10)
+    t = 0.d0
+    if (gtw%lc(id) == 0) then
+       do i = gtw%nl(id), gtw%nu(id)
+          dx = xt(i) - nd(1,id)
+          dy = yt(i) - nd(2,id)
+          dz = zt(i) - nd(3,id)
+          m = mt(i)
+          t(1) = t(1) + m*dx*dx*dx
+          t(2) = t(2) + m*dx*dx*dy
+          t(3) = t(3) + m*dx*dx*dz
+          t(4) = t(4) + m*dx*dy*dy
+          t(5) = t(5) + m*dx*dy*dz
+          t(6) = t(6) + m*dx*dz*dz
+          t(7) = t(7) + m*dy*dy*dy
+          t(8) = t(8) + m*dy*dy*dz
+          t(9) = t(9) + m*dy*dz*dz
+          t(10) = t(10) + m*dz*dz*dz
+       end do
+    else
+       do k = 1, 2
+          c = gtw%lc(id)
+          if (k == 2) c = gtw%rc(id)
+          dx = nd(1,c) - nd(1,id)
+          dy = nd(2,c) - nd(2,id)
+          dz = nd(3,c) - nd(3,id)
+          m = nd(6,c)
+          ! (nd(7:12): xx xy xz yy yz zz)
+          t(1) = t(1) + no3(1,c) + 3.d0*dx*nd(7,c) + m*dx*dx*dx
+          t(2) = t(2) + no3(2,c) + 2.d0*dx*nd(8,c) + dy*nd(7,c) + m*dx*dx*dy
+          t(3) = t(3) + no3(3,c) + 2.d0*dx*nd(9,c) + dz*nd(7,c) + m*dx*dx*dz
+          t(4) = t(4) + no3(4,c) + 2.d0*dy*nd(8,c) + dx*nd(10,c) + m*dx*dy*dy
+          t(5) = t(5) + no3(5,c) + dx*nd(11,c) + dy*nd(9,c) + dz*nd(8,c) + m*dx*dy*dz
+          t(6) = t(6) + no3(6,c) + 2.d0*dz*nd(9,c) + dx*nd(12,c) + m*dx*dz*dz
+          t(7) = t(7) + no3(7,c) + 3.d0*dy*nd(10,c) + m*dy*dy*dy
+          t(8) = t(8) + no3(8,c) + 2.d0*dy*nd(11,c) + dz*nd(10,c) + m*dy*dy*dz
+          t(9) = t(9) + no3(9,c) + 2.d0*dz*nd(11,c) + dy*nd(12,c) + m*dy*dz*dz
+          t(10) = t(10) + no3(10,c) + 3.d0*dz*nd(12,c) + m*dz*dz*dz
+       end do
+    end if
+    no3(1:10,id) = t
+  end subroutine node_third
+
+!     The third moments without their traces (the traces do nothing in a field of 1/r): xxx xxy xxz xyy xyz yyy yyz, the others follow from them
+  pure subroutine third_free(id, o)
+    integer, intent(in) :: id
+    real(dp), intent(out) :: o(7)
+    real(dp) :: tx, ty, tz
+    tx = 0.2d0*(no3(1,id) + no3(4,id) + no3(6,id))
+    ty = 0.2d0*(no3(2,id) + no3(7,id) + no3(9,id))
+    tz = 0.2d0*(no3(3,id) + no3(8,id) + no3(10,id))
+    o(1) = no3(1,id) - 3.d0*tx
+    o(2) = no3(2,id) - ty
+    o(3) = no3(3,id) - tz
+    o(4) = no3(4,id) - tx
+    o(5) = no3(5,id)
+    o(6) = no3(7,id) - 3.d0*ty
+    o(7) = no3(8,id) - tz
+  end subroutine third_free
 
 !     the leaves, in the order of the subtrees (then the ones above them): leaves(1:nlf)
   subroutine leaflist(nlf)
@@ -714,7 +802,7 @@ contains
     logical, intent(in) :: act(n), blk
     integer :: ntop, nsub, nnode, nwork, nblk, i, j, k, b, c, p, id, ig, hi, base, newb
     real(dp) :: xr, yr, zr, d
-    type(c_ptr) :: cpa, cpb, cpneed, cpnf, cpni, cpwork, cpout
+    type(c_ptr) :: cpa, cpb, cpneed, cpnf, cpni, cpwork, cpout, cpno
     real(c_float), pointer, contiguous :: pa(:,:), pb(:,:), nf(:,:)
     integer(c_signed_char), pointer, contiguous :: needf(:)
     integer(c_int), pointer, contiguous :: ni(:,:), work(:)
@@ -745,6 +833,10 @@ contains
     call c_f_pointer(cpni, ni, [4, nnode])
     call c_f_pointer(cpwork, work, [n])
     call c_f_pointer(cpout, out, [4, n])
+    if (gt_o4) then
+       call gpu_tree_order4(int(nnode, c_int), int(maxnear4, c_int), cpno)
+       call c_f_pointer(cpno, po4, [8, nnode])
+    end if
     if (.not. allocated(lmark)) then
        allocate (lmark(n))
     else if (size(lmark) < n) then
@@ -1026,7 +1118,7 @@ contains
     real(dp), intent(in) :: xr, yr, zr
     real(c_float), intent(inout) :: nf(16,*)
     integer(c_int), intent(inout) :: ni(4,*)
-    real(dp) :: ex, ey, ez
+    real(dp) :: ex, ey, ez, o(7)
     real(c_float) :: hx, hy, hz
     integer :: q
     ex = nd(1,old) - xr
@@ -1047,6 +1139,11 @@ contains
        nf(q+3,nw+1) = real(nd(q,old), c_float)
     end do
     nf(16,nw+1) = 0.0
+    if (gt_o4) then
+       call third_free(old, o)
+       po4(1:7,nw+1) = real(o, c_float)
+       po4(8,nw+1) = 0.0
+    end if
     ni(1,nw+1) = lcn
     ni(2,nw+1) = rcn
     ni(3,nw+1) = gtw%nl(old) - 1
@@ -1066,12 +1163,8 @@ contains
     real(dp), intent(in) :: theta2
     logical, intent(in) :: act(n), blk
     real(dp), intent(inout) :: gx(n), gy(n), gz(n), gpot(n)
-    integer :: it, l, u, i, ig, s, ns, a, b, jj, nm, nn, nc, nmp, nnp, ncp
-    real(dp) :: xl, yl, zl, szl, hml, dx, dy, dz, r2, sz, rc, fnode(lenf), thr, rj2
-    real(dp) :: xi, yi, zi, h2i, hi, ax, ay, az, pt
-    logical :: need
-    it = 0
-!$  it = omp_get_thread_num()
+    integer :: l, u, i, ig, ngr, gr(33), m, m2
+    logical :: need, cut
     l = gtw%nl(lf)
     u = gtw%nu(lf)
     ! is there a particle to do in this leaf?
@@ -1087,11 +1180,56 @@ contains
        end if
     end do
     if (.not. need) return
-    xl = nd(1,lf)
-    yl = nd(2,lf)
-    zl = nd(3,lf)
-    szl = nd(4,lf)
-    hml = nd(5,lf)
+    ! What is visited is the leaf.  With maxnear4>0 a leaf with more than maxnear4 near leaves is one whose particles are far
+    ! apart, or have a large softening length: they are divided in two groups at the middle of the longest side of their box, and
+    ! each has a visit of its own, with its centre, size and softening length (gr: the groups still to do; the bit i-l of a group
+    ! is set if the particle i is in it, -1 is the leaf).  A group is divided by the same rule, down to one particle.
+    ngr = 1
+    gr(1) = -1
+    do while (ngr > 0)
+       m = gr(ngr)
+       ngr = ngr - 1
+       call walk_group(lf, m, nk, theta2, ilow, ihigh, act, blk, gx, gy, gz, gpot, n, cut)
+       if (.not. cut) cycle
+       if (m == -1) m = ibits(-1, 0, u - l + 1)
+       call group_cut(l, u, m, m2)
+       if (group_wanted(l, u, m2, ilow, ihigh, act, blk, n)) then
+          ngr = ngr + 1
+          gr(ngr) = m2
+       end if
+       if (group_wanted(l, u, m, ilow, ihigh, act, blk, n)) then
+          ngr = ngr + 1
+          gr(ngr) = m
+       end if
+    end do
+  end subroutine walk_leaf
+
+!     The visit of the tree for the group m of the particles of the leaf lf (m=-1: all of them), and the forces on them.
+!     cut: the group has to be divided, and nothing was done
+  subroutine walk_group(lf, m, nk, theta2, ilow, ihigh, act, blk, gx, gy, gz, gpot, n, cut)
+    integer, intent(in) :: lf, m, nk, ilow, ihigh, n
+    real(dp), intent(in) :: theta2
+    logical, intent(in) :: act(n), blk
+    real(dp), intent(inout) :: gx(n), gy(n), gz(n), gpot(n)
+    logical, intent(out) :: cut
+    integer :: it, l, u, i, ig, s, ns, a, b, jj, nm, nn, nc, nmp, nnp, ncp, nlf
+    real(dp) :: xl, yl, zl, szl, hml, dx, dy, dz, r2, sz, rc, fnode(lenf), thr, rj2, f4(lenf4), o(7)
+    real(dp) :: xi, yi, zi, h2i, hi, ax, ay, az, pt
+    it = 0
+!$  it = omp_get_thread_num()
+    l = gtw%nl(lf)
+    u = gtw%nu(lf)
+    if (m == -1) then
+       xl = nd(1,lf)
+       yl = nd(2,lf)
+       zl = nd(3,lf)
+       szl = nd(4,lf)
+       hml = nd(5,lf)
+    else
+       call group_size(l, u, m, xl, yl, zl, szl, hml)
+    end if
+    cut = .false.
+    nlf = 0
     nm = 0
     nn = 0
     nc = 0
@@ -1120,8 +1258,17 @@ contains
           wb(it)%mb(nm,8) = nd(10,s)
           wb(it)%mb(nm,9) = nd(11,s)
           wb(it)%mb(nm,10) = nd(12,s)
+          if (gt_o4) then
+             call third_free(s, o)
+             wb(it)%mb(nm,11:17) = o
+          end if
        else if (gtw%lc(s) == 0) then
           ! a leaf too near: its particles are summed directly
+          nlf = nlf + 1
+          if (maxnear4 > 0 .and. nlf > maxnear4 .and. u - l < 32 .and. popcnt(m) > 1 .and. u > l) then
+             cut = .true.
+             return
+          end if
           a = gtw%nl(s)
           b = gtw%nu(s)
           if (nn + (b - a + 1) > wb(it)%capn) call grow_n(it, nn + (b - a + 1))
@@ -1166,10 +1313,14 @@ contains
           wb(it)%mb(jj,1) = 1.d0
           wb(it)%mb(jj,2) = 0.d0
           wb(it)%mb(jj,3) = 0.d0
-          wb(it)%mb(jj,4:10) = 0.d0
+          wb(it)%mb(jj,4:) = 0.d0
        end do
     end if
-    call m2l_loop(nmp, size(wb(it)%mb,1), wb(it)%mb, fnode)
+    if (gt_o4) then
+       call m2l4_loop(nmp, size(wb(it)%mb,1), wb(it)%mb, f4)
+    else
+       call m2l_loop(nmp, size(wb(it)%mb,1), wb(it)%mb, fnode)
+    end if
     ! sources without mass, far away, to fill the last group of 8 of each list
     nnp = 8*((nn + 7)/8)
     ncp = 8*((nc + 7)/8)
@@ -1192,6 +1343,9 @@ contains
        wb(it)%ci(jj) = 0
     end do
     do i = l, u
+       if (m /= -1) then
+          if (.not. btest(m, i - l)) cycle
+       end if
        ig = gind(i)
        if (ig < ilow .or. ig > ihigh) cycle
        if (blk) then
@@ -1205,7 +1359,11 @@ contains
        if (pt_n > 0 .and. ft(i) == 0.d0) then
           call point_sum(n, i, nk, ax, ay, az, pt)
        else
-          call expand_taylor(fnode, xi - xl, yi - yl, zi - zl, ax, ay, az, pt)
+          if (gt_o4) then
+             call expand4(f4, xi - xl, yi - yl, zi - zl, ax, ay, az, pt)
+          else
+             call expand_taylor(fnode, xi - xl, yi - yl, zi - zl, ax, ay, az, pt)
+          end if
           call near_sum(it, nn, nc, nnp, ncp, i, xi, yi, zi, h2i, hi, nk, ax, ay, az, pt)
        end if
        gx(ig) = ax
@@ -1213,7 +1371,101 @@ contains
        gz(ig) = az
        gpot(ig) = pt
     end do
-  end subroutine walk_leaf
+  end subroutine walk_group
+
+!     The groups of particles of a leaf (walk_leaf, ngravorder=4): the bit i-l of m is set if the particle i is in the group.
+!     The centre is the one of the box of the particles.
+  subroutine group_size(l, u, m, xg, yg, zg, sg, hg)
+    integer, intent(in) :: l, u, m
+    real(dp), intent(out) :: xg, yg, zg, sg, hg
+    real(dp) :: lo(3), hi(3)
+    integer :: i
+    call group_box(l, u, m, lo, hi)
+    xg = 0.5d0*(lo(1) + hi(1))
+    yg = 0.5d0*(lo(2) + hi(2))
+    zg = 0.5d0*(lo(3) + hi(3))
+    sg = 0.d0
+    hg = 0.d0
+    do i = l, u
+       if (.not. btest(m, i - l)) cycle
+       sg = max(sg, (xt(i) - xg)**2 + (yt(i) - yg)**2 + (zt(i) - zg)**2)
+       hg = max(hg, ht(i))
+    end do
+    sg = sqrt(sg)*(1.d0 + 1.d-9)
+  end subroutine group_size
+
+  subroutine group_box(l, u, m, lo, hi)
+    integer, intent(in) :: l, u, m
+    real(dp), intent(out) :: lo(3), hi(3)
+    integer :: i
+    lo = huge(1.d0)
+    hi = -huge(1.d0)
+    do i = l, u
+       if (.not. btest(m, i - l)) cycle
+       lo(1) = min(lo(1), xt(i))
+       lo(2) = min(lo(2), yt(i))
+       lo(3) = min(lo(3), zt(i))
+       hi(1) = max(hi(1), xt(i))
+       hi(2) = max(hi(2), yt(i))
+       hi(3) = max(hi(3), zt(i))
+    end do
+  end subroutine group_box
+
+!     the group m is divided: m keeps the first part, m2 is the second one
+  subroutine group_cut(l, u, m, m2)
+    integer, intent(in) :: l, u
+    integer, intent(inout) :: m
+    integer, intent(out) :: m2
+    real(dp) :: lo(3), hi(3), ex, ey, ez, v, mid
+    integer :: i, k, m1, half
+    call group_box(l, u, m, lo, hi)
+    ex = hi(1) - lo(1)
+    ey = hi(2) - lo(2)
+    ez = hi(3) - lo(3)
+    k = 1
+    if (ez > max(ex, ey)) then
+       k = 3
+    else if (ey > ex) then
+       k = 2
+    end if
+    mid = 0.5d0*(lo(k) + hi(k))
+    m1 = 0
+    do i = l, u
+       if (.not. btest(m, i - l)) cycle
+       v = xt(i)
+       if (k == 2) v = yt(i)
+       if (k == 3) v = zt(i)
+       if (v <= mid) m1 = ibset(m1, i - l)
+    end do
+    if (m1 == 0 .or. m1 == m) then
+       ! points that coincide: the first half of them
+       half = popcnt(m)/2
+       m1 = 0
+       do i = l, u
+          if (popcnt(m1) == half) exit
+          if (btest(m, i - l)) m1 = ibset(m1, i - l)
+       end do
+    end if
+    m2 = iand(m, not(m1))
+    m = m1
+  end subroutine group_cut
+
+  logical function group_wanted(l, u, m, ilow, ihigh, act, blk, n)
+    integer, intent(in) :: l, u, m, ilow, ihigh, n
+    logical, intent(in) :: act(n), blk
+    integer :: i, ig
+    group_wanted = .false.
+    do i = l, u
+       if (.not. btest(m, i - l)) cycle
+       ig = gind(i)
+       if (ig < ilow .or. ig > ihigh) cycle
+       if (blk) then
+          if (.not. act(ig)) cycle
+       end if
+       group_wanted = .true.
+       return
+    end do
+  end function group_wanted
 
 !     The direct sum for the point particle i over all the n particles, mb of them at a time.
   subroutine point_sum(n, i, nk, ax, ay, az, pt)
@@ -1561,13 +1813,161 @@ contains
     end do
   end subroutine m2l_loop
 
+!     ngravorder=4: one order more than m2l_loop (the octupole of the node, the gradient of the force of its quadrupole, the third derivatives of
+!     the force of its mass).  m(:,1:17) = dx dy dz q0 qxx qxy qxz qyy qyz qzz and the third moments of third_free.  The tensors of the
+!     derivatives of 1/r have no trace: of each one only the components with at most one z are kept.  f(1) is the sum of m/r, (2:4) its gradient,
+!     the acceleration, (5:9) its second derivatives xx xy xz yy yz, (10:16) the third ones xxx xxy xxz xyy xyz yyy yyz, (17:25) the
+!     fourth ones xxxx xxxy xxxz xxyy xxyz xyyy xyyz yyyy yyyz.  (m2l4_add of SPHgrav_lib2/grav_tree_gpu.cu has the same expressions.)
+  subroutine m2l4_loop(nmp, ld, m, fnode)
+    integer, intent(in) :: nmp, ld
+    real(dp), intent(in) :: m(ld,17)
+    real(dp), intent(out) :: fnode(lenf4)
+    integer :: jb, l, jj, k
+    real(dp) :: dx, dy, dz, q0, qxx, qxy, qxz, qyy, qyz, qzz, t, dr1, dr2, u3, u5, u7, u9, px, py, pz, s2, s3, wx, wy, wz
+    real(dp) :: xx, yy, zz, xy, xz, yz, oxxx, oxxy, oxxz, oxyy, oxyz, oyyy, oyyz, oxzz, oyzz, ozzz
+    real(dp) :: c1, h7, mu5, mu7, mu9, c2, e2, ax, ay, bx, by
+    real(dp) :: f(8,lenf4)
+    real(dp), parameter :: th = 1.d0/3.d0, sx = 1.d0/6.d0
+    f = 0.d0
+    do jb = 1, nmp, 8
+!$omp simd private(jj,dx,dy,dz,q0,qxx,qxy,qxz,qyy,qyz,qzz,t,dr1,dr2,u3,u5,u7,u9,px,py,pz,s2,s3,wx,wy,wz,xx,yy,zz,xy,xz,yz, &
+!$omp oxxx,oxxy,oxxz,oxyy,oxyz,oyyy,oyyz,oxzz,oyzz,ozzz,c1,h7,mu5,mu7,mu9,c2,e2,ax,ay,bx,by)
+       do l = 1, 8
+          jj = jb + l - 1
+          dx = m(jj,1)
+          dy = m(jj,2)
+          dz = m(jj,3)
+          q0 = m(jj,4)
+          t = (m(jj,5) + m(jj,8) + m(jj,10))*th
+          qxx = m(jj,5) - t
+          qxy = m(jj,6)
+          qxz = m(jj,7)
+          qyy = m(jj,8) - t
+          qyz = m(jj,9)
+          qzz = m(jj,10) - t
+          oxxx = m(jj,11)
+          oxxy = m(jj,12)
+          oxxz = m(jj,13)
+          oxyy = m(jj,14)
+          oxyz = m(jj,15)
+          oyyy = m(jj,16)
+          oyyz = m(jj,17)
+          oxzz = -(oxxx + oxyy)
+          oyzz = -(oxxy + oyyy)
+          ozzz = -(oxxz + oyyz)
+          xx = dx*dx
+          yy = dy*dy
+          zz = dz*dz
+          xy = dx*dy
+          xz = dx*dz
+          yz = dy*dz
+          dr1 = 1.d0/sqrt(xx + yy + zz)
+          dr2 = dr1*dr1
+          u3 = dr1*dr2
+          u5 = 3.d0*u3*dr2
+          u7 = 5.d0*u5*dr2
+          u9 = 7.d0*u7*dr2
+          px = qxx*dx + qxy*dy + qxz*dz
+          py = qxy*dx + qyy*dy + qyz*dz
+          pz = qxz*dx + qyz*dy + qzz*dz
+          s2 = px*dx + py*dy + pz*dz
+          wx = oxxx*xx + oxyy*yy + oxzz*zz + 2.d0*(oxxy*xy + oxxz*xz + oxyz*yz)
+          wy = oxxy*xx + oyyy*yy + oyzz*zz + 2.d0*(oxyy*xy + oxyz*xz + oyyz*yz)
+          wz = oxxz*xx + oyyz*yy + ozzz*zz + 2.d0*(oxyz*xy + oxzz*xz + oyzz*yz)
+          s3 = wx*dx + wy*dy + wz*dz
+          f(l,1) = f(l,1) + (q0*dr1 + 0.5d0*u5*s2 + sx*u7*s3)
+          c1 = -(q0*u3 + 0.5d0*u7*s2 + sx*u9*s3)
+          h7 = 0.5d0*u7
+          f(l,2) = f(l,2) + (c1*dx + u5*px + h7*wx)
+          f(l,3) = f(l,3) + (c1*dy + u5*py + h7*wy)
+          f(l,4) = f(l,4) + (c1*dz + u5*pz + h7*wz)
+          mu5 = q0*u5
+          mu7 = q0*u7
+          mu9 = q0*u9
+          c2 = mu5 + 0.5d0*u9*s2
+          e2 = q0*u3 + h7*s2
+          f(l,5) = f(l,5) + (c2*xx - e2 - 2.d0*u7*dx*px + u5*qxx)
+          f(l,6) = f(l,6) + (c2*xy - u7*(dx*py + dy*px) + u5*qxy)
+          f(l,7) = f(l,7) + (c2*xz - u7*(dx*pz + dz*px) + u5*qxz)
+          f(l,8) = f(l,8) + (c2*yy - e2 - 2.d0*u7*dy*py + u5*qyy)
+          f(l,9) = f(l,9) + (c2*yz - u7*(dy*pz + dz*py) + u5*qyz)
+          ax = mu5 - mu7*xx
+          ay = mu5 - mu7*yy
+          f(l,10) = f(l,10) + dx*(ax + 2.d0*mu5)
+          f(l,11) = f(l,11) + dy*ax
+          f(l,12) = f(l,12) + dz*ax
+          f(l,13) = f(l,13) + dx*ay
+          f(l,14) = f(l,14) - mu7*xy*dz
+          f(l,15) = f(l,15) + dy*(ay + 2.d0*mu5)
+          f(l,16) = f(l,16) + dz*ay
+          bx = mu9*xx - mu7
+          by = mu9*yy - mu7
+          f(l,17) = f(l,17) + (xx*(bx - 5.d0*mu7) + 3.d0*mu5)
+          f(l,18) = f(l,18) + xy*(bx - 2.d0*mu7)
+          f(l,19) = f(l,19) + xz*(bx - 2.d0*mu7)
+          f(l,20) = f(l,20) + (bx*yy - mu7*xx + mu5)
+          f(l,21) = f(l,21) + yz*bx
+          f(l,22) = f(l,22) + xy*(by - 2.d0*mu7)
+          f(l,23) = f(l,23) + xz*by
+          f(l,24) = f(l,24) + (yy*(by - 5.d0*mu7) + 3.d0*mu5)
+          f(l,25) = f(l,25) + yz*(by - 2.d0*mu7)
+       end do
+    end do
+    do k = 1, lenf4
+       fnode(k) = (((f(1,k) + f(2,k)) + (f(3,k) + f(4,k))) + ((f(5,k) + f(6,k)) + (f(7,k) + f(8,k))))
+    end do
+  end subroutine m2l4_loop
+
+!     The force and the potential at (x,y,z) from the centre of the leaf from the series of m2l4_loop
+  pure subroutine expand4(f, x, y, z, fxi, fyi, fzi, poti)
+    real(dp), intent(in) :: f(lenf4), x, y, z
+    real(dp), intent(out) :: fxi, fyi, fzi, poti
+    real(dp) :: axxx, axxy, axxz, axyy, axyz, ayyy, ayyz, bxx, bxy, bxz, byy, byz, cxx, cxy, cxz, cyy, cyz
+    real(dp) :: gx, gy, gz, hx, hy, hz, ix, iy, iz
+    real(dp), parameter :: sx = 1.d0/6.d0, tw = 1.d0/24.d0
+    ! the fourth derivatives times the vector: a tensor of three indices without trace
+    axxx = f(17)*x + f(18)*y + f(19)*z
+    axxy = f(18)*x + f(20)*y + f(21)*z
+    axxz = f(19)*x + f(21)*y - (f(17) + f(20))*z
+    axyy = f(20)*x + f(22)*y + f(23)*z
+    axyz = f(21)*x + f(23)*y - (f(18) + f(22))*z
+    ayyy = f(22)*x + f(24)*y + f(25)*z
+    ayyz = f(23)*x + f(25)*y - (f(20) + f(24))*z
+    ! times the vector again, and the third derivatives times it: two indices
+    bxx = axxx*x + axxy*y + axxz*z
+    bxy = axxy*x + axyy*y + axyz*z
+    bxz = axxz*x + axyz*y - (axxx + axyy)*z
+    byy = axyy*x + ayyy*y + ayyz*z
+    byz = axyz*x + ayyz*y - (axxy + ayyy)*z
+    cxx = f(10)*x + f(11)*y + f(12)*z
+    cxy = f(11)*x + f(13)*y + f(14)*z
+    cxz = f(12)*x + f(14)*y - (f(10) + f(13))*z
+    cyy = f(13)*x + f(15)*y + f(16)*z
+    cyz = f(14)*x + f(16)*y - (f(11) + f(15))*z
+    ! the terms of the acceleration of order 1, 2 and 3
+    gx = f(5)*x + f(6)*y + f(7)*z
+    gy = f(6)*x + f(8)*y + f(9)*z
+    gz = f(7)*x + f(9)*y - (f(5) + f(8))*z
+    hx = cxx*x + cxy*y + cxz*z
+    hy = cxy*x + cyy*y + cyz*z
+    hz = cxz*x + cyz*y - (cxx + cyy)*z
+    ix = bxx*x + bxy*y + bxz*z
+    iy = bxy*x + byy*y + byz*z
+    iz = bxz*x + byz*y - (bxx + byy)*z
+    fxi = f(2) + gx + 0.5d0*hx + sx*ix
+    fyi = f(3) + gy + 0.5d0*hy + sx*iy
+    fzi = f(4) + gz + 0.5d0*hz + sx*iz
+    poti = -(f(1) + (x*(f(2) + 0.5d0*gx + sx*hx + tw*ix) + y*(f(3) + 0.5d0*gy + sx*hy + tw*iy) &
+         + z*(f(4) + 0.5d0*gz + sx*hz + tw*iz)))
+  end subroutine expand4
+
 !     more room in the lists of thread it
   subroutine grow_m(it, need)
     integer, intent(in) :: it, need
     integer :: nc
     real(dp), allocatable :: t(:,:)
     nc = max(need, 2*wb(it)%capm)
-    allocate (t(nc+8,10))
+    allocate (t(nc+8,size(wb(it)%mb,2)))
     t(1:wb(it)%capm,:) = wb(it)%mb(1:wb(it)%capm,:)
     call move_alloc(t, wb(it)%mb)
     wb(it)%capm = nc
@@ -1823,6 +2223,24 @@ subroutine gt_dumped
   call gt_dumped_m()
   return
 end subroutine gt_dumped
+
+!     The order of the expansion of the far field of the tree (ngravorder): called by init after the input is read
+subroutine gt_order(k, theta, nleaf, nnb)
+  use gravtree, only: gt_o4, maxnear4
+  implicit none
+  integer, intent(in) :: k, nleaf, nnb
+  real*8, intent(in) :: theta
+  real*8 :: s, r
+  gt_o4 = k == 4
+  ! The leaves with more than 224 near leaves are divided (the list of the kernel holds 256).  Not where 224 is less than about
+  ! twice the near leaves of a leaf of normal size, because most leaves would be divided then, which is slow.  In units of the
+  ! distance between the particles, s is the size of the leaf, 2.1*(nnb/23)**(1/3) the softening length 2h, and r the distance at
+  ! which a node like it is far enough
+  s = 2.2d0*(nleaf/24.d0)**(1.d0/3.d0)
+  r = max(2*s + 2.1d0*(nnb/23.d0)**(1.d0/3.d0), 2*s/max(theta, 1.d-2))
+  maxnear4 = 0
+  if (gt_o4 .and. 190*(r/7.33d0)**3*24.d0/nleaf <= 224.d0) maxnear4 = 224
+end subroutine gt_order
 
 subroutine gt_report(nbuilt,nreused)
   use gravtree

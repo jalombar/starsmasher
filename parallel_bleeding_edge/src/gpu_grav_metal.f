@@ -67,6 +67,12 @@ c     gpu_tree_available first
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
       end
 
+      subroutine gpu_tree_order4(nnode, maxnear, pno)
+      integer nnode,maxnear
+      integer*8 pno
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
       subroutine gpu_tree_points(np, ip)
       integer np,ip(*)
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'

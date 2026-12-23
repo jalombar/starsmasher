@@ -2970,6 +2970,77 @@ def t_velocity_prediction(ctx):
                 os.environ[k] = v
     return 'the velocities predicted from several accelerations: ' + '; '.join(out)
 
+def t_gravity_order(ctx):
+    """ngravorder=4 (the far field of the gravity tree with one order more) is more accurate than 3, and the GPU gives what the CPUs give.
+
+    The accelerations and the potentials of a polytrope after a step are compared with those of the direct sum (ngravtree=0).  All the runs start from the same snapshot, so the
+    difference is the error of the tree.  The particles of the snapshot are moved at random by a twentieth of their smoothing length: on the lattice of a new star many are at the same
+    distance from the plane that divides a node, and with positions that differ in the last digit the CPUs and the GPU would make two different trees.  One in 200 is put at 2 to 4
+    radii of the star: these have very large smoothing lengths, and with ngravorder=4 and treeacc=0.6 the leaves that hold them are divided in groups, each with a visit of its own.  ngravorder=3, written, must give the bytes of the default.  At the same opening angle the errors of order
+    4 are 4 to 11 times smaller, and they fall with the angle faster than those of order 3; with a GPU the tree on the CPUs and on the GPU differ by much less than the error of the tree.
+    Any other value is refused.
+    """
+    if not ctx.exe:
+        raise Fail('no executable')
+    cpu = ctx.exe.endswith('_cpu_sph')
+    base = dict(POLY, nrelax=0, tf='0.012d0', dtout='0.006d0', n=8000, nleafgrav=16)
+    start = []
+    def go(tag, **kw):
+        d = ctx.dir('go_%s' % tag)
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start[0])
+        p, e = run(ctx.exe, d, np=ctx.np, **dict(base, **kw))
+        f = os.path.join(d, 'out0000.sph')
+        if not os.path.exists(f):
+            raise Fail('%s: no dump was written\n%s' % (tag, (p.stdout + p.stderr)[-800:]))
+        return f
+    first = bytearray(open(go('start', ngravtree=0), 'rb').read())
+    pos = struct.unpack_from('<i', first, 0)[0] + 8
+    rng = random.Random(7)
+    for i in range(struct.unpack_from('<i', first, 4)[0]):
+        q = struct.unpack_from('<5d', first, pos + 4)
+        far = rng.uniform(0.4, 0.8) / math.sqrt(sum(q[c] ** 2 for c in range(3))) if i % 200 == 0 else 1
+        struct.pack_into('<3d', first, pos + 4, *(far * q[c] + 0.05 * q[4] * rng.uniform(-1, 1) for c in range(3)))
+        pos += struct.calcsize(PART_FMT) + 8
+    start.append(bytes(first))
+    def errs(f, r):      # root mean square of the difference of the accelerations and largest relative difference of the potentials
+        a, b = read_dump(f, full=True)[1], read_dump(r, full=True)[1]
+        if max(abs(x[c] - y[c]) for x, y in zip(a, b) for c in (0, 1, 2)) > 1e-5:
+            raise Fail('%s and %s are not of the same state' % (f, r))
+        return (math.sqrt(sum((x[c] - y[c]) ** 2 for x, y in zip(a, b) for c in (9, 10, 11)) / len(a)), max(abs(x[14] / y[14] - 1) for x, y in zip(a, b)))
+    ref = go('direct', ngravtree=0)
+    out = []
+    trees = [1] if cpu else [1, 2]
+    dump = {}
+    for nt in trees:
+        dump[nt, 4, '0.60'] = go('t%do4_60' % nt, ngravtree=nt, ngravorder=4, treeacc='0.60')
+        dump[nt, 'default'] = go('t%d' % nt, ngravtree=nt, treeacc='0.45')
+        for o in (3, 4):
+            for th in ('0.45', '0.25'):
+                dump[nt, o, th] = go('t%do%d_%s' % (nt, o, th[2:]), ngravtree=nt, ngravorder=o, treeacc=th)
+        if open(dump[nt, 'default'], 'rb').read() != open(dump[nt, 3, '0.45'], 'rb').read():
+            raise Fail('ngravorder=3 changes a bit of the default (ngravtree=%d)' % nt)
+        r = {k[1:]: errs(f, ref) for k, f in dump.items() if k[0] == nt and len(k) == 3}
+        for th, lim in (('0.45', 0.5), ('0.25', 0.25)):
+            if r[4, th][0] > lim * r[3, th][0] or r[4, th][1] > lim * r[3, th][1]:
+                raise Fail('ngravtree=%d, treeacc=%s: the errors of order 4 (%.2e, %.2e) are not below %g of those of order 3 (%.2e, %.2e)' % ((nt, th) + r[4, th] + (lim,) + r[3, th]))
+        if r[4, '0.60'][0] > 1.5 * r[3, '0.45'][0]:
+            raise Fail('ngravtree=%d: the error of order 4 at 0.60 (%.2e) is more than 1.5 times that of order 3 at 0.45 (%.2e)' % (nt, r[4, '0.60'][0], r[3, '0.45'][0]))
+        out.append('ngravtree=%d: rms error of the acceleration %.1e with order 3 and %.1e with 4 at 0.45, %.1e and %.1e at 0.25, %.1e with 4 at 0.60' % (nt, r[3, '0.45'][0], r[4, '0.45'][0], r[3, '0.25'][0], r[4, '0.25'][0], r[4, '0.60'][0]))
+        dump[nt, 'err'] = r[4, '0.45'][0]
+    if not cpu:
+        for th in ('0.45', '0.60'):
+            a, p = errs(dump[2, 4, th], dump[1, 4, th])
+            if a > 0.01 * dump[1, 'err']:
+                raise Fail('ngravorder=4, treeacc=%s: the accelerations of ngravtree=2 differ from those of 1 by %.2e rms, the error of the tree is %.2e' % (th, a, dump[1, 'err']))
+            out.append('the GPU and the CPUs differ by %.1e rms at %s' % (a, th))
+    for bad in (2, 5):
+        p, e = run(ctx.exe, ctx.dir('go_bad%d' % bad), np=1, **dict(base, ngravtree=1, ngravorder=bad))
+        if (os.path.exists(e) and os.path.getsize(e) > 0) or 'ngravorder must be 3 or 4' not in p.stdout + p.stderr:
+            raise Fail('ngravorder=%d was not refused with its message\n%s' % (bad, (p.stdout + p.stderr)[-500:]))
+    out.append('2 and 5 are refused')
+    return '; '.join(out)
+
 def t_hnewton(ctx):
     """hnewton ends the solve of the smoothing lengths at a longer Newton step: the smoothing lengths are as accurate, with other last digits.
 
@@ -3056,6 +3127,7 @@ TESTS = {
     'gpu_rebuild':      t_gpu_rebuild,
     'gravity_every':    t_gravity_every,
     'velocity_prediction': t_velocity_prediction,
+    'gravity_order':    t_gravity_order,
     'hnewton':          t_hnewton,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,

@@ -126,8 +126,10 @@ particles thrown out of a collision) cannot use any node near it: its list is th
 whole system.  Such a leaf is divided in chunks of its list that different warps, and
 different GPUs, do, and the sums of the chunks are added in a fixed order, so that the
 bits do not depend on who did what; the other leaves are done as they would be
-otherwise.  With several GPUs for one process the leaves are divided among the GPUs in
-proportion to the speed each showed in its first pass.
+otherwise.  (With ``ngravorder = 4`` and a large opening angle we divide the particles
+of the leaf in groups instead, and each group has a list of its own.)  With several
+GPUs for one process the leaves are divided among the GPUs in proportion to the speed
+each showed in its first pass.
 
 ``ngravoverlap = 1`` with ``ngravtree = 2`` makes the tree and queues the visit on the
 GPUs as soon as the smoothing lengths are solved (before the pressure is computed, which
@@ -142,6 +144,21 @@ As the tree on the CPUs, the tree on the GPUs does not conserve the momentum and
 angular momentum exactly, and conserves the energy as well as the direct sum does.  Use
 one process with the OpenMP build: every process builds the whole tree, so one process
 for each GPU repeats the work.
+
+The order of the expansion
+--------------------------
+
+The tree replaces each distant node by the first terms of a series.  The default,
+``ngravorder = 3``, uses the mass and the quadrupole of the node.  With ``ngravorder = 4`` we
+add the octupole and one more derivative of the force.  For the same ``treeacc`` the forces
+are then several times more accurate, so a larger opening angle can be used.  For example, with
+60,000 particles or more in each star the errors with ``ngravorder = 4`` and ``treeacc = 0.6``
+are about as large as those with ``ngravorder = 3`` and ``treeacc = 0.3``, the defaults.  With
+20,000 particles they are several times larger, and a smaller angle is a better choice.  This
+works with ``ngravtree = 1`` and 2.
+
+With a larger angle the angular momentum drifts more, even where the forces are as accurate as
+before.  We then recommend ``ngravbal = 1`` (see `Momentum and angular momentum with the tree`_).
 
 Point particles and the tree
 ----------------------------

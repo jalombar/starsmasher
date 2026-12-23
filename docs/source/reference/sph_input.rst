@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **120** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **121** settings.
 
 
 .. _sph-input-time-and-output:
@@ -458,6 +458,10 @@ Parallelism and GPUs
      - ``0``
      - every run
      - 1: the net force and the net torque that the gravity of a tree gives to the whole system are removed at every step.  The momentum and the angular momentum are then conserved much better.  The correction of a particle is a very small part of its gravity, and hardly touches the gas far from the stars.  For ngravtree=1 or 2, one rank and shared steps; the cpus then advance the particles also where the gpu does the SPH.  0, the default: off (gravbal.f90)
+   * - ``ngravorder``
+     - ``3``
+     - every run
+     - ngravtree=1 or 2: the order of the expansion of the far field, 3 or 4.  4 adds the octupole of the nodes and one more derivative of the force: for the same treeacc the forces are several times more accurate, so a larger treeacc can be used.  3, the default: as before
    * - ``ngravevery``
      - ``1``
      - every run
