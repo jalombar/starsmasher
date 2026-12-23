@@ -35,6 +35,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `cpu_gpu` | The CPU and GPU builds agree. |
 | `restart_jump` | A restart does not repeat a jump ahead that was made, makes one still to come, and leaves `tjumpahead` at its default otherwise. |
 | `restart_nintvar` | With `nintvar=12`, restarts from dumps written before and after the switch to `u`, also in the step of the switch, convert it once in all. |
+| `jump_time` | After a jump ahead `t` is again half a time step ahead of the positions. |
 | `block_cpu_gpu` | With block timesteps, where gravity is computed on the active particles only, the CPU and GPU builds agree. |
 | `block_eat` | With block timesteps and a black hole that swallows gas (`reat>0`), a star passing close to it loses the same number of particles as with shared steps, and the black hole's position and velocity and the total energy, with what was swallowed, agree. |
 | `restart_relax` | A relaxation with `trelax=0` and `treloff=0` that is restarted keeps its drag schedule before `treloff`, and stays without drag after it. |
