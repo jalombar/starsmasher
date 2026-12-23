@@ -203,6 +203,10 @@ something changed.  These tell you whether the answer is right.
    * - ``run_numbers``
      - The eleventh start in a directory writes ``energy10.sph`` and
        ``log10.sph``, ends, and leaves the older files as they are.
+   * - ``eat_file``
+     - With ``reat`` positive the records of the swallowed particles are in
+       ``eat0.sph`` when ``sph.opacity`` or ``sph.eos`` is read too, and the
+       table is left as it was.
 
 Options::
 

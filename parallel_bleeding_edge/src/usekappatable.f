@@ -1,6 +1,6 @@
       subroutine readinkappatable
       include 'starsmasher.h'
-      integer numrho,numtem,item,irho
+      integer numrho,numtem,item,irho,itab
       integer maxtablesize
       parameter(maxtablesize=1000)
       real*8 rhotable(maxtablesize),temtable(maxtablesize)
@@ -10,10 +10,12 @@
       common/kappacom/ numrho,numtem,rhotable1,temtable1,
      $     steprho,steptem,kappatable,localkappatable
       
-      open (43,file=opacityfile)
-      read(43,*)
-      read(43,*)
-      read(43,*) numrho,numtem
+c     a unit nobody else has, closed below: 43 is the eat*.sph file of a run
+c     with reat>0, and its records must not end up in the table
+      open (newunit=itab,file=opacityfile)
+      read(itab,*)
+      read(itab,*)
+      read(itab,*) numrho,numtem
 
       if(myrank.eq.0) then
          write(69,*)'reading ',trim(opacityfile),
@@ -23,11 +25,12 @@
       
       do irho=1,numrho
          do item=1,numtem
-            read(43,*) rhotable(irho),temtable(item),
+            read(itab,*) rhotable(irho),temtable(item),
      $           localkappatable(irho,item),
      $           kappatable(irho,item)
          enddo
       enddo
+      close(itab)
 
       rhotable1=rhotable(1)
       temtable1=temtable(1)
