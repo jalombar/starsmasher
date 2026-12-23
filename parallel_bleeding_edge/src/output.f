@@ -52,24 +52,35 @@ c     myrank=0 needs the rho, divv values to make the output file
          call wall_time(time1)
          write (69,*) 'checkpt: writing local checkpt file at nit=',
      $        nit
-c     restartrad.sph is written over each time: a run that was stopped
-c     while it wrote (the time limit of a queue, a full disk) was left
-c     with half a file and no other checkpoint.  So the new one is
-c     written beside it and takes its name when it is whole.
-         open(12,file='restartrad.new',form='unformatted',err=100)
-         call dump(12)
-         close (12,err=100)
-         call replacefile('restartrad.new','restartrad.sph',ierr)
-         if(ierr.ne.0) goto 100
+         call wholedump('restartrad.sph')
          call wall_time(time2)
          seconds = time2-time1
          write (6,*) 'restartrad:',seconds,'s'
       endif
 
       return
+      end
+********************************************************************
+      subroutine wholedump(name)
+c     the file name (*.sph) with what dump writes.  It is written as *.new
+c     and takes its name when it is whole: a run stopped while it writes
+c     (the time limit of a queue, a full disk) leaves no half file under
+c     that name, and restartrad.sph, written over each time, is still the
+c     checkpoint before.
+      include 'starsmasher.h'
+      include 'mpif.h'
+      character(len=*) name
+      character(len=len(name)+4) tmp
+      integer ierr
+      tmp=name(1:index(name,'.sph')-1)//'.new'
+      open(12,file=tmp,form='unformatted',err=100)
+      call dump(12)
+      close (12,err=100)
+      call replacefile(tmp,name,ierr)
+      if(ierr.eq.0) return
 c     error condition:
- 100  write(0,*) 'checkpt: error while writing restartrad.sph: '//
-     $     'the one written before, if any, is still there'
+ 100  write(0,*) 'error while writing ',trim(name),
+     $     ': the one written before, if any, is still there'
       call mpi_abort(mpi_comm_world,1,ierr)
       end
 ********************************************************************
@@ -977,9 +988,7 @@ c     cost of the two formats is what one wants to compare.
          if(nhdf5.ne.2) then
             write (69,*) 'duout: writing file ',outfn,'at t=',t
             twall=mpi_wtime()
-            open(12,file=outfn,form='unformatted')
-            call dump(12)
-            close (12)
+            call wholedump(outfn)
             twall=mpi_wtime()-twall
             write (69,'(a,a,a,f10.6,a)') ' duout: wall time writing ',
      $           trim(outfn),' (native): ',twall,' s'
