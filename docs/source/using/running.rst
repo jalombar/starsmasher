@@ -309,6 +309,14 @@ time than shared steps.  They may need ``cn5`` and ``cn6`` tightened together
 (say, ``cn5=cn6=0.0025`` rather than ``0.01``) to conserve energy as well as the
 shared-step run.
 
+A black hole that swallows gas (``reat>0``) works with block steps too.  When
+a substep leaves a particle inside ``reat``, the particles are all taken at
+that time and the gas inside is removed, its mass, momentum and force going to
+the black hole.  Every other particle goes on with its own step and feels the
+new mass of the black hole from the end of that step, not at once as with
+shared steps.  The energies of the swallowed gas go to ``energy*.sph`` as with
+shared steps.
+
 ``nblockfull`` and ``dtforce`` exist for testing only.  ``nblockfull=1``
 recomputes every particle's smoothing length and hydrodynamics at every
 substep, and ``dtforce`` replaces the shared timestep with a fixed value.
