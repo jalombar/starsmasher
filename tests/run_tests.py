@@ -731,6 +731,25 @@ def t_restart_nintvar(ctx):
             worst = max(worst, close(row[3], near[3], 1e-3, 'U at t=%g, %s' % (row[0], what)))
     return 'four restarts follow the uninterrupted runs, U to %.1e' % worst
 
+def t_jump_time(ctx):
+    """After a jump t is again half a step ahead of the positions.
+
+    energy0.sph labels each row with the time of the positions.  The row
+    jumpahead's restart of the leapfrog writes repeats the time of the row
+    before it, and the next row must come one time step later, not one and a
+    half."""
+    _, _, _, rows = jump_run(ctx)
+    t = [r[0] for r in rows]
+    k = [i for i in range(1, len(t) - 2) if abs(t[i] - t[i - 1]) < 1e-6]
+    if len(k) != 1:
+        raise Fail('expected one repeated time in energy0.sph, at the jump; found %d' % len(k))
+    k = k[0]
+    first, second = t[k + 1] - t[k], t[k + 2] - t[k + 1]
+    if not 0.8 < first / second < 1.2:
+        raise Fail('the first step after the jump advances t by %.6g, the next by %.6g'
+                   % (first, second))
+    return 'steps after the jump advance t by %.6g and %.6g' % (first, second)
+
 def t_restart_binary(ctx):
     """A restart finds the two stars of a corotating binary of equal masses.
 
@@ -1335,6 +1354,7 @@ TESTS = {
     'restart_relax':    t_restart_relax,
     'restart_jump':     t_restart_jump,
     'restart_nintvar':  t_restart_nintvar,
+    'jump_time':        t_jump_time,
     'restart_binary':   t_restart_binary,
     'gpu_hilo':         t_gpu_hilo,
     'gpu_tree':         t_gpu_tree,

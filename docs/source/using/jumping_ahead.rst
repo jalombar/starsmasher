@@ -533,8 +533,8 @@ is what Antonini et al. justify with the thermal timescale argument.
 
 .. warning::
 
-   **The simulation clock does not advance.**  ``jumpahead`` changes ``t`` by
-   about one timestep and no more.  The orbital time that was skipped, which is
+   **The simulation clock does not advance.**  ``t`` goes on from the time of
+   the jump as if nothing had happened.  The orbital time that was skipped, which is
    most of a period, is simply not counted.  Every time in ``log*.sph``,
    ``energy*.sph``, ``ecc*.sph`` and the ``out*.sph`` headers after a jump is a
    time with the wide part of the orbit cut out of it.  If you need real elapsed
@@ -550,7 +550,8 @@ is what Antonini et al. justify with the thermal timescale argument.
    the log between ``***analyze system right before jump ahead:***`` and
    ``***done analyzing system right before jump ahead***``.  The matching pair
    after the jump is what you compare it against.  At the end, ``lfstart``
-   restarts the leapfrog.
+   restarts the leapfrog, which leaves ``t`` half a step ahead of the positions
+   again.
 
 .. dropdown:: Rotating the new orbit into place
 

@@ -67,6 +67,8 @@ something changed.  These tell you whether the answer is right.
    * - ``restart_nintvar``
      - With ``nintvar=12``, restarts from dumps written before and after the switch
        to ``u``, also in the step of the switch, convert it once in all.
+   * - ``jump_time``
+     - After a jump ahead ``t`` is again half a time step ahead of the positions.
    * - ``restart_binary``
      - A corotating binary of two equal stars, detached or in contact, is
        restarted with the particles of each star told apart as before and the
