@@ -30,7 +30,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `quiet` | A relaxed star stays put: kinetic energy stays negligible. |
 | `start_kernel` | A run that starts from files made with another smoothing kernel warns and names it; with the right one it says nothing. |
 | `held_pair` | The particles of a held pair of two equal stars (`nrelax=2`) keep their velocities from one step to the next, in the three directions. |
-| `binary_single` | `iname='bps'` starts the binary and the third star with the velocities asked for (tilted orbit, moving centres of mass), and a restart of a `hyp` run keeps its velocities: no rigid rotation is left over from the `omega2` of a start file. |
+| `binary_single` | `iname='bps'` starts the binary and the third star with the velocities asked for (tilted orbit, moving centres of mass; two stars made from the same model, in the xy plane, in both directions), and a restart of a `hyp` run keeps its velocities: no rigid rotation is left over from the `omega2` of a start file. |
 | `ranks` | The answer does not depend on how many MPI ranks are used. |
 | `thread_warning` | A run with more OpenMP threads than CPUs says so, on the standard error and in `log0.sph`, and gives the same energies. Skipped unless the build has OpenMP. |
 | `relax_ranks` | A relaxation gives the same star on one rank and on several where it uses the density outside the forces: with a negative `trelax`, whose drag goes with the density, and for two equal stars held at one separation, whose particles are averaged in pairs. With the negative `trelax` it is also the same bytes on 1, 5 and 7 threads. |
