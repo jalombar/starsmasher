@@ -359,6 +359,56 @@ def t_restart_relax(ctx):
     return ('trelax=%.4g and treloff=%.4g kept by a restart at t=3 (T at t=7 %.2e, not stopped '
             '%.2e); no drag after a restart at t=9' % (want[0], want[1], T2, T1))
 
+def t_restart_binary(ctx):
+    """A restart finds the two stars of a corotating binary of equal masses.
+
+    One relaxed star is used twice to set up a detached binary and one whose stars overlap,
+    and each is restarted from a snapshot.  The dump does not hold the number of particles of
+    star 1, and with two equal masses nothing marks where star 2 begins.  The restart must
+    find the same number as the first run and hold the same separation.
+    """
+    d = ctx.dir('restart_binary_star')
+    p, _ = run(ctx.exe, d, np=ctx.np, **dict(POLY, n=2000, tf=2, dtout=1))
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the relaxation produced no snapshot to use as a start file\n'
+                   + p.stdout[-800:])
+    out = []
+    for tag, sep, how in (('detached', 0.8, 'particles at x<0'), ('contact', 0.3, 'half of the mass')):
+        s = dict(tf=0.1, dtout=0.05, nrelax=2, trelax=0, treloff='1.d30', sep0=sep, sepfinal=sep,
+                 ngravprocs=1, startfile1="'body_one.sph'", startfile2="'body_two.sph'")
+        d1 = ctx.dir('restart_binary_first_' + tag)
+        for name in ('body_one.sph', 'body_two.sph'):
+            shutil.copy(snaps[-1], os.path.join(d1, name))
+        p1, _ = run(ctx.exe, d1, np=ctx.np, init="'2cr'", **s)
+        m = re.search(r'\n\s*n1=\s*(\d+)', read_log(d1))
+        dump = os.path.join(d1, 'out0001.sph')
+        if not m or not os.path.exists(dump):
+            raise Fail('the binary was not set up\n'
+                       + '\n'.join(read_log(d1).splitlines()[-8:]) + p1.stdout[-600:])
+        n1 = int(m.group(1))
+        d2 = ctx.dir('restart_binary_resumed_' + tag)
+        shutil.copy(dump, os.path.join(d2, 'restartrad.sph'))
+        # a restart reads no start files, and sph.input must not name files that are not there
+        del s['startfile1'], s['startfile2']
+        p2, e2 = run(ctx.exe, d2, np=ctx.np, **s)
+        log = read_log(d2)
+        got = re.search(r'number of particles in star 1 is n1=\s*(\d+)', log)
+        held = re.search(r'sep0 & sepfinal set to\s*(\S+)', log)
+        if not got or not held:
+            raise Fail('the restart of the binary does not say n1 and the separation\n'
+                       + '\n'.join(log.splitlines()[-8:]) + (p2.stdout + p2.stderr)[-800:])
+        if int(got.group(1)) != n1:
+            raise Fail('the restart takes n1=%s, the first run had n1=%d' % (got.group(1), n1))
+        close(float(held.group(1)), sep, 1e-6, 'separation of the restart')
+        # the last column of energy0.sph is the separation
+        last = float(open(e2).read().split()[-1])
+        close(last, sep, 1e-6, 'separation at the end of the restart')
+        if how not in log:
+            raise Fail('%s: the restart did not tell the stars apart by "%s"' % (tag, how))
+        out.append('%s, separation %.7g' % (tag, last))
+    return 'the restart finds the %d particles of star 1 and holds the separation: %s' % (n1, '; '.join(out))
+
 def t_gpu_hilo(ctx):
     """GPU gravity with ngravhilo=1 (the default) and 0 agrees for one star.
 
@@ -810,6 +860,7 @@ TESTS = {
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
     'restart_relax':    t_restart_relax,
+    'restart_binary':   t_restart_binary,
     'gpu_hilo':         t_gpu_hilo,
     'gpu_tree':         t_gpu_tree,
     'gravity_auto':     t_gravity_auto,
