@@ -1245,6 +1245,16 @@ c     prepare for first leap-frog iteration
       include 'starsmasher.h'                                          
       integer i!,status(mpi_status_size)
 
+c     Only nrelax>=2 has a rotating frame.  Several initializers take omega2
+c     (bps also omeg) from the header of a start file.  Left set, it would
+c     make main.f, or a restart, "release" a binary that was never there and
+c     replace every velocity by a rigid rotation about z.  Cleared here,
+c     after the initializer has used it and before the first snapshot.
+      if(nrelax.le.1) then
+         omeg=0.d0
+         omega2=0.d0
+      endif
+
 c     omega_spin>0 gives counterclockwise spin:
       if(omega_spin.ne.0.d0 .and. nrelax.eq.1) then
          if(myrank.eq.0) write(69,*) 'omega_spin=',omega_spin
