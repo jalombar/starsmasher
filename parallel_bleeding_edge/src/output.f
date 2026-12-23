@@ -75,10 +75,21 @@ c     checkpoint before.
       character(len=*) name
       character(len=len(name)+4) tmp
       integer ierr
+      integer*8 nbytes,nwords
       tmp=name(1:index(name,'.sph')-1)//'.new'
       open(12,file=tmp,form='unformatted',err=100)
       call dump(12)
       close (12,err=100)
+c     On a full disk gfortran reports no error, neither when it writes
+c     nor when it closes the file: count the bytes.  The words of 4 bytes
+c     of dump, each record with its length before and after it (a
+c     compiler may use longer ones, never shorter): 41 in the header, 35
+c     for a particle (39 with cooling) and 1 at the end.
+      nwords=37
+      if(ncooling.ne.0) nwords=41
+      nwords=43+nwords*ntot+3
+      inquire(file=tmp,size=nbytes)
+      if(nbytes.lt.4*nwords) goto 100
       call replacefile(tmp,name,ierr)
       if(ierr.eq.0) return
 c     error condition:
