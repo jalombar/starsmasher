@@ -1454,7 +1454,7 @@ def t_gpu_integ(ctx):
     array the device holds is compared with the CPU's at every step, bit by bit, and the run stops at a difference), and with every 7th particle left to the CPU (SPHGPU_FLAGMOD) with the check and
     without the integration on the device; with 7 also with the pressure for the forces made by the CPU (SPHGPU_NOEOS), with the gravity started before the forces
     (SPHGPU_GRAVFIRST), with the construction of the tree never and always interrupted by the forces (SPHGPU_TREESPLIT=0, 1), with the forces not queued behind the smoothing lengths
-    (SPHGPU_NOAHEAD), with the step dt of the CPU (SPHGPU_NODTDEV) and with a wrong last bit in every 3rd dt that the device makes (SPHGPU_DTWRONG: what it did with it must be dropped), and all of these in a relaxation with the plain drag (nrelax=1).  The energies of every row and the bytes of every dump must be those of
+    (SPHGPU_NOAHEAD), with the step dt of the CPU (SPHGPU_NODTDEV) and with a wrong last bit in every 3rd dt that the device makes (SPHGPU_DTWRONG: what it did with it must be dropped) and with the path of the devices with slow and with fast double precision (SPHGPU_FASTDP), and all of these in a relaxation with the plain drag (nrelax=1).  The energies of every row and the bytes of every dump must be those of
     SPHGPU_NOINT=1, and log0.sph must say that the device went on and was collected.
     """
     out = []
@@ -1462,9 +1462,11 @@ def t_gpu_integ(ctx):
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24)
     paths = (('noeos', {'SPHGPU_NOEOS': '1'}), ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}), ('split0', {'SPHGPU_TREESPLIT': '0'}), ('split1', {'SPHGPU_TREESPLIT': '1'}),
-             ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}), ('dtwrong', {'SPHGPU_DTWRONG': '3', 'SPHGPU_INTCHECK': '1'}))
+             ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}), ('dtwrong', {'SPHGPU_DTWRONG': '3', 'SPHGPU_INTCHECK': '1'}),
+             ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}))
     cases = (('g7', dict(ngpusph=7), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'})) + paths +
                                       (('fm7check', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_INTCHECK': '1'}), ('fm7off', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_NOINT': '1'}),
+                                       ('fm7dp0', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_FASTDP': '0'}), ('fm7dp1', {'SPHGPU_FLAGMOD': '7', 'SPHGPU_FASTDP': '1'}),
                                        ('fm100', {'SPHGPU_FLAGMOD': '100'}), ('fm100check', {'SPHGPU_FLAGMOD': '100', 'SPHGPU_INTCHECK': '1'}), ('fm100off', {'SPHGPU_FLAGMOD': '100', 'SPHGPU_NOINT': '1'}))),
              ('g3', dict(ngpusph=3), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'}))),
              ('relax', dict(ngpusph=7, nrelax=1, trelax=1.0), (('off', {'SPHGPU_NOINT': '1'}), ('default', {}), ('check', {'SPHGPU_INTCHECK': '1'})) + paths))
@@ -1481,6 +1483,8 @@ def t_gpu_integ(ctx):
                 d = ctx.dir('gi_%s_%s' % (tag, mode))
                 p, e = run(ctx.exe, d, np=1, **dict(base, **extra))
                 names = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+                if p.returncode != 0 or 'less room than the ones of the entries' in p.stderr:
+                    raise Fail('%s, mode %s: the run stopped (code %d) or complained\n%s' % (tag, mode, p.returncode, (p.stdout + p.stderr)[-1500:]))
                 if not names:
                     raise Fail('ngpusph=%s, mode %s: no dump was written\n%s' % (extra['ngpusph'], mode, (p.stdout + p.stderr)[-800:]))
                 got = (energies(e), [(f, open(os.path.join(d, f), 'rb').read()) for f in names])
