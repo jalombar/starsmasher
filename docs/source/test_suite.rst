@@ -196,8 +196,9 @@ something changed.  These tell you whether the answer is right.
        and an error code, before any file is written; so do a step of zero and one that is lost
        in the last digit of the time.
    * - ``checkpoint``
-     - A checkpoint that cannot be written stops the run with an error and
-       leaves the ``restartrad.sph`` written before.
+     - A checkpoint or a snapshot that cannot be written stops the run with an
+       error: the ``restartrad.sph`` written before is left, and no half
+       ``out*.sph``.
    * - ``hdf5_dump``
      - With ``nhdf5=1`` the ``out*.h5`` snapshots hold exactly the numbers of
        the ``out*.sph`` ones, bit for bit, in every column and every entry of

@@ -1029,10 +1029,10 @@ def t_notfinite(ctx):
 
 
 def t_checkpoint(ctx):
-    """restartrad.sph is replaced only by a whole file: when a checkpoint cannot be written the run stops and the one before is still there.
+    """restartrad.sph and out*.sph are whole files: when a checkpoint cannot be written the run stops and the one before is still there.
 
     The checkpoint is written every 1000 steps.  The first run gets past the first of them.  The second goes on from it with something in the
-    way of the next one (a directory with the name of the file that is being written).
+    way of the next one (a directory with the name of the file that is being written).  The third has it in the way of its second snapshot.
     """
     d = ctx.dir('checkpoint')
     s = dict(POLY, n=300, dtout=1000, tf=60)
@@ -1040,8 +1040,8 @@ def t_checkpoint(ctx):
     ck, new = os.path.join(d, 'restartrad.sph'), os.path.join(d, 'restartrad.new')
     if p.returncode or not os.path.exists(ck):
         raise Fail('the first run ended with code %d and wrote %s checkpoint\n%s' % (p.returncode, 'a' if os.path.exists(ck) else 'no', p.stdout[-500:]))
-    if os.path.exists(new):
-        raise Fail('restartrad.new was left behind')
+    if glob.glob(os.path.join(d, '*.new')):
+        raise Fail('files *.new were left behind')
     t, parts = read_dump(ck)
     before = open(ck, 'rb').read()
     os.mkdir(new)
@@ -1051,7 +1051,14 @@ def t_checkpoint(ctx):
         raise Fail('the second run could not write its checkpoint and ended as if nothing had happened')
     if open(ck, 'rb').read() != before:
         raise Fail('the checkpoint of the first run is not there any more')
-    return 'checkpoint of %d particles at t=%.3g kept when the next could not be written (exit code %d)' % (len(parts), t, p.returncode)
+    code = p.returncode
+    d = ctx.dir('checkpoint_snapshot')
+    os.mkdir(os.path.join(d, 'out0001.new'))
+    p, _ = run(ctx.exe, d, np=ctx.np, **dict(s, dtout=1, tf=3))
+    left = sorted(os.path.basename(f) for f in glob.glob(os.path.join(d, 'out*.sph')))
+    if p.returncode == 0 or left != ['out0000.sph']:
+        raise Fail('a snapshot that cannot be written: exit code %d, snapshots %s\n%s' % (p.returncode, left, (p.stdout + p.stderr)[-500:]))
+    return 'checkpoint of %d particles at t=%.3g kept when the next could not be written (exit code %d); no half snapshot' % (len(parts), t, code)
 
 
 def t_startfiles(ctx):
