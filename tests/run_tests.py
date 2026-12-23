@@ -1708,7 +1708,8 @@ def t_gravity_every(ctx):
     the energy stays close to that of k=1, log0.sph counts the steps with a predicted gravity and gives the largest error measured, and the bytes are the same with 1 and 4 threads, with the step
     as the CPU makes it (SPHGPU_NOINT), with the check of the device against the CPU (SPHGPU_INTCHECK) and with the gravity started before the forces (SPHGPU_GRAVFIRST).  A smaller gravevtol finds
     the gravity more often.  A star at rest with little viscosity (alpha=0.1) keeps its energy to 5e-4 for 260 dynamical times: ngravevery=16 is made 2 with cn1=0.3, which log0.sph says, because with lines
-    followed for longer it gains energy all the time.  A run that starts from the checkpoint of step 1000 gives the last dump of the run that went on, block steps turn the option off and say so, and values outside 1..16 and a
+    followed for longer it gains energy all the time.  A run that starts from the checkpoint of step 1000 gives the last dump of the run that went on, a black hole that swallows gas (reat) keeps its energy and velocity,
+    block steps turn the option off and say so, and values outside 1..16 and a
     negative gravevtol are refused.
     """
     out = []
@@ -1778,6 +1779,24 @@ def t_gravity_every(ctx):
         if not same(f[-1][1], g[-1][1]):
             raise Fail('the last dump of the run that starts from the checkpoint of step 1000 differs from the one of the run that went on')
         out.append('k=3: the run started from the checkpoint of step 1000 gives the last dump of the run that went on')
+        # a black hole that swallows gas (reat): the forces made again after it are not the predicted ones, which are of the particles as they were
+        def eat(k):
+            d = ctx.dir('ge_eat%d' % k)
+            open(os.path.join(d, 'star.sph'), 'wb').write(f1[-1][1])
+            p, e = run(ctx.exe, d, np=1, **dict(base, init="'hyp'", startfile1="'star.sph'", mbh='1d0', e0='1d0', rp='0.2d0', sep0='0.6d0', reat='0.1d0', tf=0.5, dtout=0.1, ngravevery=k))
+            f = dumps(d)
+            if p.returncode != 0 or not f:
+                raise Fail('the run with a black hole stopped (k=%d)\n%s' % (k, (p.stdout + p.stderr)[-800:]))
+            etot = [float(x[4]) + sum(float(v) for v in x[7:10]) for x in (l.split() for l in open(e)) if len(x) == 10]      # (with what was swallowed)
+            tm, part = read_dump(os.path.join(d, f[-1][0]))
+            return len(part), part[-1][5:8], max(abs(v - etot[0]) for v in etot) / abs(etot[0]), d
+        n1, v1, r1, d = eat(1)
+        n4, v4, r4, d = eat(4)
+        npr = counts(d)[1]
+        dv = math.sqrt(sum((a - b) ** 2 for a, b in zip(v1, v4)) / sum(a * a for a in v1))
+        if npr == 0 or r4 > 1e-2 or dv > 1e-2:
+            raise Fail('a black hole that swallows gas, k=4: %d steps predicted, the energy moves by %.2e (%.2e with k=1), its velocity differs by %.2e' % (npr, r4, r1, dv))
+        out.append('with a black hole that swallows gas (%d particles left) the energy is kept to %.1e (%.1e with k=1) and its velocity agrees to %.1e' % (n4, r4, r1, dv))
         db, eb, fb = go('block1', nblock=1)
         dk, ek, fk = go('block4', nblock=1, ngravevery=4)
         if ek != eb or fk != fb or 'ngravevery>1 is not used' not in open(os.path.join(dk, 'log0.sph'), errors='replace').read():

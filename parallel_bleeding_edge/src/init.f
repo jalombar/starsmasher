@@ -1497,6 +1497,7 @@ c     The condition is the one main.f uses to decide whether a jump can happen.
 ************************************************************************
       subroutine lfstart
 c     prepare for first leap-frog iteration
+      use gravrate_mod, only: gr_forget
       include 'starsmasher.h'                                          
       integer i!,status(mpi_status_size)
 
@@ -1509,6 +1510,7 @@ c     omega_spin>0 gives counterclockwise spin:
          enddo
       endif
 
+      call gr_forget
       call gravquant   ! must call for inital set up
       call rho_and_h
       if(ngr.ne.0) call gravforce

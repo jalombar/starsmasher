@@ -148,8 +148,9 @@ something changed.  These tell you whether the answer is right.
        1e-3 and the bytes are the same with 4 threads, with ``SPHGPU_NOINT``, ``SPHGPU_INTCHECK``
        and ``SPHGPU_GRAVFIRST``; ``ngravevery = 16`` is made 2, and a star at rest then keeps its
        energy; a smaller ``gravevtol`` finds the gravity more often; a run that
-       starts from the checkpoint of step 1000 gives the last dump of the run that went on; block
-       steps turn the option off; 0, 17 and a negative ``gravevtol`` are refused.
+       starts from the checkpoint of step 1000 gives the last dump of the run that went on; with a
+       black hole that swallows gas (``reat``) the energy and the velocity of the black hole are those
+       of ``k = 1``; block steps turn the option off; 0, 17 and a negative ``gravevtol`` are refused.
    * - ``guard_ngravprocs``
      - Asking for more gravity processes than there are GPUs is clamped rather
        than fatal.

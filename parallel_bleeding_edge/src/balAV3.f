@@ -1,7 +1,7 @@
       subroutine uvdots
       use riemann_data
       use gpusph_mod
-      use gravrate_mod, only: gr_pred,gr_predict,gr_keep
+      use gravrate_mod, only: gr_pred,gr_instep,gr_predict,gr_keep
 c     evaluate right-hand sides of equations of motion:
 c=======================================================================
 c  balvdots creates arrays of the accelerations of each particle, using
@@ -329,7 +329,7 @@ c      write(6,'(a)')'hydrompi_complete'
       if(ngr.ne.0 .and. myrank.lt.ngravprocs)then
          if(myrank.eq.ngravprocs-1) call wall_time(time0)
 c     (ngravevery>1: in the steps between two calculations the gravity is predicted, gravrate.f90)
-         if(gr_pred) then
+         if(gr_pred .and. gr_instep) then
             if(nusegpus.eq.1) then
                call gr_predict(ntot,ngrav_lower,ngrav_upper,gx,gy,gz,grpot)
             else

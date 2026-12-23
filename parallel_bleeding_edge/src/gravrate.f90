@@ -19,7 +19,7 @@
       logical, save :: gr_pred=.false.          ! this step takes the predicted gravity
       integer, save :: gr_nev=0                 ! the number of the last calculation (the device keeps its own copy of the last two, by this number)
       real*8, save :: gr_a1=1.d0, gr_a2=0.d0    ! the predicted value is gr_a1*(last)+gr_a2*(the one before)
-      logical, save, private :: instep=.false.
+      logical, save :: gr_instep=.false.        ! between gr_begin and gr_end: the forces of a step are being made
       integer, save, private :: have=0, nsince=0, slot=1, nkept=0
       real*8, save, private :: t1=0.d0, t2=0.d0, t3=0.d0
       real*8, save, private :: far=huge(1.d0)                ! how far from the last value the line can be followed (gravevtol)
@@ -37,8 +37,8 @@
       logical, intent(in) :: dumped
       real*8 err,x,s
       gr_pred=.false.
-      instep=k.gt.1
-      if(.not.instep) return
+      gr_instep=k.gt.1
+      if(.not.gr_instep) return
       if(gr_new) then
          gr_new=.false.
          far=huge(1.d0)
@@ -63,9 +63,21 @@
       gr_a1=1.d0-gr_a2
       end subroutine gr_begin
 
+!     at the end of the forces of a step.  What calls uvdots outside the step (eatem after particles were swallowed, lfstart after a jump
+!     ahead) has just found the gravity of the particles as they are now, and the prediction is not for them: uvdots and gi_arm take it only
+!     while gr_instep is true.  gr_pred itself stays: gi_go, after the step, tells the device which gravity the step had
       subroutine gr_end
-      instep=.false.
+      gr_instep=.false.
       end subroutine gr_end
+
+!     the particles were moved by something else than a step (lfstart: at the start of a run and after a jump ahead): the values kept are not
+!     those of these positions, and the next steps find the gravity again
+      subroutine gr_forget
+      have=0
+      gr_new=.false.
+      gr_e2=0.d0
+      gr_g2=0.d0
+      end subroutine gr_forget
 
 !     the predicted gravity of the particles i1..i2
       subroutine gr_predict(n,i1,i2,gx,gy,gz,gp)
@@ -95,7 +107,7 @@
       integer i,s1,s2,b,nb
       real*8 a1,a2,e2,g2
       real*8, allocatable :: eb(:,:)
-      if(.not.instep) return
+      if(.not.gr_instep) return
       if(allocated(gh)) then
          if(size(gh,1).lt.n) deallocate(gh)
       endif
