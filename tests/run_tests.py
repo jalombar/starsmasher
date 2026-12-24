@@ -347,6 +347,53 @@ def t_relax_ranks(ctx):
             os.environ['OMP_NUM_THREADS'] = old
     return '%d ranks against one: %s; the same bytes on 1, 5 and 7 threads' % (np_, '; '.join(out))
 
+def t_col_file(ctx):
+    """The text files col*.sph of a relaxation hold the numbers of the snapshot, whatever the threads that write them.
+
+    A short relaxation writes col0000.sph with out0000.sph.  It must have a line of 16 numbers for each particle, in the order of the snapshot: the
+    radius, the density, the mass, the smoothing length, the position, the potential, u and the square of the velocity are those of the snapshot to
+    the seven digits of the format, g15.7, and each number fills its 15 characters as that format does.  The bytes are the same with 1, 3 and 8 threads (a build
+    without OpenMP has one thread, and the result says so).
+    """
+    exe = ctx.exe or ctx.cpu_exe
+    out, first = [], None
+    old = os.environ.get('OMP_NUM_THREADS')
+    try:
+        for th in (1, 3, 8):
+            os.environ['OMP_NUM_THREADS'] = str(th)
+            d = ctx.dir('col_%d' % th)
+            p, _ = run(exe, d, np=1, **dict(POLY, n=5000, tf='0.02d0', dtout='0.01d0'))
+            f = os.path.join(d, 'col0000.sph')
+            if p.returncode != 0 or not os.path.exists(f):
+                raise Fail('%d threads: no col0000.sph was written\n%s' % (th, (p.stdout + p.stderr)[-800:]))
+            b = open(f, 'rb').read()
+            if first is None:
+                first = b
+            if b != first:
+                raise Fail('with %d threads col0000.sph is not the one that 1 thread writes' % th)
+        q = read_dump(os.path.join(d, 'out0000.sph'), full=True)[1]
+        lines = first.decode().split('\n')
+        if len(lines) != len(q) + 1 or lines[-1] != '':
+            raise Fail('col0000.sph has %d lines for %d particles' % (len(lines) - 1, len(q)))
+        for i, (l, a) in enumerate(zip(lines, q)):
+            w = [l[k:k + 15] for k in range(0, 240, 15)]
+            if len(l) != 240 or not w[7].strip().isdigit():
+                raise Fail('line %d of col0000.sph is not 16 fields of 15 characters: %s' % (i + 1, l))
+            x, y, z, am, hp, rho, vx, vy, vz = a[:9]
+            for c, v in ((0, math.sqrt(x * x + y * y + z * z)), (2, rho), (5, am), (6, hp), (10, x), (11, y), (12, z), (13, a[14]), (14, a[12]), (15, vx * vx + vy * vy + vz * vz)):
+                # g15.7: four blanks after a number from 0.1 to 1e7, an exponent of four characters else
+                form = v == 0 or 0.1 <= abs(float('%.6e' % v)) < 1e7
+                if abs(float(w[c]) - v) > 5.1e-7 * abs(v) or w[c].endswith('    ') != form:
+                    raise Fail('line %d, column %d of col0000.sph is %r, the snapshot has %.9g' % (i + 1, c + 1, w[c], v))
+    finally:
+        if old is None:
+            os.environ.pop('OMP_NUM_THREADS', None)
+        else:
+            os.environ['OMP_NUM_THREADS'] = old
+    log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+    return ('col0000.sph: %d lines with the numbers of the snapshot, ' % len(q)
+            + ('one thread (the build has no OpenMP)' if 'OpenMP: not compiled in' in log else 'the same bytes with 1, 3 and 8 threads'))
+
 def tree2_extra():
     """True when STARSMASHER_TEST_EXTRA asks for ngravtree=2 or -1: the GPU build then runs the tree on the GPU
     (with -1, below ngravtreeauto, the direct sum) and the CPU build the tree on the CPUs (ngravtree=1), which
@@ -1822,6 +1869,7 @@ TESTS = {
     'held_pair':        t_held_pair,
     'ranks':            t_ranks,
     'relax_ranks':      t_relax_ranks,
+    'col_file':         t_col_file,
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
     'restart_relax':    t_restart_relax,

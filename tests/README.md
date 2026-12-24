@@ -31,6 +31,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `held_pair` | The particles of a held pair of two equal stars (`nrelax=2`) keep their velocities from one step to the next, in the three directions. |
 | `ranks` | The answer does not depend on how many MPI ranks are used. |
 | `relax_ranks` | A relaxation gives the same star on one rank and on several where it uses the density outside the forces: with a negative `trelax`, whose drag goes with the density, and for two equal stars held at one separation, whose particles are averaged in pairs. With the negative `trelax` it is also the same bytes on 1, 5 and 7 threads. |
+| `col_file` | The text files `col*.sph` of a relaxation have a line of 16 numbers for each particle, those of the snapshot in the format `g15.7`, and the same bytes with 1, 3 and 8 threads (in a build with `OPENMP=1`: without it there is one thread). |
 | `cpu_gpu` | The CPU and GPU builds agree. |
 | `block_cpu_gpu` | With block timesteps, where gravity is computed on the active particles only, the CPU and GPU builds agree. |
 | `restart_relax` | A relaxation with `trelax=0` and `treloff=0` that is restarted keeps its drag schedule before `treloff`, and stays without drag after it. |
