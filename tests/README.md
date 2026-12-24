@@ -34,6 +34,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `ranks` | The answer does not depend on how many MPI ranks are used. |
 | `thread_warning` | A run with more OpenMP threads than CPUs says so, on the standard error and in `log0.sph`, and gives the same energies. Skipped unless the build has OpenMP. |
 | `relax_ranks` | A relaxation gives the same star on one rank and on several where it uses the density outside the forces: with a negative `trelax`, whose drag goes with the density, and for two equal stars held at one separation, whose particles are averaged in pairs. With the negative `trelax` it is also the same bytes on 1, 5 and 7 threads. |
+| `col_file` | The text files `col*.sph` of a relaxation have a line of 16 numbers for each particle, those of the snapshot in the format `g15.7`, and the same bytes with 1, 3 and 8 threads (in a build with `OPENMP=1`: without it there is one thread). |
 | `cpu_gpu` | The CPU and GPU builds agree. |
 | `restart_jump` | A restart does not repeat a jump ahead that was made, makes one still to come, and leaves `tjumpahead` at its default otherwise. |
 | `restart_nintvar` | With `nintvar=12`, restarts from dumps written before and after the switch to `u`, also in the step of the switch, convert it once in all. |

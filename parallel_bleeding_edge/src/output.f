@@ -1026,7 +1026,6 @@ c     write binary dump file containing complete current results
       include 'mpif.h' 
       character*16 outfn,h5fn
       double precision twall
-      real*8 rhocgs,ucgs,temperature,rtemp
       integer i
       character*3 iname
       common /inittcom/ iname
@@ -1169,8 +1168,53 @@ c     so the partial sums must be added, not gathered slice by slice
          if(myrank.eq.0) then
             write(outfn,102) nout
  102        format('col',i4.4,'.sph')
-            open(13,file=outfn,status='unknown')
-            do i=1,n
+            call dumpcol(outfn)
+         endif
+      endif
+
+c     changetf is where rjump is tested, so it runs whenever jumping is on.  It
+c     may only change tf, though, when the user asked for that with a negative
+c     tf; otherwise the tf from sph.input stands.
+      if(autotf .or. autojump) then
+         tfsave=tf
+         if(myrank.eq.0)
+     $        write(69,*)'*************calling changetf***************',t
+         call changetf
+         if(myrank.eq.0)
+     $        write(69,*)'*************done w/ changetf***************',t
+         if(.not.autotf) tf=tfsave
+c     the end changetf sets once a jump-ahead run's star is destroyed holds
+c     even when tf is otherwise the user's
+         tf=min(tf,tfcap)
+      endif
+      
+      return
+      end
+********************************************************************
+      subroutine dumpcol(name)
+c     writes the text file col*.sph of a relaxation: a line of 16 numbers
+c     for each particle.  To turn them into text takes longer than hundreds
+c     of steps on a GPU (a second for 200000 particles), so all the threads
+c     do it, and the file takes the lines in blocks, in their order: its
+c     bytes are those of a formatted write for each particle.
+      include 'starsmasher.h'
+      character(len=*) name
+c     the lines that a thread makes with one write, and those of a block
+      integer, parameter :: nl=32,nb=2048*nl
+      character(len=240) line(nl)
+      character(len=241), allocatable :: buf(:)
+      real*8 r(15,nl),rhocgs,ucgs,temperature
+      integer i,i0,i1,k,l,m
+      allocate(buf(min(nb,n)))
+      open(13,file=name,form='unformatted',access='stream',
+     $     status='replace')
+      do i0=0,n-1,nb
+         i1=min(nb,n-i0)
+!$omp parallel do schedule(static) private(i,k,l,m,line,r,rhocgs,ucgs,temperature)
+         do l=0,i1-1,nl
+            m=min(nl,i1-l)
+            do k=1,m
+               i=i0+l+k
                rhocgs=rho(i)*munit/runit**3.d0
                if(nintvar.eq.1) then
                   ucgs=u(i)*rho(i)**(gam-1.d0)/(gam-1.d0)
@@ -1193,34 +1237,34 @@ c     the temperature came out of the ln A inversion just above
                else
                   temperature=ucgs/(1.5d0*boltz)*meanmolecular(i)
                endif
-               rtemp = (x(i)**2+y(i)**2+z(i)**2)**0.5d0
-               write(13,'(16g15.7)')rtemp,por2(i)*rho(i)**2,rho(i),
-     $              temperature,meanmolecular(i),am(i),hp(i),nn(i),
-     $              (gx(i)*x(i)+gy(i)*y(i)+gz(i)*z(i))/rtemp,
-     $              ((vxdot(i)-gx(i))*x(i)+(vydot(i)-gy(i))*y(i)+
-     $              (vzdot(i)-gz(i))*z(i))/rtemp,x(i),y(i),z(i),grpot(i),
-     $              u(i),vx(i)**2+vy(i)**2+vz(i)**2
+               r(1,k)=(x(i)**2+y(i)**2+z(i)**2)**0.5d0
+               r(2,k)=por2(i)*rho(i)**2
+               r(3,k)=rho(i)
+               r(4,k)=temperature
+               r(5,k)=meanmolecular(i)
+               r(6,k)=am(i)
+               r(7,k)=hp(i)
+               r(8,k)=(gx(i)*x(i)+gy(i)*y(i)+gz(i)*z(i))/r(1,k)
+               r(9,k)=((vxdot(i)-gx(i))*x(i)+(vydot(i)-gy(i))*y(i)+
+     $              (vzdot(i)-gz(i))*z(i))/r(1,k)
+               r(10,k)=x(i)
+               r(11,k)=y(i)
+               r(12,k)=z(i)
+               r(13,k)=grpot(i)
+               r(14,k)=u(i)
+               r(15,k)=vx(i)**2+vy(i)**2+vz(i)**2
             enddo
-            close(13)
-         endif
-      endif
-
-c     changetf is where rjump is tested, so it runs whenever jumping is on.  It
-c     may only change tf, though, when the user asked for that with a negative
-c     tf; otherwise the tf from sph.input stands.
-      if(autotf .or. autojump) then
-         tfsave=tf
-         if(myrank.eq.0)
-     $        write(69,*)'*************calling changetf***************',t
-         call changetf
-         if(myrank.eq.0)
-     $        write(69,*)'*************done w/ changetf***************',t
-         if(.not.autotf) tf=tfsave
-c     the end changetf sets once a jump-ahead run's star is destroyed holds
-c     even when tf is otherwise the user's
-         tf=min(tf,tfcap)
-      endif
-      
+            write(line(1:m),'(16g15.7)') (r(1:7,k),nn(i0+l+k),
+     $           r(8:15,k),k=1,m)
+            do k=1,m
+               buf(l+k)=line(k)//char(10)
+            enddo
+         enddo
+!$omp end parallel do
+         write(13) buf(1:i1)
+      enddo
+      close(13)
+      deallocate(buf)
       return
       end
 ********************************************************************

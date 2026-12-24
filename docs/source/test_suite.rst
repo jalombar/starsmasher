@@ -54,6 +54,11 @@ something changed.  These tell you whether the answer is right.
        goes with the density, and for two equal stars held at one separation,
        whose particles are averaged in pairs.  With the negative ``trelax`` it
        is also the same bytes on 1, 5 and 7 threads.
+   * - ``col_file``
+     - The text files ``col*.sph`` of a relaxation have a line of 16 numbers for
+       each particle, those of the snapshot in the format ``g15.7``, and the same
+       bytes with 1, 3 and 8 threads (in a build with ``OPENMP=1``: without it
+       there is one thread).
    * - ``cpu_gpu``
      - The CPU and GPU builds agree.
    * - ``block_cpu_gpu``
