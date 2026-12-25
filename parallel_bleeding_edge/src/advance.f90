@@ -481,6 +481,7 @@
       integer listtop,listfail,failfirst,failneed,nthr,it
 !     the groups a thread takes at a time (hgroup.f90): the groups of the rank over 16 times the threads, at most hg_chunk
       integer hgch
+      real*8 hfail
 !     The lists in the order of the particles (hg_listord): particle k of the own range has room for lcap(k) entries at
 !     lbase(k), found from the length of its list in the previous call; a list that does not fit goes in a block of the thread.
       logical listord
@@ -700,6 +701,7 @@
       enddo
 !     a neighbour list that does not fit in list(): stop with the message
       if(listfail.ne.0) then
+         if(failneed.lt.0) call no_smoothing_length(listfail,hfail)
          first(listfail)=failfirst
          nn(listfail)=failneed
          call check_neighbor_capacity(listfail)
@@ -768,9 +770,10 @@
       subroutine solve_particle(iw,s)
       integer iw
       type(hscratch) :: s
-      integer i,j,in,jn,cnt,itab
+      integer i,j,in,jn,cnt,itab,ndrift,nrec
+      logical far
       integer, parameter :: maxit=50
-      real*8 xq,fq,r2,dist2,hpguess,xacc,dxmax,xl,xh,xtmp,dx,fl,fh,ff,df,ezrtsafe
+      real*8 xq,fq,r2,dist2,h0,hfar,hpguess,xacc,dxmax,xl,xh,xtmp,dx,fl,fh,ff,df,ezrtsafe
       real*8 hlowco,hbhco,facco,chico,facfl
          if(iw.lt.0) then
 !     the particle itself, not its number in the work of the rank (the particles of a group)
@@ -809,11 +812,18 @@
             ! eq. (A1) when it was written without the floor, and inverting
             ! the floor can give a guess far too small to drift from)
             if(hdynco(i).gt.0.d0) hp(i)=hdynco(i)
-         else
+         else if(hp(i).gt.hfloor) then
             hp(i)=hp(i) - hfloor
+!        (else h was not made with this floor, as in a start file that was
+!        written without one: it is a good guess as it is, and what is left
+!        of it above the floor would be none)
          endif
 
+         h0=hp(i)
          xacc=2.d-6*hp(i)
+!        The tolerance is made from the guess.  It is that of h itself where h
+!        is less than a tenth of the guess, or the search is a long one.
+         hfar=5.d4*xacc
          hpguess=max(hp(i)*(1.d0+divv(i)*dt/3.d0),xacc)
          dxmax=min(max(dxfrac*hp(i),abs(hp(i)*divv(i)*dt)),0.5d0*hpguess)
 
@@ -823,6 +833,9 @@
 
          xl=hpguess
          dxmax=abs(dxmax)
+         ndrift=0
+         nrec=0
+         far=.false.
 
          hp(i)=xl
 
@@ -842,6 +855,7 @@
          dx=sign(min(min(abs(dx),dxmax),abs(0.5d0*xl)),dx)
 
 10       xh=xl-dx
+         if(xh.lt.hfar) far=.true.
 
          hp(i)=xh
 
@@ -849,6 +863,7 @@
          call bfun(i,r2,fh,df,s)
          dx=fh/df
          
+         if(far) xacc=2.d-6*xh
          if(abs(dx).lt.xacc) then
             ezrtsafe=xh-dx
             goto 60908
@@ -863,6 +878,21 @@
          
          if(fl*fh.gt.0.d0) then
             dx=sign(dx,fh)
+!        dxmax is made from the guess, so a step down from an h that is by
+!        now much smaller can arrive at 0 or pass it, and the solve would
+!        never end: such a step goes half of the way.
+            if(dx.ge.xh) dx=0.5d0*xh
+!        A guess very far from the root: the steps grow.  Once they have
+!        doubled 1100 times there is no root.
+            ndrift=ndrift+1
+            if(ndrift.gt.4000) then
+               if(ndrift.gt.5100) then
+                  call no_root(i,h0)
+                  return
+               endif
+               dxmax=2.d0*dxmax
+               far=.true.
+            endif
             xl=xh
             goto 10 ! root is not yet bracketed, drift a little more
          endif
@@ -887,6 +917,7 @@
                ezrtsafe=xl+dx
             endif
             
+            if(far) xacc=2.d-6*ezrtsafe
             if(abs(dx).lt.xacc) goto 60908
             hp(i)=ezrtsafe
 
@@ -909,6 +940,12 @@
               'warning: ezrtsafe exceeded maximum iterations...recovering',&
               i,ezrtsafe,ff,df,dx
          
+!        (each time the bracket is halved at least: it closes long before this, unless the function is not a number)
+         nrec=nrec+1
+         if(nrec.gt.200) then
+            call no_root(i,h0)
+            return
+         endif
          dx=0.5d0*(xh-xl)
          ezrtsafe=xl+dx
          goto 12
@@ -1117,6 +1154,23 @@
       first(i)=ibase
       if(listord) s%lpos=ibase+need
       end subroutine reserve_list
+
+!     Particle i has no smoothing length: its search, from h0, has nowhere left to go.  As when a list does not fit, the
+!     other threads stop solving, and no_smoothing_length reports it from the master thread after the region
+      subroutine no_root(i,h0)
+      integer i
+      real*8 h0
+!$omp critical (rhh_listfail)
+      if(listfail.eq.0) then
+!$omp atomic write
+         listfail=i
+         failneed=-1
+         hfail=h0
+      endif
+!$omp end critical (rhh_listfail)
+      nn(i)=0
+      first(i)=0
+      end subroutine no_root
 
 !     The places of the lists in the order of the particles: room for the length of the last list of each particle plus a
 !     quarter and 8 entries.  The sum over the particles is found in blocks, so the places do not depend on the number of
@@ -1375,6 +1429,7 @@
          call hg_cands(tree2,c,rg*rg,n,x,y,z,am,u,s%g)
       endif
       do k=k0,k1
+         if(listfailed()) exit
          i=gord(k)
          cov=(rg-rhoi(k-k0+1))*(1.d0-1.d-9)
          s%g%gcov2=cov*cov
@@ -1991,6 +2046,28 @@
       end
 
 
+!***********************************************************************
+      subroutine no_smoothing_length(i,h0)
+!     The search of the smoothing length of particle i, from h0, has not found it.
+!     It is where the gas particles within 2h, each with a weight of 1 at most, make
+!     nnopt.  Stop with an explanation instead of searching for ever.
+      include 'starsmasher.h'
+      include 'mpif.h'
+      integer i,k,iu,ngas,ierr
+      real*8 h0
+      ngas=count(u(1:n).ne.0.d0)
+      do k=1,2
+         iu=6
+         if(k.eq.2) iu=69
+         if(k.eq.2 .and. myrank.ne.0) exit
+         write(iu,'(a,i0,a,g13.5)')' StarSmasher: no smoothing length found for particle ',i,', starting from ',h0
+         write(iu,'(a,i0,a,i0,a)')'   There are ',ngas,' gas particles, and the search wants nnopt=',nnopt,' of them.'
+         write(iu,'(a)')'   It starts from the h of the start file, or of the step before, which must be a number above 0.'
+         call flush(iu)
+      enddo
+      call mpi_abort(mpi_comm_world,1,ierr)
+      stop
+      end
 !***********************************************************************
       subroutine check_neighbor_capacity(i)
 !     The neighbour lists of all local particles are packed end to end into
