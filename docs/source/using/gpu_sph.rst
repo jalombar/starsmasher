@@ -77,6 +77,11 @@ in the first step and with block time steps, but not with the Riemann solver
 (``nav = 4``) or with ``nintvar = 3``.  If CUDA reports an error, the run continues on
 the CPUs.
 
+It is best to use one MPI rank for each GPU, with several threads per rank.  A rank
+without a GPU does its part of the SPH on the CPUs, and the other ranks wait for it at
+every step.  When this happens, the code says so at the start of the run, both on the
+screen and in ``log0.sph``.
+
 With ``ngpusph = 1``, a direct sum for gravity on one GPU and ``ngravoverlap = 1``, the
 gravity and the smoothing lengths compete for the same GPU.  This combination can
 therefore be slower than ``ngpusph = 0`` when there are many particles.

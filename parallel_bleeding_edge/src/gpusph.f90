@@ -176,6 +176,7 @@
             if(ierr.eq.0) call gpu_sph_ftables(ntab,dwtab,dgtab,ierr)
             if(ierr.eq.0) then
                gs_state=1
+               call gpusph_ranks
             else
                gs_state=2
                gs_why=7
@@ -202,6 +203,25 @@
          why=9
       endif
       end subroutine gpusph_usable
+
+!     A warning, on the screen and in log0.sph, if some of the processes have no GPU: the CPUs do their part of the SPH and the others wait for it in every step
+      subroutine gpusph_ranks
+      include 'starsmasher.h'
+      integer nnode,nlocal,nwith,iu
+      if(myrank.ne.0 .or. nprocs.eq.1) return
+      nnode=(nprocs+ppn-1)/ppn
+      call gpu_sph_nlocal(ngpuperrank,ngravprocs,nlocal)
+      nwith=min(nprocs,nlocal*nnode)
+      if(nwith.ge.nprocs) return
+      do iu=0,69,69
+         write(iu,'(a,i0,a,i0,a)') ' StarSmasher: warning: ',nprocs-nwith,' of the ',nprocs,&
+              ' processes have no GPU of their own:'
+         write(iu,'(a)') '    the CPUs do their part of the SPH, and in every step the GPU waits for them.'
+         write(iu,'(a)') '    The run can be many times faster with one process for each GPU, and threads:'
+         write(iu,'(a,i0,a)') '    OMP_NUM_THREADS=8 mpirun -np ',nwith,' --bind-to none'
+      enddo
+      call flush(69)
+      end subroutine gpusph_ranks
 
 !     The GPU found a problem it cannot get over: the CPU does the SPH from here on
       subroutine gpusph_fail(why)

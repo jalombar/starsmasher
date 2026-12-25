@@ -3388,6 +3388,16 @@ extern "C"
   // number of devices of this process
   void gpu_sph_ndev_(int *nd) { *nd = (int)g_dev.size(); }
 
+  // The processes of a node that get devices of their own by the rule of gpu_sph_setup_
+  void gpu_sph_nlocal_(int *ngpuperrank, int *ngravprocs, int *nlocal)
+  {
+    int ndevice = 0;
+    if (cudaGetDeviceCount(&ndevice) != cudaSuccess) { cudaGetLastError(); ndevice = 0; }
+    int nd = *ngpuperrank;
+    if (nd <= 0) nd = std::max(1, ndevice / std::max(1, *ngravprocs));
+    *nlocal = ndevice / nd;
+  }
+
   // What the forces will need and the CPU knows already, sent while the device solves the smoothing lengths: the velocities of the n particles (and u, which the device holds), packed
   // with the positions the devices hold into the arrays the pair kernels read.  Called from the work of gpu_sph_rhoh_ (one device, the lists kept on it); does nothing in any other
   // case.  The forces use it if the arrays of the CPU still hold these velocities and u (see FEarly); a call that cannot send leaves nothing changed that the forces read.
