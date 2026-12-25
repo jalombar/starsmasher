@@ -206,6 +206,12 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
+      subroutine gpu_sph_nlocal(ngpuperrank,ngravprocs,nlocal)
+      integer ngpuperrank,ngravprocs,nlocal
+      nlocal=0
+      return
+      end
+
       subroutine gpu_sph_ndev(nd)
       integer nd
       nd=0

@@ -1078,7 +1078,7 @@ def t_gpu_ranks(ctx):
     (ngpusphcheck=2) adds the sums of all the ranks with collective calls, which such a rank used to skip.  CUDA_VISIBLE_DEVICES=0 shows one GPU only, so
     with 2 or 3 ranks one or two of them have none, on any node.  An unrelaxed polytrope is run with ngpusph=3 and ngpusphcheck=2 and 3 (and with
     ngpusph=1): it must finish within 5 minutes, write the lines of the comparison and give the energies of ngpusph=1 to 1e-9 (the check goes on with the
-    forces of the CPUs).  The CPU build has no GPUs and is not run.
+    forces of the CPUs).  The run must say, on the screen and in log0.sph, how many processes have no GPU, and one process must not.  The CPU build has no GPUs and is not run.
     """
     if not ctx.exe:
         return 'no GPU executable'
@@ -1095,6 +1095,9 @@ def t_gpu_ranks(ctx):
                 except subprocess.TimeoutExpired:
                     raise Fail('np=%d, ngpusph mode %s: no end after 5 minutes (a rank waits for the others)' % (np_, mode))
                 res[mode] = energies(e)
+                said = '%d of the %d processes have no GPU of their own' % (np_ - 1, np_)
+                if said not in p.stderr or said not in open(os.path.join(d, 'log0.sph'), errors='replace').read():
+                    raise Fail('np=%d, ngpusph mode %s: no warning that %s' % (np_, mode, said))
                 if mode != '1':
                     log = open(os.path.join(d, 'log0.sph')).read()
                     lines = [l for l in log.splitlines() if 'ngpusphcheck forces:' in l]
@@ -1111,6 +1114,10 @@ def t_gpu_ranks(ctx):
                     for k, name in ((1, 'W'), (3, 'U'), (4, 'Etot')):
                         close(r3[k], r1[k], 1e-9, '%s, np=%d, ngpusph mode %s against 1' % (name, np_, mode))
             out.append('np=%d: %d rows' % (np_, len(res['1'])))
+        d = ctx.dir('gk_one')
+        p, e = run(ctx.exe, d, np=1, timeout=300, **dict(POLY, nrelax=0, nblock=0, tf=0.05, dtout=1, ngpusph=7))
+        if 'have no GPU of their own' in p.stderr + open(os.path.join(d, 'log0.sph'), errors='replace').read():
+            raise Fail('one process: the warning for processes without a GPU')
     finally:
         if old is None:
             os.environ.pop('CUDA_VISIBLE_DEVICES', None)
