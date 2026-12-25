@@ -434,10 +434,10 @@ def t_restart_relax(ctx):
 def t_restart_binary(ctx):
     """A restart finds the two stars of a corotating binary of equal masses.
 
-    One relaxed star is used twice to set up a detached binary and one whose stars overlap,
+    One relaxed star is used twice to set up two detached binaries and one whose stars overlap,
     and each is restarted from a snapshot.  The dump does not hold the number of particles of
     star 1, and with two equal masses nothing marks where star 2 begins.  The restart must
-    find the same number as the first run and hold the same separation.
+    find the same number as the first run and hold the same separation, and go on with the same bits.
     """
     d = ctx.dir('restart_binary_star')
     p, _ = run(ctx.exe, d, np=ctx.np, **dict(POLY, n=2000, tf=2, dtout=1))
@@ -446,8 +446,9 @@ def t_restart_binary(ctx):
         raise Fail('the relaxation produced no snapshot to use as a start file\n'
                    + p.stdout[-800:])
     out = []
-    for tag, sep, how in (('detached', 0.8, 'particles at x<0'), ('contact', 0.3, 'half of the mass')):
-        s = dict(tf=0.1, dtout=0.05, nrelax=2, trelax=0, treloff='1.d30', sep0=sep, sepfinal=sep,
+    # (separations that the centers of mass do not give back to the last digit)
+    for tag, sep, how in (('detached', 0.83, 'particles at x<0'), ('wide', 0.95, 'particles at x<0'), ('contact', 0.33, 'half of the mass')):
+        s = dict(tf=0.2, dtout=0.05, nrelax=2, trelax=0, treloff='1.d30', sep0=sep, sepfinal=sep,
                  ngravprocs=1, startfile1="'body_one.sph'", startfile2="'body_two.sph'")
         d1 = ctx.dir('restart_binary_first_' + tag)
         for name in ('body_one.sph', 'body_two.sph'):
@@ -478,6 +479,11 @@ def t_restart_binary(ctx):
         close(last, sep, 1e-6, 'separation at the end of the restart')
         if how not in log:
             raise Fail('%s: the restart did not tell the stars apart by "%s"' % (tag, how))
+        # (not the densities: on several ranks they hold a mean with those of the step before)
+        names = sorted(f for f in os.listdir(d1) if f.startswith('out') and f.endswith('.sph'))[2:]
+        a, b = [[[p[:5] + p[6:] for p in read_dump(os.path.join(q, f), full=True)[1]] if os.path.exists(os.path.join(q, f)) else None for f in names] for q in (d1, d2)]
+        if not names or a != b:
+            raise Fail('%s: the particles of the snapshots after the restart (%s) are not those of the first run' % (tag, ' '.join(names)))
         out.append('%s, separation %.7g' % (tag, last))
     return 'the restart finds the %d particles of star 1 and holds the separation: %s' % (n1, '; '.join(out))
 

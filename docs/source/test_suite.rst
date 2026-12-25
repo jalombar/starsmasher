@@ -54,7 +54,7 @@ something changed.  These tell you whether the answer is right.
    * - ``restart_binary``
      - A corotating binary of two equal stars, detached or in contact, is
        restarted with the particles of each star told apart as before and the
-       same separation.
+       same separation, and goes on with the bits of the first run.
    * - ``gpu_hilo``
      - GPU gravity with and without the float remainders of the positions
        (``ngravhilo``) agrees for a single star.

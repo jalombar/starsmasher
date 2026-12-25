@@ -367,7 +367,11 @@ c     use the following lines if want to restart a scanning run into a fixed
 c     separation run that relaxes until t=treloff before going
 c     dynamic:
 ccccccccccccccc               treloff=dble(nint(t))
-               sep0=dabs(xcm2-xcm1)
+c     (a binary held at one separation is there already but for the rounding
+c     of the two centers of mass: it keeps the number it had, or the run
+c     would not go on with the same bits)
+               if(abs(dabs(xcm2-xcm1)-sep0).gt.1.d-12*sep0)
+     $              sep0=dabs(xcm2-xcm1)
                sepfinal=sep0
                if(myrank.eq.0) write(69,*) 'sep0 & sepfinal set to',sep0
             endif
