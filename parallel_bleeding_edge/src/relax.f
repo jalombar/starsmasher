@@ -1,6 +1,7 @@
       subroutine relax
       include 'starsmasher.h'
-      integer i
+      include 'mpif.h'
+      integer i,ierr
       real*8 trelaxuse,trelaxmin,trelaxmax
       real*8 trelaxeff,amtotauto,r2maxauto
       logical autodone
@@ -124,6 +125,12 @@ c     would read trelax0auto before anything set it.
          trelaxuse=trelaxeff
          trelaxmin=1.d30
          trelaxmax=-1.d30
+c     a negative trelax is a time that goes with the density.  Each rank has
+c     found the densities of its own particles only, and the drag of all of
+c     them is found here by every rank
+         if(trelax.lt.0.d0 .and. nprocs.gt.1)
+     $        call mpi_allgatherv(mpi_in_place,0,mpi_datatype_null,rho,
+     $        recvcounts,displs,mpi_double_precision,mpi_comm_world,ierr)
 
 !$omp parallel do schedule(static) private(i) firstprivate(trelaxuse) reduction(min:trelaxmin) reduction(max:trelaxmax)
          do i=1,ntot

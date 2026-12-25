@@ -24,6 +24,11 @@ something changed.  These tell you whether the answer is right.
      - A relaxed star stays put: kinetic energy remains negligible.
    * - ``ranks``
      - The answer does not depend on how many MPI ranks are used.
+   * - ``relax_ranks``
+     - A relaxation gives the same star on one rank and on several where it uses
+       the density outside the forces: with a negative ``trelax``, whose drag
+       goes with the density, and for two equal stars held at one separation,
+       whose particles are averaged in pairs.
    * - ``cpu_gpu``
      - The CPU and GPU builds agree.
    * - ``block_cpu_gpu``
