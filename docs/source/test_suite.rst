@@ -17,7 +17,8 @@ something changed.  These tell you whether the answer is right.
      - Checks
    * - ``virial``
      - A relaxed :math:`n=1.5` polytrope satisfies
-       :math:`W = -\frac{3}{5-n}\frac{GM^2}{R}`, and :math:`U = -W/2`.
+       :math:`W = -\frac{3}{5-n}\frac{GM^2}{R}`, and :math:`U = -W/2`, also when
+       the entropy is the variable (``nintvar = 1``).
    * - ``energy``
      - Total energy is conserved through the run.
    * - ``quiet``

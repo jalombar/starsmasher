@@ -405,9 +405,19 @@ c     hp(i)=hp(i)*(rhoex/rhomax)**(1.d0/3.d0)
          if(myrank.eq.0) write(69,*)'will try to get correct u and w...'
 
          utottest=0.d0
-         do i=1,n
-            utottest=utottest+u(i)*am(i)
-         enddo
+         if(nintvar.eq.1) then
+c     u(i) holds the entropic variable a of p=a*rho^gam here, and the
+c     energy per unit of mass is a*rho^(gam-1)/(gam-1)
+            do i=1,n
+               ri=sqrt(x(i)**2+y(i)**2+z(i)**2)
+               rhoi=dble(rhopol(1+int(ri/radius*dble(nrgrid-1))))
+               utottest=utottest+am(i)*u(i)*rhoi**(gam-1.d0)/(gam-1.d0)
+            enddo
+         else
+            do i=1,n
+               utottest=utottest+u(i)*am(i)
+            enddo
+         endif
 
          utot2=1.5d0/(5.d0-npoly)*amass**2/radius
          if(myrank.eq.0) write (69,'(a,g11.4,a,g11.4,a)')

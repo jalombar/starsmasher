@@ -99,14 +99,24 @@ POLY = dict(n=10000, tf=10, dtout=1, nrelax=1, treloff=0,
             starmass='0.2d0', starradius='0.2d0', ngravprocs=1)
 
 def t_virial(ctx):
-    """A relaxed n=1.5 polytrope has W = -3/(5-n) GM^2/R and U = -W/2."""
+    """A relaxed n=1.5 polytrope has W = -3/(5-n) GM^2/R and U = -W/2.
+
+    With nintvar=1 the energy comes from the entropy of the particles and their density: it is -W/2 to 1.5e-3 with 10000 particles and to 5e-2 with those of
+    --quick (limit 8e-2), for this star and for one of another mass and radius.
+    """
     _, e = run(ctx.exe, ctx.dir('virial'), np=ctx.np, **POLY)
     t, W, T, U, Etot = energies(e)[0]
     M = R = 0.2
     expected_W = -3.0 / (5.0 - 1.5) * M * M / R
     close(W, expected_W, 1e-3, 'gravitational potential energy')
     close(U, -W / 2.0, 1e-3, 'internal energy (virial theorem)')
-    return 'W=%.6f (theory %.6f), U=%.6f (-W/2=%.6f)' % (W, expected_W, U, -W/2)
+    out = 'W=%.6f (theory %.6f), U=%.6f (-W/2=%.6f)' % (W, expected_W, U, -W/2)
+    for tag, kw in (('small', {}), ('large', dict(starmass='2d0', starradius='1.6d0'))):
+        _, e = run(ctx.exe, ctx.dir('virial_%s' % tag), np=ctx.np, **dict(POLY, nintvar=1, tf='1d-3', **kw))
+        t, W, T, U, Etot = energies(e)[0]
+        close(U, -W / 2.0, 8e-2, 'internal energy with nintvar=1 (virial theorem, the %s star)' % tag)
+        out += ', nintvar=1: U=%.6f (-W/2=%.6f)' % (U, -W/2)
+    return out
 
 def t_energy(ctx):
     """Total energy is conserved through the run."""
