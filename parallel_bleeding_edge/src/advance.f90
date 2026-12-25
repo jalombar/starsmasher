@@ -270,6 +270,8 @@
 !     called by advance
 !******************************************************************
       include 'starsmasher.h'
+      include 'mpif.h'
+      integer ierr
       real*8 xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
       real*8 vxcm1,vycm1,vzcm1,vxcm2,vycm2,vzcm2
       common/centersofmass/xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
@@ -336,6 +338,14 @@
 
       if(n1.eq.ntot/2 .and. am1.eq.am2) then
          print *,'force a precisely symmetric equal mass binary:'
+!     each rank has found rho and por2 of its own particles only, and the
+!     other particle of a pair is often one of another rank
+         if(nprocs.gt.1) then
+            call mpi_allgatherv(mpi_in_place,0,mpi_datatype_null,rho,&
+                 recvcounts,displs,mpi_double_precision,mpi_comm_world,ierr)
+            call mpi_allgatherv(mpi_in_place,0,mpi_datatype_null,por2,&
+                 recvcounts,displs,mpi_double_precision,mpi_comm_world,ierr)
+         endif
          do i=1,n1
             x(i)=0.5d0*(x(i)-x(i+n1))
             vx(i)=0.5d0*(vx(i)-vx(i+n1))

@@ -183,6 +183,40 @@ def t_ranks(ctx):
         close(b[i], a[i], 1e-6, '%s at np=%d vs np=1' % (name, ctx.np))
     return 'np=1 and np=%d agree on W, U and Etot to 1e-6' % ctx.np
 
+def t_relax_ranks(ctx):
+    """A relaxation gives the same star on one rank and on several, also where it uses the density outside the forces.
+
+    With a negative trelax the drag time of each particle is -trelax/sqrt(rho), and every rank finds the drag of all
+    the particles; and two equal stars that are held at one separation (nrelax=2) are averaged particle by particle,
+    the densities too.  But a rank finds only the densities of its own particles: those of the others were what
+    they had been long before, or a step before, and with a negative trelax the star collapsed.
+    """
+    np_, out = max(ctx.np, 2), []
+    def last(d):
+        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        if len(f) < 2:
+            raise Fail('no snapshots in %s\n%s' % (os.path.basename(d), '\n'.join(open(os.path.join(d, 'log0.sph'), errors='replace').read().splitlines()[-8:])))
+        return f[-1]
+    def compare(tag, files={}, init="'1es'", **kw):
+        r = []
+        for k in (1, np_):
+            d = ctx.dir('relax_ranks_%s_%d' % (tag, k))
+            for name, src in files.items():
+                shutil.copy(src, os.path.join(d, name))
+            _, e = run(ctx.exe, d, np=k, init=init, **kw)
+            r.append((energies(e)[-1], read_dump(last(d), full=True)[1]))
+        off = max(abs(p[5] / q[5] - 1) for p, q in zip(r[1][1], r[0][1]))
+        if off > 1e-4:
+            raise Fail('%s: a density on %d ranks differs by %.1e from the one on one rank (limit 1e-4)' % (tag, np_, off))
+        close(r[1][0][4], r[0][0][4], 1e-5, '%s: total energy on %d ranks' % (tag, np_))
+        out.append('%s: densities within %.1e' % (tag, off))
+    compare('drag', **dict(POLY, n=2000, tf=1, dtout='0.5d0', trelax='-1.d0', treloff='1.d30'))
+    d = ctx.dir('relax_ranks_star')
+    run(ctx.exe, d, np=np_, **dict(POLY, n=2000, tf=2, dtout=1))
+    compare('binary', {'body_one.sph': last(d), 'body_two.sph': last(d)}, "'2cr'", tf='0.1d0', dtout='0.05d0', nrelax=2, trelax='0.7d0', treloff='1.d30',
+            sep0='0.9d0', sepfinal='0.9d0', ngravprocs=1, startfile1="'body_one.sph'", startfile2="'body_two.sph'")
+    return '%d ranks against one: %s' % (np_, '; '.join(out))
+
 def tree2_extra():
     """True when STARSMASHER_TEST_EXTRA asks for ngravtree=2 or -1: the GPU build then runs the tree on the GPU
     (with -1, below ngravtreeauto, the direct sum) and the CPU build the tree on the CPUs (ngravtree=1), which
@@ -690,6 +724,7 @@ TESTS = {
     'quiet':            t_quiet,
     'held_pair':        t_held_pair,
     'ranks':            t_ranks,
+    'relax_ranks':      t_relax_ranks,
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
     'gpu_hilo':         t_gpu_hilo,
