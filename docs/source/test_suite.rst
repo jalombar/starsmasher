@@ -20,6 +20,14 @@ something changed.  These tell you whether the answer is right.
        :math:`W = -\frac{3}{5-n}\frac{GM^2}{R}`, and :math:`U = -W/2`.
    * - ``energy``
      - Total energy is conserved through the run.
+   * - ``h_search``
+     - The smoothing lengths are found from any guess: a star starts from a file
+       whose smoothing lengths are up to 1e5 times too large or 1e12 times too
+       small for some of the particles, or with a floor ``hfloor`` larger than
+       some or all of them.  The first step ends (it used to go on for ever), and
+       its smoothing lengths and densities are those of the right guesses to
+       1e-6.  From a smoothing length of 0 (without gravity), or with fewer
+       particles than ``nnopt``, the run stops and says why.
    * - ``quiet``
      - A relaxed star stays put: kinetic energy remains negligible.
    * - ``ranks``
