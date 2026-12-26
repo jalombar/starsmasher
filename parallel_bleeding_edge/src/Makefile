@@ -189,7 +189,8 @@ ifeq ($(GPU_BACKEND),metal)
 else ifeq ($(GPU_BACKEND),cuda)
   GRAVLIB = SPHgrav_lib2
   GPU_GRAV_OBJ = gpu_grav.o
-  GPU_LIBS = -lstdc++ -L$(GRAVLIB) -lSPHgrav -L$(CUDA_LIBDIR) -lcudart
+  # libstdc++ last: with --as-needed (the default of Ubuntu) a library that comes before what needs it is dropped
+  GPU_LIBS = -L$(GRAVLIB) -lSPHgrav -L$(CUDA_LIBDIR) -lcudart -lstdc++
 else ifeq ($(GPU_BACKEND),none)
   GRAVLIB =
   GPU_GRAV_OBJ =
