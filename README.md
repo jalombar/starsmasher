@@ -26,6 +26,25 @@ The AV scheme is described in Ponce et al. (2011).
 ## Installation
 [Installing StarSmasher](https://github.com/jalombar/starsmasher/blob/master/documentation/installation.md)
 
+## Fast collisions on a GPU
+The defaults of `sph.input` are the precise settings, not the fast ones.  With an NVIDIA GPU a collision of 200,000 particles takes 30 s instead of 15 minutes (NVIDIA L40S, 8 threads), with the energy conserved as well:
+
+1. build with OpenMP: `make -j 8 OPENMP=1` in `parallel_bleeding_edge/src`;
+2. add these lines to `sph.input`:
+   ```
+   ngravtree=2, nleafgrav=24, ngpusph=7,
+   nvpred=3, cn1=0.3d0, cn3=0.3d0,
+   ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
+   ngravevery=2, gravevtol=1.d-3,
+   ```
+3. start the run as one process, with the cores you can give it:
+   ```
+   OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close mpirun -np 1 --bind-to none ./parallel_bleeding_edge_gpu_sph
+   ```
+
+A complete example, from the build to the check of the energy, is in [example_input/collision_fast](example_input/collision_fast/Readme.md), with the settings for no GPU and for a precise run.
+What each setting does and how accurate the results are: [Settings for shorter runs](docs/source/using/faster_settings.rst).
+
 ## Tutorials
 [Star-star fly-by calculation](https://github.com/jalombar/starsmasher/blob/master/documentation/walkthroughs/star_star_flyby.md)
 You will also find some tutorials in the [example_imput](https://github.com/jalombar/starsmasher/tree/master/example_input) folder, for example how to create stars and use it to make collisions.

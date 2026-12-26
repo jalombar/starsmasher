@@ -4,6 +4,8 @@ Settings for shorter runs
 The defaults of ``sph.input`` are chosen for the precision and give the bits of the code before the options of this page existed.  The options are off unless they are written.  With them the
 results are other ones, within the error of the method, and the energy is conserved as well as the table below says.
 
+:doc:`../tutorials/a_fast_collision` goes through such a run step by step, from the build to the check of the energy, with the files to copy.  This page says what each setting does and what it is worth.
+
 On a GPU, with collisions and encounters of two or three stars, the setting to try first is::
 
    ngravtree=2, nleafgrav=24, ngpusph=7,          ! the gravity tree and the SPH on the GPU

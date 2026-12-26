@@ -1,0 +1,12 @@
+ &input
+ ! the encounter: the two stars start 15 solar radii apart, on a parabolic orbit whose pericentre is one solar radius
+ nrelax=0, sep0=15, rp=1, e0=1,
+ tf=30, dtout=1,
+
+ ! the fast settings for an NVIDIA GPU (see ../Readme.md)
+ ngravtree=2, nleafgrav=24, ngpusph=7,          ! the gravity tree and the SPH on the GPU
+ nvpred=3, cn1=0.3d0, cn3=0.3d0,                ! fewer steps
+ ngravorder=4, treeacc=0.60d0,                  ! a gravity tree of higher order with a larger angle
+ hnewton=3.d-4,                                 ! fewer evaluations of the smoothing lengths
+ ngravevery=2, gravevtol=1.d-3,                 ! the gravity predicted in every other step
+ &end

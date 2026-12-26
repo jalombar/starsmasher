@@ -152,5 +152,8 @@ together and the potential becomes less negative as material is thrown outward.
 Where to go next
 ----------------
 
+:doc:`a_fast_collision` says how to build, set and start a collision so that it runs
+as fast as the code can go on a GPU: this page uses the defaults, which do not.
+
 :doc:`relaxing_a_star` covers building progenitors from stellar-evolution
 profiles rather than polytropes, which is what most real work needs.

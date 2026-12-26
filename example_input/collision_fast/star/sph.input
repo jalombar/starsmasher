@@ -1,0 +1,12 @@
+ &input
+ ! a star of one solar mass and one solar radius (a polytrope) made of 100,000 particles, left to settle until t = 40
+ n=100000, starmass=1, starradius=1,
+ nrelax=1, tf=40, dtout=40,
+
+ ! the fast settings for an NVIDIA GPU (see ../Readme.md)
+ ngravtree=2, nleafgrav=24, ngpusph=7,          ! the gravity tree and the SPH on the GPU
+ nvpred=3, cn1=0.3d0, cn3=0.3d0,                ! fewer steps
+ ngravorder=4, treeacc=0.60d0,                  ! a gravity tree of higher order with a larger angle
+ hnewton=3.d-4,                                 ! fewer evaluations of the smoothing lengths
+ ngravevery=2, gravevtol=1.d-3,                 ! the gravity predicted in every other step
+ &end

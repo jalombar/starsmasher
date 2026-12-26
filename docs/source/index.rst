@@ -20,7 +20,9 @@ Work then falls into two stages, and the tutorials follow that order.  You relax
 a star into an SPH model, once per star, and then you collide the results.
 :doc:`tutorials/relaxing_a_polytrope` does the first with a polytrope,
 :doc:`tutorials/relaxing_a_star` with a stellar-evolution profile, and
-:doc:`tutorials/a_collision` does the second.
+:doc:`tutorials/a_collision` does the second.  With an NVIDIA GPU, go on to
+:doc:`tutorials/a_fast_collision`: the defaults are the precise settings, and that page
+has the fast ones.
 
 :doc:`reference/sph_input` lists every setting with its default and says which
 initialization scripts read it.  If you are looking for what a particular

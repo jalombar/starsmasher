@@ -1,5 +1,10 @@
 sph.input can be edited to add features for you stars, for example:
 
+# How to make a fast collision
+
+The defaults of sph.input are the precise settings. If you have an NVIDIA GPU, a few lines in sph.input make a collision many times faster, with the energy conserved as well.
+The folder [collision_fast](collision_fast/Readme.md) has everything ready: the commands to build the code, the two sph.input files, how to start the run (ONE process, not one for each core) and how to check it.
+
 # How to make a rotating star 
 
 

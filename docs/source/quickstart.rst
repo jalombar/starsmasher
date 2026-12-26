@@ -55,3 +55,6 @@ should be nearly constant and the kinetic energy in column 3 should be tiny.
 That is a relaxed star, which is the starting point for everything else.
 :doc:`tutorials/relaxing_a_polytrope` walks through the same run explaining what
 each number means and how to tell a good model from a bad one.
+
+The defaults are the precise settings, not the fast ones.  For the fast ones build with
+``make OPENMP=1`` and see :doc:`tutorials/a_fast_collision`.

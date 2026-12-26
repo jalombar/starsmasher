@@ -1,0 +1,7 @@
+# what a run leaves in these folders stays out of git
+*
+!*/
+!.gitignore
+!Readme.md
+!sph.init
+!sph.input
