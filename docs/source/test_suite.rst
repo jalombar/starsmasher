@@ -171,6 +171,13 @@ something changed.  These tell you whether the answer is right.
        those of the default by less than its tolerance (2e-6 of themselves), the energy moves as much, and
        the bytes are the same with 1 and 4 threads, on the CPUs and on the device; ``hnewton = 0`` gives the
        bytes of the default; values out of the range are refused.
+   * - ``steep_step``
+     - In a polytrope at rest one particle is made 200 times lighter and 3000 times hotter: it pushes its
+       neighbours to the edge of its kernel and swings in the hole.  With ``cnsteep = 0.6`` the energy holds
+       within 2e-2 with the three kernels, with ``cn1`` 0.3 and 0.4 and with ``nvpred`` 1 and 3; without it the
+       energy is lost with each kernel.  A star with no such particle keeps the bytes of a run without the option;
+       the bytes are the same with 1 and 3 threads.  With a GPU build the forces of the device hold the energy too,
+       in double precision and with the pairs in single precision, in as many steps.  Values that cannot be used are refused.
    * - ``point_mass``
      - With the tree (``ngravtree = 1`` and 2) the potential and the acceleration of a black
        hole at three radii from the centre of a star are the exact sums over the particles of the

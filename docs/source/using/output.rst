@@ -422,6 +422,69 @@ this is the file that says what the code thought it was doing at the time.
 
    Block steps (``nblock=1``) turn ``nvpred`` off.
 
+   **A hot particle in a hole (cnsteep).**  Where the outer layers of two stars
+   touch, a light particle of the smaller star can be heated by the viscosity to
+   many times the ``u`` of its neighbours, which are heavier (48 times in the
+   pair below).  It pushes them away until they are all near the edge of its
+   kernel.  Its density then changes much faster with its place and with its
+   smoothing length than in a smooth star, and it swings in the hole faster than
+   the usual step follows: ``cn1`` looks at the speed of sound and at ``h``, not
+   at that.  Beyond about one radian of the swing in a step the particle gains
+   energy at each step.  Its ``u`` grows without limit and the step
+   goes to zero: the run stops with "NaN or infinity", or goes on without getting
+   anywhere.  What was written before is good.
+
+   ``cnsteep`` limits that angle.  For each particle the code finds how steep its
+   density is, :math:`s=3+d\ln\rho_i/d\ln h_i` (3 in a smooth star, 12 to 13 in a
+   hole), and from it the frequency of the swing,
+
+   .. math::
+
+      w^2=\frac{(k+s)^2}{3}\left(\frac{k-1}{4k}-\frac{1}{2s}\right)
+
+   in units of the signal speed over ``h``, where k is 3, 8 and 6 for
+   ``nkernel`` 0, 1 and 2.  The limit ``cn1`` of that particle becomes the
+   smaller of ``cn1`` and ``cnsteep/w``.  A star of one kind of particles never
+   meets it, and its results have the same bits as without.
+
+   In trials with one light hot particle in a small star the energy holds with
+   ``cnsteep`` up to 0.8, for the three kernels, and is lost at 1.1; 0.6 is the
+   value to use.  The table is for a pair of stars of 999,864 and 400,038
+   particles (a star like the Sun and a red dwarf, ``nkernel=0``, ``nnopt=23``),
+   relaxed anew in three ways, A, B and C, to t=6, when the contact is over, and
+   as they came from an older relaxation, D, to t=15.2.  The settings are
+   ``nvpred=3``, ``cn1=0.3d0``, ``cn3=0.3d0``, ``ngravorder=4``,
+   ``treeacc=0.60d0``, ``hnewton=3.d-4`` and ``ngravevery=2``:
+
+   .. list-table::
+      :header-rows: 1
+
+      * - ``cnsteep``
+        - A
+        - B
+        - C
+        - D
+      * - 0
+        - 4096 steps, 6.6e-6
+        - energy lost by t=5.80
+        - energy lost by t=5.09
+        - energy lost by t=4.94
+      * - 0.6
+        - 4701 steps, 6.6e-6
+        - 5131 steps, 6.6e-6
+        - 4590 steps, 7.5e-6
+        - 5852 steps, 8.5e-6
+
+   (The second number is the largest :math:`|\Delta E/E|`.)  In three collisions
+   that do not need it the steps are 0.2% more (two stars like the Sun),
+   4.2% more (the same, nearly head on) and 1.0% more (three stars).
+
+   ``nvpred=1`` with ``cn3=0.1`` meets the same trouble less often, because its
+   steps are shorter, but is not safe from it: in the trials with one particle
+   it loses the energy too.  With the Riemann solver (``nav=4``) ``cnsteep`` is
+   enough with the cubic spline (``nkernel=0``) and not always with the other
+   two kernels.  It cannot be used with ``cn4``.
+
    **When energy conservation is strongly violated.**  It should vary by about a percent
    or less over a run, and the trace in ``energy*.sph`` is where you see this.  If
    it does not, the usual response is to take smaller steps by tightening the

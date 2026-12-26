@@ -2028,6 +2028,80 @@ def t_gravity_order(ctx):
     out.append('2 and 5 are refused')
     return '; '.join(out)
 
+def hot_particle(src, dst, r0, light, hot):
+    """Copies the dump src to dst with one particle, the one whose distance from the centre is nearest to r0, made light times lighter and hot times hotter."""
+    data = bytearray(open(src, 'rb').read())
+    n, first, size = struct.unpack_from('<i', data, 4)[0], struct.unpack_from('<i', data, 0)[0] + 8, struct.calcsize(PART_FMT) + 8
+    at = min((first + i * size + 4 for i in range(n)), key=lambda q: abs(math.sqrt(math.fsum(v * v for v in struct.unpack_from('<3d', data, q))) - r0))
+    struct.pack_into('<d', data, at + 24, struct.unpack_from('<d', data, at + 24)[0] / light)
+    struct.pack_into('<d', data, at + 96, struct.unpack_from('<d', data, at + 96)[0] * hot)
+    open(dst, 'wb').write(data)
+
+def t_steep_step(ctx):
+    """cnsteep keeps the energy of a run with a light particle much hotter than its neighbours, which without it gains energy at every step.
+
+    A polytrope settles for six time units; then one of its particles is made 200 times lighter and 3000 times hotter, and the run goes on from there.  The particle
+    pushes its neighbours to the edge of its kernel and swings in the hole.  With nvpred=3 and cn3=0.3, and cnsteep=0.6, the energy must hold within 2.d-2 with the three kernels, with
+    cn1=0.3 and 0.4, and with nvpred=1 and cn3=0.1; without cnsteep it must be lost with each kernel (more than 0.1: if it is not, this test sees nothing).  cnsteep=0, and cnsteep=0.6 in
+    the star with no hot particle, must give the bytes of a run without the option; the bytes must be the same with 1 and 3 threads.  On a GPU the forces of the device in double precision and with the
+    pairs in single precision must hold the energy too, in the same number of steps within 3%.  Values that cannot be used are refused.
+    """
+    if not ctx.exe:
+        raise Fail('no executable')
+    cpu = ctx.exe.endswith('_cpu_sph')
+    star = dict(POLY, n=1300, nrelax=0, starmass='1.d0', starradius='1.d0', nnopt=23, nvpred=3, ngpusph=0, ngravtree=1, treeacc=0.45, nleafgrav=24)
+    def go(tag, start=None, **kw):
+        d = ctx.dir('steep_%s' % tag)
+        if start:
+            hot_particle(*start[:1] + (os.path.join(d, 'restartrad.sph'),) + start[1:])
+        p, e = run(ctx.exe, d, np=1, **dict(star, **dict({'threads': 4}, **kw)))
+        E = [float(l.split()[4]) for l in open(e)] if os.path.exists(e) else []
+        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        return p, E, f, max(abs(x / E[0] - 1) for x in E) if E else 9.0
+    def quiet(q):
+        return open(q[2][-1], 'rb').read() if q[2] else None
+    first, plain = {}, {}
+    for k in (0, 1, 2):
+        q = plain[k] = go('star%d' % k, tf='6.d0', dtout='6.d0', nkernel=k, cn3='0.3d0')
+        if q[0].returncode or not q[2]:
+            raise Fail('the star of kernel %d: return code %d\n%s' % (k, q[0].returncode, (q[0].stdout + q[0].stderr)[-800:]))
+        first[k] = q[2][-1]
+        if quiet(go('same%d' % k, tf='6.d0', dtout='6.d0', nkernel=k, cn3='0.3d0', cnsteep='0.6d0')) != quiet(q):
+            raise Fail('cnsteep=0.6 changes a star with no hot particle (nkernel=%d)' % k)
+    case = {k: (first[k], 0.1, 200.0, 3000.0) for k in first}
+    on = dict(dtout='1.d30', cnsteep='0.6d0')
+    # where each kernel has lost its energy without cnsteep: not later, because the step goes to zero as the energy grows
+    end = {0: '6.56d0', 1: '6.22d0', 2: '6.17d0'}
+    for k in (0, 1, 2):
+        q = go('off%d' % k, case[k], tf=end[k], dtout='1.d30', nkernel=k, cn3='0.3d0')
+        if q[0].returncode == 0 and q[3] < 0.1:
+            raise Fail('without cnsteep the energy moves only by %.1e (nkernel=%d): the particle does not make its hole, and this test sees nothing' % (q[3], k))
+    worst, steps = 0.0, {}
+    for tag, k, kw in [('k%d' % k, k, dict(cn3='0.3d0')) for k in (0, 1, 2)] + [('long%d' % k, k, dict(cn1='0.4d0', cn3='0.3d0')) for k in (0, 2)] + [('one', 2, dict(nvpred=1, cn3='0.1d0'))]:
+        q = go(tag, case[k], nkernel=k, tf=end[k], **dict(on, **kw))
+        if q[0].returncode or q[3] > 2e-2:
+            raise Fail('%s, nkernel=%d: return code %d, the energy moves by %.1e of itself\n%s' % (kw, k, q[0].returncode, q[3], (q[0].stdout + q[0].stderr)[-400:]))
+        worst, steps[tag] = max(worst, q[3]), (len(q[1]), q)
+    out = ['the energy holds within %.1e with the three kernels, and is lost without it' % worst]
+    if quiet(go('threads', case[2], nkernel=2, cn3='0.3d0', **dict(on, threads=3, tf='6.2d0', dtout='0.2d0'))) != quiet(go('thread', case[2], nkernel=2, cn3='0.3d0', **dict(on, threads=1, tf='6.2d0', dtout='0.2d0'))):
+        raise Fail('the result depends on the number of threads')
+    if quiet(go('zero', tf='6.d0', dtout='6.d0', nkernel=2, cn3='0.3d0', cnsteep='0.d0')) != quiet(plain[2]):
+        raise Fail('cnsteep=0 changes a bit of a run without the option')
+    out.append('a star with no hot particle keeps its bytes')
+    if not cpu:
+        for tag, kw in (('double', dict(ngpusphprec=0)), ('mixed', dict(ngpusphprec=1))):
+            for k in (0, 2):
+                q = go('%s%d' % (tag, k), case[k], nkernel=k, tf=end[k], cn3='0.3d0', ngpusph=7, ngravtree=2, **dict(on, **kw))
+                if q[0].returncode or q[3] > 2e-2 or abs(len(q[1]) / steps['k%d' % k][0] - 1) > 0.03:
+                    raise Fail('on the device (%s, nkernel=%d): return code %d, the energy moves by %.1e of itself, %d steps against %d of the CPUs' % (kw, k, q[0].returncode, q[3], len(q[1]), steps['k%d' % k][0]))
+        out.append('so does the device, in double precision and with the pairs in single precision')
+    for tag, kw, say in (('small', dict(cnsteep='0.05d0'), 'cnsteep must be 0 (off) or at least 0.1'), ('cn4', dict(cnsteep='0.6d0', cn4='1.d0'), 'cnsteep does not work with cn4')):
+        q = go(tag, tf='1.d0', nkernel=2, **kw)
+        if q[1] or say not in q[0].stdout + q[0].stderr:
+            raise Fail('%s was not refused with its message\n%s' % (kw, (q[0].stdout + q[0].stderr)[-500:]))
+    out.append('values that cannot be used are refused')
+    return 'cnsteep: ' + '; '.join(out)
+
 def t_hnewton(ctx):
     """hnewton ends the solve of the smoothing lengths at a longer Newton step: the smoothing lengths are as accurate, with other last digits.
 
@@ -2100,6 +2174,7 @@ TESTS = {
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,
     'hnewton':          t_hnewton,
+    'steep_step':       t_steep_step,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'startfiles':       t_startfiles,
