@@ -67,7 +67,7 @@ with ``ngpusph = 3`` are not those of ``ngpusph = 1``.  Momentum and angular mom
 pairing of terms as on the CPU, to the rounding of the sums.
 
 Verlet lists (``ngpusph = 7``)
------------------------------
+------------------------------
 
 The search of the neighbours is the dearest part of the smoothing-length kernel (the visit of the tree and the sorting of the candidates by index).
 With bit 4 the candidates of the first search of each particle, which are every particle within a radius larger by ``ngpusphskin`` (0.3 by default)
