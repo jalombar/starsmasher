@@ -24,6 +24,20 @@ the energy of many runs.  The weights of ``nvpred = 2`` cancel the first order, 
   ``cn1`` and ``alpha`` should therefore not exceed 0.36.
 * The parameter has no effect with block time steps.
 
+Hot particles among cooler ones
+-------------------------------
+
+Where two stars touch, the artificial viscosity can heat a few light particles far more than
+their surroundings.  Such a particle pushes its neighbors to the edge of its kernel, where
+its density changes steeply with its position.  It then oscillates faster than the usual
+Courant condition assumes, and it gains energy at every step until the code stops.
+
+With ``cnsteep > 0`` the code estimates the frequency of this oscillation from the derivative
+of the density with respect to the smoothing length, and limits the time step to ``cnsteep``
+divided by the frequency.  We recommend ``cnsteep = 0.6d0``, in particular with ``cn1`` above
+0.3.  Values below 0.1 are refused, and ``cn4`` cannot be used with it.  If no particle is in
+this situation, the results are not changed at all.
+
 Solving for the smoothing lengths
 ---------------------------------
 

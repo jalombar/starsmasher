@@ -225,6 +225,11 @@ something changed.  These tell you whether the answer is right.
        by less than the tolerance of the default, with the same bytes for any number
        of threads, on the CPUs and on the GPU; ``hnewton = 0`` gives the bytes of the
        default.
+   * - ``steep_step``
+     - ``cnsteep = 0.6`` keeps the energy of a run with a light particle that is much
+       hotter than its neighbors, which without it is not conserved, with the three
+       kernels, on the CPUs and on the GPU; a star without such a particle keeps its
+       bytes.
    * - ``point_mass``
      - With the tree (``ngravtree`` 1 and 2) the potential and the acceleration of a
        black hole near a star are the exact sums over the particles, and inside the star
