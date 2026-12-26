@@ -48,7 +48,7 @@ The largest relative change of the total energy:
 awk 'NR==1 {e=$5} {d=($5-e)/e; if (d<0) d=-d; if (d>m) m=d} END {print m}' energy0.sph
 ```
 
-Here it is 7.68815e-05.  Below 1e-3 is good; above 5e-3 the run needs shorter steps (`cn3=0.1`) or more particles.
+Here it is 7.44316e-05.  Below 1e-3 is good; above 5e-3 the run needs shorter steps (`cn3=0.1`) or more particles.
 
 `grep "gravity:\|ngpusph:" log0.sph` says which options are in use, and why if one was left out.
 
@@ -60,13 +60,15 @@ Copy the lines of the version you want into `sph.input`; what is not written kee
 |---|---|---|
 | the defaults | nothing | 15 minutes, 8.6e-5 |
 | precise, on the GPU | `ngravtree=2, nleafgrav=24, ngpusph=7,` | 62 s, 7.4e-5 |
-| **fast, on the GPU** | the line above and<br>`nvpred=3, cn1=0.3d0, cn3=0.3d0,`<br>`ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,`<br>`ngravevery=2, gravevtol=1.d-3,` | **30 s**, 7.7e-5 |
-| fast, without a GPU (`make cpu OPENMP=1`) | those of the third line, with `ngravtree=1` and without `ngpusph` | 6 minutes, 6.5e-5 |
+| **fast, on the GPU** | the line above and<br>`nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,`<br>`ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,`<br>`ngravevery=2, gravevtol=1.d-3,` | **30 s**, 7.4e-5 |
+| fast, without a GPU (`make cpu OPENMP=1`) | those of the third line, with `ngravtree=1` and without `ngpusph` | 6 minutes, 6.6e-5 |
 
 The first three were run on an L40S with 8 threads, the last one on 16 cores of an EPYC 9224.
 
 The results of the fast versions are not the bits of the defaults, but they are as near to the right answer.  What each setting does, how that was measured and the times of other collisions are on the page
 [Settings for shorter runs](../../docs/source/using/faster_settings.rst) of the documentation; the same steps with more explanations are in the tutorial [A fast collision on a GPU](../../docs/source/tutorials/a_fast_collision.rst).
+
+`cnsteep` changes little in this collision, but do not leave it out: where two stars touch, a light particle can become so hot that without it the run stops.
 
 Before a new kind of run, do a short one with the defaults too and compare the quantities you need.  The fast settings were tried on collisions of two and three stars and on single stars, with
 shared steps (`nblock=0`); not on encounters with a black hole.

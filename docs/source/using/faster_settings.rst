@@ -10,12 +10,16 @@ On a GPU, with collisions and encounters of two or three stars, the setting to t
 
    ngravtree=2, nleafgrav=24, ngpusph=7,          ! the gravity tree and the SPH on the GPU
    nvpred=3, cn1=0.3d0, cn3=0.3d0,                ! fewer steps
+   cnsteep=0.6d0,                                 ! shorter steps when a light particle becomes very hot
    ngravorder=4, treeacc=0.60d0,                  ! a gravity tree of higher order with a larger angle
    hnewton=3.d-4,                                 ! fewer evaluations of the smoothing lengths
 
 * ``nvpred = 3`` predicts the velocities at the half step from the last three accelerations.  The energy error of the step is much smaller, so the step can be longer (``cn3``); ``cn1`` stays at 0.3,
   or 0.3 divided by ``alpha`` where the viscosity has ``alpha`` above 1.
   See :doc:`output`, "The prediction of the velocities (nvpred)".
+* ``cnsteep = 0.6`` protects the run where two stars touch.  A light particle that the shock makes much hotter than its neighbours pushes them away and swings in the hole, faster than the usual
+  step follows; it gains energy at every step until the run stops.  With ``cnsteep`` the step is short enough for it.  Nothing changes, not even the last bit, where no particle is in such a hole.
+  Do not leave it out.  See :doc:`output`, "A hot particle in a hole (cnsteep)".
 * ``ngravorder = 4`` adds the octupole of the nodes to the far field of the tree.  With ``treeacc = 0.60`` the forces are more accurate than those of the default and take less time.  See :doc:`gravity`.
 * ``hnewton = 3.d-4`` ends the solve of the smoothing lengths at the first Newton step shorter than that fraction of the smoothing length, instead of ``2.d-6``.  What is left after a Newton step is about
   its square, 1e-7: the smoothing lengths are within the tolerance of the default, with fewer sums over the neighbours.  A larger value, ``1.d-3``, was not faster.
@@ -37,8 +41,11 @@ two stars of 50160, to t = 30    29.9 s, 4.8e-5     15.6 s, 3.3e-5          14.1
 two stars of 19938, to t = 30    13.4 s, 4.4e-5     6.6 s, 4.2e-5           5.9 s, 4.9e-5
 ================================ ================== ======================= =============================
 
+These runs were made without ``cnsteep``.  With it the two Suns, the same nearly head on and the three Suns take 0.2%, 4.2% and 1.0% more steps, and with ``ngravevery = 2`` they keep the energy to
+3.1e-5, 4.6e-4 and 4.8e-4, in 36.5, 67.4 and 116 s.
+
 At the end of the parabolic run the distance between the two stars is that of the default run to 5e-4 with the setting above and to 4e-4 with ``ngravevery = 2`` too, and the largest density to 9e-4.
 
 Before a new kind of run, do a short one with the defaults and one with these settings, and compare the energy column of ``energy*.sph`` and the quantities you need.  The settings were tried on collisions of stars
-of similar particles with shared steps (``nblock = 0``).  A star at rest gains nothing from ``nvpred`` (its step is the one of ``cn1``); its relaxation gains a little from ``ngravevery = 2`` (12.8 s instead of 15.0 s for
+whose particles have very different masses, as the code makes them (they follow the density: in the Sun of 99954 particles the heaviest is 1600 times the lightest), with shared steps (``nblock = 0``).  A star at rest gains nothing from ``nvpred`` (its step is the one of ``cn1``); its relaxation gains a little from ``ngravevery = 2`` (12.8 s instead of 15.0 s for
 a Sun of 99954 particles to t = 40, with the same profile to 6e-4).

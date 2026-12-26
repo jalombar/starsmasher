@@ -63,6 +63,7 @@ The collision wants the two stars as ``sph.start1u`` and ``sph.start2u``::
 
      ngravtree=2, nleafgrav=24, ngpusph=7,
      nvpred=3, cn1=0.3d0, cn3=0.3d0,
+     cnsteep=0.6d0,
      ngravorder=4, treeacc=0.60d0,
      hnewton=3.d-4,
      ngravevery=2, gravevtol=1.d-3,
@@ -86,6 +87,11 @@ lines are the fast settings, the same for every collision:
        on the GPU.
    * - ``nvpred=3, cn1=0.3d0, cn3=0.3d0``
      - A better prediction of the velocities, which allows longer steps.
+   * - ``cnsteep=0.6d0``
+     - Shorter steps, only while a light particle is so much hotter than its
+       neighbours that it pushes them away and swings in the hole.  It happens
+       where two stars touch.  Do not leave it out: without it such a particle can
+       gain energy at every step until the run stops.
    * - ``ngravorder=4, treeacc=0.60d0``
      - A tree with more accurate nodes, which can be opened less.
    * - ``hnewton=3.d-4``
@@ -115,7 +121,7 @@ Check the run
 The largest relative change of the total energy::
 
     $ awk 'NR==1 {e=$5} {d=($5-e)/e; if (d<0) d=-d; if (d>m) m=d} END {print m}' energy0.sph
-    7.68815e-05
+    7.44316e-05
 
 Below 1e-3 is good.  Above 5e-3, try shorter steps (``cn3=0.1``) and compare with a
 run with the defaults.
@@ -139,19 +145,19 @@ Precise, on the GPU
         ngravtree=2, nleafgrav=24, ngpusph=7,
 
 Fast, on the GPU
-    30 s, energy within 7.7e-5::
+    30 s, energy within 7.4e-5::
 
         ngravtree=2, nleafgrav=24, ngpusph=7,
-        nvpred=3, cn1=0.3d0, cn3=0.3d0,
+        nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,
         ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
         ngravevery=2, gravevtol=1.d-3,
 
 Fast, without a GPU
     Build with ``make cpu OPENMP=1`` and give the run all the cores.  6 minutes with
-    16 cores of an EPYC 9224, energy within 6.5e-5::
+    16 cores of an EPYC 9224, energy within 6.6e-5::
 
         ngravtree=1, nleafgrav=24,
-        nvpred=3, cn1=0.3d0, cn3=0.3d0,
+        nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,
         ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
         ngravevery=2, gravevtol=1.d-3,
 
@@ -164,9 +170,10 @@ When they are not for you
   gravity need shared steps.
 * **A viscosity with** ``alpha`` **above 1.**  Write ``cn1`` as 0.3 divided by ``alpha``.
 
-They were tried on collisions of two and three stars whose particles have the same
-mass, and on single stars.  Before a new kind of run,
-do a short one with the defaults too and compare the quantities you need.
+They were tried on collisions of two and three stars and on single stars, polytropes
+and stars made from the profile of a stellar-evolution code, with 50,000 to 1,000,000
+particles each.  Before a new kind of run, do a short one with the defaults too and
+compare the quantities you need.
 
 If it stops, or is not fast
 ---------------------------

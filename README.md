@@ -33,7 +33,7 @@ The defaults of `sph.input` are the precise settings, not the fast ones.  With a
 2. add these lines to `sph.input`:
    ```
    ngravtree=2, nleafgrav=24, ngpusph=7,
-   nvpred=3, cn1=0.3d0, cn3=0.3d0,
+   nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,
    ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
    ngravevery=2, gravevtol=1.d-3,
    ```
