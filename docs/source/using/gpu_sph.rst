@@ -153,7 +153,7 @@ Never the default.  The terms of the pairs of the forces are made in single prec
 precision and rounded to float, the term is float (the kernel tables too), and what is added up (accelerations, du/dt, ``uijmax``) is double.  ``div v`` and
 ``curl v``, the smoothing lengths and the densities stay in double precision.  The results are not the bits of ``ngpusphprec = 0`` but differ from them, and from
 the CPU's, by about 1e-6 of the acceleration of a particle (``ngpusphcheck = 2`` writes the differences); the run is as repeatable as the double precision one
-(the same bits every time).  The tolerances it is qualified with are those of the test ``gpu_mixed`` (see :doc:`test_suite`).
+(the same bits every time).  The tolerances it is qualified with are those of the test ``gpu_mixed`` (see :doc:`../test_suite`).
 
 Checking and measuring
 ----------------------
