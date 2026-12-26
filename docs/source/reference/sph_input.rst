@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **121** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **122** settings.
 
 
 .. _sph-input-time-and-output:
@@ -685,6 +685,10 @@ Other settings
      - ``0d0``
      - ``erg``
      - twozone=1 only: >0 places the transition at this radius instead of finding it from A.  <=0: 90% of the first radius beyond 10% of the star's where A=P/rho^(5/3) decreases outward
+   * - ``cnsteep``
+     - ``0.d0``
+     - every run
+     - with cnsteep>0 (0.6d0 is a good value) dt1 is min(cn1,cnsteep/w)\*h/v\_signal, where w\*v\_signal/h is the frequency with which a particle oscillates among its neighbors.  In an even density w is about 1 and nothing changes.  A light particle that is much hotter than its neighbors pushes them to the edge of its kernel: w is then several times larger, and with the step of cn1 alone the particle gains energy at every step until the code stops.  w is found from 3+dln(rho)/dln(h) (steepfac in balAV3.f).  0, the default: off
    * - ``rjumppercent``
      - ``95d0``
      - every run

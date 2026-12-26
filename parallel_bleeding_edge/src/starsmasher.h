@@ -88,6 +88,9 @@
 !     hnewton: the smoothing length is taken from a Newton step no longer than this fraction of it (0: only from one below the tolerance)
       real*8 hnewton
       common/hnewtonpar/hnewton
+!     cnsteep: a particle swings in its own density by at most this many radians in a step (steepfac of balAV3.f; 0: off)
+      real*8 cnsteep
+      common/cnsteeppar/cnsteep
 !     ngravtree=-1: chosen by gravtree_auto (init.f) when the number of particles is known: ngravtreeauto is the number of particles
 !     from which the tree walked on the gpus is taken; ngravgpuok: 0 no gpu, 1 a gpu that can walk the tree, 2 a gpu that cannot
       integer ngravtreeauto,ngravgpuok
