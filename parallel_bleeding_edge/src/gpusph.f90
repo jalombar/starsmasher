@@ -876,6 +876,7 @@
       integer, allocatable, save :: gtp(:),gtiw(:)
       real*8, allocatable, save :: sv(:,:),sudot(:),suij(:),sdiv(:)
       integer why,ierr,nt,iw,i,k,ncontig,nlarge,blocks,relaxnoheat,udotother,listcap,useb
+      real*8 sk,sc,sf
       logical allact
       type(c_funptr) :: workfn
       real*8 eosc(8)
@@ -968,6 +969,8 @@
       if(nt.gt.0) then
 !        (the device may go on by itself from the forces: the integration of the step, with the candidates of dt, see gi_arm)
          call gi_arm
+         call steepcon(sk,sc,sf)
+         call gpu_sph_steep(sk,sc,sf)
          call gpu_sph_forces(n,nmax,nt,nloop,ncontig,gtp,gtiw,x,y,z,vx,vy,vz,am,u,hp,rho,por2,bonet_omega,bonet_0mega,bonet_psi,&
               nn,first,list,listcap,actblk,blocks,alpha1,beta1,hfloor,gam,nav,nintvar,relaxnoheat,udotother,ngr,useb,ngpusphprec,&
               mvx,mvy,mvz,mgx,mgy,mgz,udot,uijmax,divv,nlarge,workfn,ierr)

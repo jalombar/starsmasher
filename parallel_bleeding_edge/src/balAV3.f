@@ -534,6 +534,8 @@ c     below is local to the call.
      $     abscurli,divvi,vxi,vyi,vzi,ci2,ami,por2i,h5,
      $     h2,hpi,csiju,csijgc
       integer itab,j,in,i,iw
+      real*8 steepfac,fsteep
+      external steepfac
       real*8 uijmax(nmax)
       common/uijmax/ uijmax
       real*8 dwijin,pijin,sxijin,syijin,szijin,divin, diwkin
@@ -848,6 +850,13 @@ c     "Scatter" part of the sum:
             acc(6,jslot)=acc(6,jslot)+ami*szijingc
          enddo
 
+c     (with nav=4 uijmax can be below p/rho, next to colder particles)
+         if(cnsteep.gt.0.d0 .and. actblk(i)) then
+            fsteep=steepfac(hp(i),bonet_omega(i),rho(i))
+            if(fsteep.gt.1.d0) uijmax(i)=
+     $           fsteep*max(uijmax(i),por2i*rho(i))
+         endif
+
 c     p=(gam-1)*rho*u=a*rho^gam, so a=(gam-1)*rho^(1-gam)*u
          if(nintvar.eq.1 .and. u(i).ne.0.d0)
      $        udot(i)=udot(i)*0.5d0*(gam-1.d0)*rho(i)**(1.d0-gam)
@@ -871,6 +880,41 @@ c     before pressure has ever filled it.
       call pb_store(ic,cnt,jmin,jmax,smap,bm,acc)
 
       return
+      end
+c***********************************************************************
+      real*8 function steepfac(h,om,r)
+c     cnsteep>0: what uijmax of a particle is multiplied by, so that its
+c     dt1=cn1*h/sqrt(uijmax) is min(cn1,cnsteep/w)*h/sqrt(uijmax), with
+c     w*sqrt(p/rho)/h the rate at which the particle swings in its own
+c     density.  h: its smoothing length, r: its density, om: the change of
+c     r with h.  s=3+dln(rho)/dln(h) is 3 where the density is even, and
+c     grows as the neighbours are pushed towards the edge of the kernel.
+c     There the kernel goes as (2-r/h)**k (k=3, 8 and 6 for nkernel=0, 1
+c     and 2), and neighbours that stand all around at the distance with
+c     this s give w**2=(k+s)**2/3*((k-1)/(4*k)-1/(2*s)).
+c     No product is added to anything: the gpu (steep2 of sph_gpu.cu)
+c     finds the same bits.
+      include 'starsmasher.h'
+      real*8 h,om,r,s,sk,sc,sf
+      steepfac=1.d0
+      if(r.le.0.d0) return
+      s=3.d0+h*om/r
+      if(s.le.3.d0) return
+      call steepcon(sk,sc,sf)
+      steepfac=max(1.d0,(sk+s)*(sk+s)*(sc-0.5d0/s)*sf)
+      end
+c***********************************************************************
+      subroutine steepcon(sk,sc,sf)
+c     the numbers of steepfac: k, (k-1)/(4*k) and (cn1/cnsteep)**2/3 (0 if
+c     cnsteep=0)
+      include 'starsmasher.h'
+      real*8 sk,sc,sf
+      sk=3.d0
+      if(nkernel.eq.1) sk=8.d0
+      if(nkernel.eq.2) sk=6.d0
+      sc=(sk-1.d0)/(4.d0*sk)
+      sf=0.d0
+      if(cnsteep.gt.0.d0) sf=(cn1/cnsteep)**2/3.d0
       end
 c***********************************************************************
       subroutine uvpairs(nloop,alpha1,beta1,mvx,mvy,mvz,mgx,mgy,mgz)

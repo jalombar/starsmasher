@@ -249,6 +249,10 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       real*8 hnr,hdrift
       end
 
+      subroutine gpu_sph_steep(sk,sc,sf)
+      real*8 sk,sc,sf
+      end
+
       subroutine gpu_sph_int_drop
       return
       end
