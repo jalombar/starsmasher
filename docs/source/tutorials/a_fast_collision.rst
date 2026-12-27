@@ -4,7 +4,7 @@ A fast collision on a GPU
 The defaults of ``sph.input`` are the precise ones, and nothing is made faster
 unless you ask for it.  This page says what to ask for: how to build the code,
 what to write in ``sph.input`` and how to start the run, so that a collision of
-200,000 particles takes 30 s on one GPU instead of the 15 minutes of the defaults,
+200,000 particles takes 4.7 s on one GPU instead of the 15 minutes of the defaults,
 with the energy conserved as well.
 
 The files are in ``example_input/collision_fast``, and everything below was run
@@ -26,7 +26,9 @@ a login node, add it yourself: ``COMPUTE_CAPABILITY=89`` for an L40S or an RTX 4
 ``90`` for an H100 (:doc:`../installation` says how to find the number).
 
 The code has room for 900,000 particles.  For more, say how many when you build,
-for example ``make -j 8 OPENMP=1 NMAX=1500000``.
+for example ``make -j 8 OPENMP=1 NMAX=1500000``.  A run with the fastest settings
+takes about 3.3 kB of the memory of the GPU for each particle, so a card of 16 GB
+holds about four million.
 
 Make a star
 -----------
@@ -39,8 +41,8 @@ particles::
     $ export OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close
     $ mpirun -np 1 --bind-to none ../../../parallel_bleeding_edge/parallel_bleeding_edge_gpu_sph
 
-It takes 12.2 s.  The last snapshot, ``out0001.sph``, is the star at rest: at the
-end the kinetic energy, column 3 of ``energy0.sph``, is 2.9e-5 of the internal
+It takes 2.3 s.  The last snapshot, ``out0001.sph``, is the star at rest: at the
+end the kinetic energy, column 3 of ``energy0.sph``, is 2.6e-5 of the internal
 one.  :doc:`relaxing_a_polytrope` and :doc:`relaxing_a_star` say how to check a
 star, and how to make one from a stellar-evolution profile.  The fast settings of
 this page serve there too.
@@ -62,11 +64,14 @@ The collision wants the two stars as ``sph.start1u`` and ``sph.start2u``::
      tf=30, dtout=1,
 
      ngravtree=2, nleafgrav=24, ngpusph=7,
-     nvpred=3, cn1=0.3d0, cn3=0.3d0,
-     cnsteep=0.6d0,
+     nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0,
+     cnsteep=0.6d0, ntie=256,
      ngravorder=4, treeacc=0.60d0,
      hnewton=3.d-4,
-     ngravevery=2, gravevtol=1.d-3,
+     ngravevery=3, gravevtol=1.d-3,
+     ngravbal=1,
+     ngpusphprec=2,
+     ngravdevtree=1, ngravrebuild=-1,
     &end
 
 The first two lines are the encounter, as in :doc:`a_collision`; change them, and
@@ -85,21 +90,35 @@ lines are the fast settings, the same for every collision:
    * - ``ngpusph=7``
      - The neighbours, the smoothing lengths and the forces of the gas are made
        on the GPU.
-   * - ``nvpred=3, cn1=0.3d0, cn3=0.3d0``
-     - A better prediction of the velocities, which allows longer steps.
+   * - ``nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0``
+     - A better prediction of the velocities, and an internal energy that pays exactly
+       for the work of the pressure and the viscosity.  Both keep the energy, so the
+       steps can be longer.
    * - ``cnsteep=0.6d0``
      - Shorter steps, only while a light particle is so much hotter than its
        neighbours that it pushes them away and swings in the hole.  It happens
        where two stars touch.  Do not leave it out: without it such a particle can
        gain energy at every step until the run stops.
+   * - ``ntie=256``
+     - The lightest of such particles go with the gas around them, so that one of them
+       cannot make the step of all the others four or five times shorter.
    * - ``ngravorder=4, treeacc=0.60d0``
      - A tree with more accurate nodes, which can be opened less.
    * - ``hnewton=3.d-4``
      - One evaluation of the smoothing lengths less in most steps.
-   * - ``ngravevery=2, gravevtol=1.d-3``
-     - The gravity is found in every other step and predicted in between, unless
-       the prediction is not good enough.
+   * - ``ngravevery=3, gravevtol=1.d-3``
+     - The gravity is found in one step of three and predicted in the others, or
+       sooner when the prediction is not good enough.
+   * - ``ngravbal=1``
+     - Takes away the net force and torque of the tree: it is there for the
+       precision.
+   * - ``ngpusphprec=2``
+     - The sums over the neighbours in single precision; positions, integration
+       and energies stay in double.
+   * - ``ngravdevtree=1, ngravrebuild=-1``
+     - The GPU makes the tree too, and keeps its structure for some steps.
 
+With the last two rows the particles stay on the GPU from one step to the next.
 :doc:`../using/faster_settings` has the reasons, the times of other collisions and
 how far the results are from an accurate run.
 
@@ -108,9 +127,10 @@ Start it as one process::
     $ mpirun -np 1 --bind-to none ../../../parallel_bleeding_edge/parallel_bleeding_edge_gpu_sph
 
 This is the habit to change if you come from runs with one process per core.  Here
-one process feeds the GPU and its threads share the work that is left to the CPU, so
-give it all the cores you can (``OMP_NUM_THREADS``).  More processes than GPUs make
-the run much slower.
+the GPU does nearly everything: eight threads are enough, two are nearly as fast,
+and more processes than GPUs make the run a hundred times slower.  One GPU is enough too: if the machine has more, the
+run takes the first one, and ``CUDA_VISIBLE_DEVICES=1`` before ``mpirun`` gives it the
+second.
 
 Use a new folder for each run.  If it has a ``restartrad.sph``, the code goes on
 from there instead of starting from the two stars.
@@ -121,13 +141,17 @@ Check the run
 The largest relative change of the total energy::
 
     $ awk 'NR==1 {e=$5} {d=($5-e)/e; if (d<0) d=-d; if (d>m) m=d} END {print m}' energy0.sph
-    7.44316e-05
+    5.92631e-05
 
-Below 1e-3 is good.  Above 5e-3, try shorter steps (``cn3=0.1``) and compare with a
-run with the defaults.
+Below 1e-3 is good.  Above 5e-3, try shorter steps (``cn1=0.2, cn3=0.2``) and
+compare with a run with the defaults.
 
-``grep "gravity:\|ngpusph:" log0.sph`` says which options are in use, and why if one
-was left out.
+Whether the particles stayed on the GPU::
+
+    $ grep "stayed there" log0.sph
+    integration on the device: steps whose particles stayed there 2479, copied to the CPU after all in 32
+
+The number must be close to the number of steps.
 
 Which version to choose
 -----------------------
@@ -137,38 +161,50 @@ keeps its default, so deleting them all gives back the results of the defaults,
 bit for bit.
 
 The defaults
-    Nothing to write.  15 minutes, energy within 8.6e-5.
+    Nothing to write.  15 minutes, energy within 8.7e-5.
 
 Precise, on the GPU
-    62 s, energy within 7.4e-5::
+    56 s, energy within 7.0e-5::
 
         ngravtree=2, nleafgrav=24, ngpusph=7,
 
-Fast, on the GPU
-    30 s, energy within 7.4e-5::
+Fast, with any number of GPUs and processes
+    17 s, energy within 4.8e-5::
 
         ngravtree=2, nleafgrav=24, ngpusph=7,
-        nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,
+        nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,
         ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
-        ngravevery=2, gravevtol=1.d-3,
+        ngravevery=3, gravevtol=1.d-3, ngravbal=1,
+
+    ``ngravbal`` works with one process; with more it is left out, and ``log0.sph``
+    says so.
+
+The fastest, with one GPU and one process
+    4.7 s, energy within 5.9e-5::
+
+        ngravtree=2, nleafgrav=24, ngpusph=7,
+        nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,
+        ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
+        ngravevery=3, gravevtol=1.d-3, ngravbal=1,
+        ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1,
 
 Fast, without a GPU
-    Build with ``make cpu OPENMP=1`` and give the run all the cores.  6 minutes with
-    16 cores of an EPYC 9224, energy within 6.6e-5::
+    Build with ``make cpu OPENMP=1`` and give the run all the cores.  4.0 minutes with
+    16 cores of an EPYC 9224, energy within 5.2e-5::
 
         ngravtree=1, nleafgrav=24,
-        nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,
+        nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,
         ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
-        ngravevery=2, gravevtol=1.d-3,
+        ngravevery=3, gravevtol=1.d-3, ngravbal=1,
 
 When they are not for you
 -------------------------
 
 * **An encounter with a black hole**, or a star with a point mass as its core.  The
-  fast settings were not tried there.
+  fast settings were not tried there, and several of them turn themselves off.
 * **Block steps** (``nblock=1``).  The options that make the steps longer or predict the
-  gravity need shared steps.
-* **A viscosity with** ``alpha`` **above 1.**  Write ``cn1`` as 0.3 divided by ``alpha``.
+  gravity need shared steps, and so does the fastest version.
+* **A viscosity with** ``alpha`` **above 1.5.**  Write ``cn1`` as 0.6 divided by ``alpha``.
 
 They were tried on collisions of two and three stars and on single stars, polytropes
 and stars made from the profile of a stellar-evolution code, with 50,000 to 1,000,000
@@ -187,9 +223,11 @@ If it stops, or is not fast
    * - ``no kernel image is available for execution on the device``
      - The code was built for another card.  Build it again with the
        ``COMPUTE_CAPABILITY`` of this one.
-   * - Several processes are running
-     - Start one process for each GPU, with threads.
+   * - Tens of milliseconds or more for each step
+     - Start one process, with ``-np 1``.
    * - ``OpenMP: not compiled in`` in ``log0.sph``
      - Build again with ``OPENMP=1``.
+   * - ``grep "stayed there" log0.sph`` gives nothing, or a small number
+     - ``grep "gravity:\|ngpusph:" log0.sph`` says which option was left out and why.
    * - The steps are fast but the run is not
      - It waits for the disk.  Write fewer snapshots (``dtout``).

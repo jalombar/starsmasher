@@ -27,22 +27,23 @@ The AV scheme is described in Ponce et al. (2011).
 [Installing StarSmasher](https://github.com/jalombar/starsmasher/blob/master/documentation/installation.md)
 
 ## Fast collisions on a GPU
-The defaults of `sph.input` are the precise settings, not the fast ones.  With an NVIDIA GPU a collision of 200,000 particles takes 30 s instead of 15 minutes (NVIDIA L40S, 8 threads), with the energy conserved as well:
+The defaults of `sph.input` are the precise settings, not the fast ones.  With one NVIDIA GPU a collision of 200,000 particles takes 4.7 s instead of 15 minutes (NVIDIA L40S), with the energy conserved as well:
 
 1. build with OpenMP: `make -j 8 OPENMP=1` in `parallel_bleeding_edge/src`;
 2. add these lines to `sph.input`:
    ```
    ngravtree=2, nleafgrav=24, ngpusph=7,
-   nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,
+   nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,
    ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
-   ngravevery=2, gravevtol=1.d-3,
+   ngravevery=3, gravevtol=1.d-3, ngravbal=1,
+   ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1,
    ```
-3. start the run as one process, with the cores you can give it:
+3. start the run as one process:
    ```
    OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close mpirun -np 1 --bind-to none ./parallel_bleeding_edge_gpu_sph
    ```
 
-A complete example, from the build to the check of the energy, is in [example_input/collision_fast](example_input/collision_fast/Readme.md), with the settings for no GPU and for a precise run.
+A complete example, from the build to the check of the energy, is in [example_input/collision_fast](example_input/collision_fast/Readme.md), with the settings for several GPUs, for no GPU and for a precise run.
 What each setting does and how accurate the results are: [Settings for shorter runs](docs/source/using/faster_settings.rst).
 
 ## Tutorials

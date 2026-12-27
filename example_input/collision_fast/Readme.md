@@ -1,6 +1,6 @@
 # A fast collision on a GPU
 
-Two stars like the Sun, of 100,000 particles each, meet on a parabolic orbit.  With the settings of this folder the collision takes 30 s on one NVIDIA L40S; with the defaults of `sph.input` it takes 15 minutes.
+Two stars like the Sun, of 100,000 particles each, meet on a parabolic orbit.  With the settings of this folder the collision takes 4.7 s on one NVIDIA L40S; with the defaults of `sph.input` it takes 15 minutes.
 Nothing has to be downloaded: the first run makes the star, the second one collides two copies of it.  All the commands below were run as they are written.
 
 ## 1. Build
@@ -23,7 +23,7 @@ export OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close
 mpirun -np 1 --bind-to none ../../../parallel_bleeding_edge/parallel_bleeding_edge_gpu_sph
 ```
 
-It takes 12.2 s.  The last snapshot, `out0001.sph`, is the star at rest.  If you have your own relaxed stars, skip this step.
+It takes 2.3 s.  The last snapshot, `out0001.sph`, is the star at rest.  If you have your own relaxed stars, skip this step.
 
 ## 3. The collision
 
@@ -34,9 +34,10 @@ cp ../star/out0001.sph sph.start2u
 mpirun -np 1 --bind-to none ../../../parallel_bleeding_edge/parallel_bleeding_edge_gpu_sph
 ```
 
-Start it as **one process** (`-np 1`) with all the cores you can give it (`OMP_NUM_THREADS`): the CPU still makes a part of each step.  With more processes than GPUs the run works, but much more slowly.
+Start it as **one process** (`-np 1`).  With more processes than GPUs the run works, but a hundred times more slowly.  Eight threads are enough, and two are nearly as fast.
 
 For your own collision change `sph.start1u`, `sph.start2u` and the first lines of `sph.input` (the orbit, `tf`, `dtout`), and keep the fast settings as they are.
+`cnsteep` changes little in this collision, but do not leave it out: where two stars touch, a light particle can become so hot that without it the run stops.  `ntie` changes little here too; in a long run, one such particle that has sunk into a star can otherwise make the steps of all the others four or five times shorter.
 If your stars were relaxed with another kernel, add it to `sph.input`: `nkernel=0` is the cubic spline, the default until August 2024.
 Use a new folder for each run: if there is a `restartrad.sph` in it, the code goes on from there.
 
@@ -48,9 +49,15 @@ The largest relative change of the total energy:
 awk 'NR==1 {e=$5} {d=($5-e)/e; if (d<0) d=-d; if (d>m) m=d} END {print m}' energy0.sph
 ```
 
-Here it is 7.44316e-05.  Below 1e-3 is good; above 5e-3 the run needs shorter steps (`cn3=0.1`) or more particles.
+Here it is 5.92631e-05.  Below 1e-3 is good; above 5e-3 the run needs shorter steps (`cn1=0.2, cn3=0.2`) or more particles.
 
-`grep "gravity:\|ngpusph:" log0.sph` says which options are in use, and why if one was left out.
+Whether the particles stayed on the GPU, which is what makes the run fast:
+
+```bash
+grep "stayed there" log0.sph
+```
+
+The number must be close to the number of steps.  If the line is not there or the number is small, `grep "gravity:\|ngpusph:" log0.sph` says which option was left out and why.
 
 ## The versions, from the precise one to the fastest
 
@@ -58,17 +65,16 @@ Copy the lines of the version you want into `sph.input`; what is not written kee
 
 | version | what to write in `sph.input` | this collision, energy error |
 |---|---|---|
-| the defaults | nothing | 15 minutes, 8.6e-5 |
-| precise, on the GPU | `ngravtree=2, nleafgrav=24, ngpusph=7,` | 62 s, 7.4e-5 |
-| **fast, on the GPU** | the line above and<br>`nvpred=3, cn1=0.3d0, cn3=0.3d0, cnsteep=0.6d0,`<br>`ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,`<br>`ngravevery=2, gravevtol=1.d-3,` | **30 s**, 7.4e-5 |
-| fast, without a GPU (`make cpu OPENMP=1`) | those of the third line, with `ngravtree=1` and without `ngpusph` | 6 minutes, 6.6e-5 |
+| the defaults | nothing | 15 minutes, 8.7e-5 |
+| precise, on the GPU | `ngravtree=2, nleafgrav=24, ngpusph=7,` | 56 s, 7.0e-5 |
+| fast, with any number of GPUs and processes | the line above and<br>`nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,`<br>`ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,`<br>`ngravevery=3, gravevtol=1.d-3, ngravbal=1,` | 17 s, 4.8e-5 |
+| **the fastest, with one GPU and one process** | all the lines above and<br>`ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1,` | **4.7 s**, 5.9e-5 |
+| fast, without a GPU (`make cpu OPENMP=1`) | those of the third line, with `ngravtree=1` and without `ngpusph` | 4.0 minutes, 5.2e-5 |
 
-The first three were run on an L40S with 8 threads, the last one on 16 cores of an EPYC 9224.
+The first four were run on an L40S with 8 threads, the last one on 16 cores of an EPYC 9224.
 
 The results of the fast versions are not the bits of the defaults, but they are as near to the right answer.  What each setting does, how that was measured and the times of other collisions are on the page
 [Settings for shorter runs](../../docs/source/using/faster_settings.rst) of the documentation; the same steps with more explanations are in the tutorial [A fast collision on a GPU](../../docs/source/tutorials/a_fast_collision.rst).
-
-`cnsteep` changes little in this collision, but do not leave it out: where two stars touch, a light particle can become so hot that without it the run stops.
 
 Before a new kind of run, do a short one with the defaults too and compare the quantities you need.  The fast settings were tried on collisions of two and three stars and on single stars, with
 shared steps (`nblock=0`); not on encounters with a black hole.

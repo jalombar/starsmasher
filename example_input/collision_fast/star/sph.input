@@ -3,11 +3,14 @@
  n=100000, starmass=1, starradius=1,
  nrelax=1, tf=40, dtout=40,
 
- ! the fast settings for an NVIDIA GPU (see ../Readme.md)
+ ! the fast settings for one NVIDIA GPU (see ../Readme.md)
  ngravtree=2, nleafgrav=24, ngpusph=7,          ! the gravity tree and the SPH on the GPU
- nvpred=3, cn1=0.3d0, cn3=0.3d0,                ! fewer steps
+ nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0,    ! fewer steps
  cnsteep=0.6d0,                                 ! shorter steps when a light particle becomes very hot (keep it: without it the run can stop)
  ngravorder=4, treeacc=0.60d0,                  ! a gravity tree of higher order with a larger angle
  hnewton=3.d-4,                                 ! fewer evaluations of the smoothing lengths
- ngravevery=2, gravevtol=1.d-3,                 ! the gravity predicted in every other step
+ ngravevery=3, gravevtol=1.d-3,                 ! the gravity predicted in most steps
+ ngravbal=1,                                    ! no net force and torque from the tree
+ ngpusphprec=2,                                 ! the sums over the neighbours in single precision
+ ngravdevtree=1, ngravrebuild=-1,               ! the gravity tree made by the GPU, and its structure kept for some steps
  &end

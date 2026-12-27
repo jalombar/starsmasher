@@ -9,24 +9,30 @@ results are other ones, within the error of the method, and the energy is conser
 On a GPU, with collisions and encounters of two or three stars, the setting to try first is::
 
    ngravtree=2, nleafgrav=24, ngpusph=7,          ! the gravity tree and the SPH on the GPU
-   nvpred=3, cn1=0.3d0, cn3=0.3d0,                ! fewer steps
+   nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0,    ! fewer steps
    cnsteep=0.6d0,                                 ! shorter steps when a light particle becomes very hot
+   ntie=256,                                      ! the lightest of them do not set the step of all
    ngravorder=4, treeacc=0.60d0,                  ! a gravity tree of higher order with a larger angle
    hnewton=3.d-4,                                 ! fewer evaluations of the smoothing lengths
-   ngravevery=4, gravevtol=1.d-3,                 ! the gravity predicted in most steps
+   ngravevery=3, gravevtol=1.d-3,                 ! the gravity predicted in most steps
    ngravbal=1,                                    ! no net force and torque from the tree
 
-* ``nvpred = 3`` predicts the velocities at the half step from the last three accelerations.  The energy error of the step is much smaller, so the step can be longer (``cn3``); ``cn1`` stays at 0.3,
-  or 0.3 divided by ``alpha`` where the viscosity has ``alpha`` above 1.
-  See :doc:`output`, "The prediction of the velocities (nvpred)".
+* ``nvpred = 3`` predicts the velocities at the half step from the last three accelerations.  The energy error of the step is much smaller, so the step can be longer.  See
+  :doc:`output`, "The prediction of the velocities (nvpred)".
+* ``nheatbal = 1`` takes the work of the pressure and the viscosity on a particle from its internal energy exactly, whatever the length of the step.  With it ``cn1 = 0.4`` and ``cn3 = 0.6`` keep the energy as
+  0.3 and 0.3 do without it.  Where the viscosity has ``alpha`` above 1.5, take 0.6 divided by ``alpha`` as ``cn1``.  It is for ``nintvar = 2``, the default, without cooling.  Elsewhere it turns itself off and
+  says so in ``log0.sph``, and the steps to take are those of ``cn1 = 0.3`` and ``cn3 = 0.3``.  See :doc:`output`, "The heat pays for the work (nheatbal)".
 * ``cnsteep = 0.6`` protects the run where two stars touch.  A light particle that the shock makes much hotter than its neighbours pushes them away and swings in the hole, faster than the usual
   step follows; it gains energy at every step until the run stops.  With ``cnsteep`` the step is short enough for it.  Nothing changes, not even the last bit, where no particle is in such a hole.
   Do not leave it out.  See :doc:`output`, "A hot particle in a hole (cnsteep)".
+* ``ntie = 256`` lets the lightest of these hot particles go with the gas around them, at most 256 of them in a step.  One such particle, a few billionths of the mass, can otherwise make the step of all
+  the others four or five times shorter until the end of the run.  Nothing changes, not even the last bit, where there is none.  See :doc:`output`, "One light
+  hot particle can set the step of all (ntie)".
 * ``ngravorder = 4`` adds the octupole of the nodes to the far field of the tree.  With ``treeacc = 0.60`` the forces are more accurate than those of the default and take less time.  See :doc:`gravity`.
 * ``hnewton = 3.d-4`` ends the solve of the smoothing lengths at the first Newton step shorter than that fraction of the smoothing length, instead of ``2.d-6``.  What is left after a Newton step is about
   its square, 1e-7: the smoothing lengths are within the tolerance of the default, with fewer sums over the neighbours.  A larger value, ``1.d-3``, was not faster.
-* ``ngravevery = 4`` finds the gravity in one step of every four at most and predicts it in the others; ``gravevtol`` says when it is found again before that.  With ``cn1 = 0.3`` a larger value is
-  made 4: with a gravity that is predicted for longer a star at rest gains energy all the time.  See :doc:`gravity`, "Finding the gravity less often".
+* ``ngravevery = 3`` finds the gravity in one step of every three at most and predicts it in the others; ``gravevtol`` says when it is found again before that.  With ``cn1 = 0.4`` a larger value is
+  made 3 (with 0.3 it can be 4): with a gravity that is predicted for longer a star at rest gains energy all the time.  See :doc:`gravity`, "Finding the gravity less often".
 * ``ngravbal = 1`` is there for the precision: it keeps the momentum and the angular momentum of the system, which drift with a tree.  It takes 1% of the step at most, and is turned off in a run of several processes.  See
   :doc:`gravity`, "The momentum and the angular momentum".
 
@@ -50,45 +56,45 @@ Time of whole runs, largest relative change of the energy and largest relative c
 ============================== ======================== ======================== ========================
 run                            defaults                 the setting above        and those for one GPU
 ============================== ======================== ======================== ========================
-parabolic, to t = 30           60.5 s, 5.6e-5, 8.1e-5   27.7 s, 2.4e-5, 5.9e-6   6.1 s, 3.7e-5, 5.0e-6
-nearly head on, to t = 45      103 s, 1.7e-3, 2.0e-4    52.0 s, 5.2e-4, 3.4e-5   10.4 s, 4.9e-4, 2.4e-5
-hyperbolic, to t = 40          76.0 s, 5.3e-5, 1.1e-4   35.4 s, 2.3e-5, 4.4e-6   7.5 s, 4.6e-5, 4.4e-6
-three Suns, to t = 30          203 s, 2.4e-3, 4.1e-3    91.1 s, 4.8e-4, 5.8e-6   17.1 s, 4.0e-4, 6.1e-6
-two stars of 50160, to t = 30  26.8 s, 4.8e-5, 4.0e-5   11.5 s, 3.6e-5, 1.2e-5   3.1 s, 3.3e-5, 1.2e-5
-two stars of 19938, to t = 30  11.7 s, 4.4e-5, 7.5e-5   4.5 s, 5.4e-5, 2.3e-5    1.8 s, 4.7e-5, 2.3e-5
-stars of 1 and 0.5 Suns [1]_   73.4 s, 1.5e-4, 1.9e-4   31.6 s, 5.9e-5, 6.5e-6   6.6 s, 3.8e-5, 6.9e-6
-stars of 1 and 0.3 Suns [1]_   136 s, 9.4e-5, 9.4e-5    60.1 s, 1.5e-5, 4.1e-6   13.1 s, 2.2e-5, 4.1e-6
-two stars of 499860, to t = 30 506 s, 5.8e-5, 9.7e-5    196 s, 3.0e-5, 4.0e-6    45.9 s, 2.7e-5, 4.0e-6
+parabolic, to t = 30           60.5 s, 5.6e-5, 8.1e-5   20.9 s, 3.2e-5, 9.9e-6   5.0 s, 2.3e-5, 9.9e-6
+nearly head on, to t = 45      103 s, 1.7e-3, 2.0e-4    39.5 s, 6.6e-4, 3.9e-5   8.2 s, 5.4e-4, 4.1e-5
+hyperbolic, to t = 40          76.0 s, 5.3e-5, 1.1e-4   26.1 s, 2.8e-5, 8.9e-6   5.8 s, 3.7e-5, 8.0e-6
+three Suns, to t = 30          203 s, 2.4e-3, 4.1e-3    62.3 s, 5.9e-4, 1.4e-5   12.5 s, 9.2e-4, 1.3e-5
+two stars of 50160, to t = 30  26.8 s, 4.8e-5, 4.0e-5   8.6 s, 6.2e-5, 2.1e-5    2.5 s, 5.0e-5, 2.1e-5
+two stars of 19938, to t = 30  11.7 s, 4.4e-5, 7.5e-5   3.5 s, 9.1e-5, 4.1e-5    1.6 s, 8.4e-5, 4.1e-5
+stars of 1 and 0.5 Suns [1]_   73.4 s, 1.5e-4, 1.9e-4   24.0 s, 4.0e-5, 1.2e-5   5.3 s, 4.7e-5, 1.3e-5
+stars of 1 and 0.3 Suns [1]_   136 s, 9.4e-5, 9.4e-5    47.0 s, 2.3e-5, 8.2e-6   10.2 s, 1.8e-5, 8.2e-6
+two stars of 499860, to t = 30 506 s, 5.8e-5, 9.7e-5    143 s, 3.2e-5, 7.0e-6    33.5 s, 2.9e-5, 7.0e-6
 ============================== ======================== ======================== ========================
 
 .. [1] Parabolic, to t = 40.  The second star has 50160 particles, as heavy as those of the Sun (``rp = 0.8``), or 99954 that are 3.3 times lighter (``rp = 0.7``).
 
-On a GeForce RTX 4070 Ti SUPER, a card for PCs, the parabolic run takes 100 s with the defaults and 43 s with the setting above (63 threads), and 8.7 s with those for one GPU (8 threads).  ``energy0.sph`` has the same
-bytes as on the L40S.
+On a GeForce RTX 4070 Ti SUPER, a card for PCs, the parabolic run takes 100 s with the defaults.  The other two were measured there only with the steps of before (``cn1 = 0.3``, ``cn3 = 0.3``, ``nheatbal = 0``): 43 s
+with the setting above (63 threads) and 8.7 s with those for one GPU (8 threads), where the L40S took 27.7 and 6.1 s.
 
-How far from the right answer do they end?  Four of these collisions were made with much shorter steps and a more accurate tree too: ``nvpred = 3``, ``cn1 = 0.1``, ``cn3 = 0.05``, ``ngravorder = 4``, ``treeacc = 0.25``,
-``ngravbal = 1``.  The table says how far from that run they are at the end: the shift of one star as seen from the other, over their distance, and the relative
-difference of the largest density of a star (the worse of the two).  Its first column is for a run made in
-the same way with steps up to twice as long (``cn1 = 0.15``, ``cn3 = 0.1``, ``treeacc = 0.35``): as much as that the reference itself can be off.
+How far from the right answer do they end?  Four of these collisions were made with much shorter steps and a more accurate tree too, and with neither ``nheatbal`` nor ``ntie``: ``nvpred = 3``, ``cn1 = 0.1``,
+``cn3 = 0.05``, ``cnsteep = 0.2``, ``ngravorder = 4``, ``treeacc = 0.25``, ``ngravbal = 1``.  The table says how far from that run they are at the end: the shift of one star as seen from the other, over their distance,
+and the relative difference of the largest density of a star (the worse of the two).  Its first column is for a run made in the same way with longer steps (``cn1 = 0.15``, ``cn3 = 0.1``, ``cnsteep = 0.3``,
+``treeacc = 0.35``): as much as that the reference itself can be off.
 
 ============================ ================== ================== ================== ==================
 run                          longer steps       defaults           the setting above  and for one GPU
 ============================ ================== ================== ================== ==================
-parabolic, to t = 30         5.1e-4, 4e-4       2.3e-4, 1e-3       4.9e-4, 7e-4       2.3e-4, 4e-4
-hyperbolic, to t = 40        9.4e-5, below 1e-4 4.4e-4, 1e-4       1.6e-4, 3e-4       2.6e-4, 2e-4
-stars of 1 and 0.5 Suns [1]_ 2.2e-3, 9e-3       1.1e-2, 2e-1       1.2e-3, 3e-2       3.6e-3, 3e-2
-stars of 1 and 0.3 Suns [1]_ 2.1e-3, 2e-2       9.9e-4, 2e-2       1.1e-3, 1e-2       2.6e-3, 2e-2
+parabolic, to t = 30         3.0e-4, 8e-4       5.7e-4, 9e-4       8.3e-4, 4e-4       4.6e-4, 4e-4
+hyperbolic, to t = 40        4.0e-4, 1e-4       4.6e-4, 2e-4       6.0e-5, 2e-4       3.7e-4, 2e-4
+stars of 1 and 0.5 Suns [1]_ 4.7e-3, 9e-3       1.3e-2, 2e-1       4.2e-3, 8e-3       8.5e-3, 3e-2
+stars of 1 and 0.3 Suns [1]_ 1.1e-2, 4e-3       9.2e-3, 2e-2       1.2e-2, 1e-2       5.8e-3, 4e-3
 ============================ ================== ================== ================== ==================
 
 Where the stars merge, in the nearly head-on run and in the one with three Suns, every small difference grows: the runs agree in the energies, not in the place of each star.
 
 A long run shows more than a collision.  What is left of the nearly head-on one was followed further: with the defaults it gained 2.7e-4 of its energy in 75 units of time, and with the settings for one GPU it stayed
-within 8e-5 for 255.
+within 8.3e-5 for 255.
 
 A larger pair, nearer to a real one: a Sun of 999864 particles and a red dwarf of 0.57 solar masses and 400038 particles, nearly three times as dense on average, that both rotate (``nkernel = 0``, ``rp = 1.2``, ``e0 = 1.25``).  With the
-settings for one GPU it takes 149 s to t = 50 (14922 steps; energy within 3.3e-5, angular momentum within 1.3e-6), and with the defaults 624 s to t = 15.2 (10609 steps, 2.3e-5,
-2.2e-5).  At t = 15 the distance between the stars is the same to 1.0e-4.
+settings for one GPU it takes 111 s to t = 50 (10280 steps; energy within 2.1e-5, angular momentum within 4.8e-6), and with the defaults 624 s to t = 15.2 (10609 steps, 2.3e-5,
+2.2e-5).  At t = 15 the distance between the stars is the same to 4.7e-5.
 
 Before a new kind of run, do a short one with the defaults and one with these settings, and compare the energy column of ``energy*.sph`` and the quantities you need.  The settings were tried on collisions of
 stars whose particles have very different masses, as the code makes them (they follow the density: in the Sun of 99954 particles the heaviest is 1600 times the lightest, in that of 999864 particles 20000 times), with shared steps (``nblock = 0``).  A star at rest gains nothing from ``nvpred`` (its step is the one of ``cn1``); its relaxation gains from the others:
-to t = 40 a Sun of 99954 particles takes 12.2 s with the defaults, 10.0 s with the setting above and 2.8 s with that for one GPU, and its density profile stays the same to 6e-4.
+to t = 40 a Sun of 99954 particles takes 12.6 s with the defaults, 8.4 s with the setting above and 2.8 s with that for one GPU, and its density profile stays the same to 1.1e-3.
