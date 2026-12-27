@@ -3022,6 +3022,210 @@ def t_gpu_state(ctx):
                 os.environ[k] = v
     return 'the steps whose particles the CPU took from the device give the bytes of the others: ' + ', '.join(out)
 
+def t_gpu_devtree(ctx):
+    """ngravdevtree=1: the device makes the tree of the gravity itself, from the particles in the order of its curve.
+
+    The nodes are the cells of the curve on which the SPH of the device sorts the particles, not those of the tree that the CPUs make, so the last digits are others.  From one snapshot (a polytrope
+    whose particles are moved at random) the accelerations are compared with those of the direct sum: the error must be less than twice the one of the tree of the CPUs, with ngravorder=3 and
+    with 4 at a wider angle.  An unrelaxed polytrope must then have the same bytes, energies and dumps, whatever the CPUs do: with 1 and 4 threads, with the gravity started before the forces
+    (SPHGPU_GRAVFIRST: the smoothing lengths come from the CPU), without the direct results, the state from the device, the integration there or the forces in advance (SPHGPU_NODIRECT, _NOSTATE,
+    _NOINT, _NOAHEAD), with heavy leaves and a pool without room for them (STARSMASHER_TREE_HEAVY, and _POOL, which must not change it), with room for too few nodes, so that the tree is made again (STARSMASHER_TREE_NODES).
+    The visits whose stack has room for few entries only (STARSMASHER_TREE_STACK=k: the groups of leaves leave nothing, the leaves are divided, and a particle alone asks for the longer stack) have
+    other last digits, and the same bytes as with the longer stack from the first visit on (-k), also when the pool of the heavy leaves has no room in the same call.
+    So with ngravorder=3 and 4, with nvpred=3 and a wider first step of the smoothing lengths, with particles left to the CPU (SPHGPU_FLAGMOD), with ngravevery=4, in a
+    relaxation, and with a point particle.  So with ngravrebuild=k too, which makes the order of the curve, and with it the structure of the tree, every k steps: other bytes than those of k=1 and
+    the same energy, whatever the path (with SPHGPU_NOGRAVAHEAD and _DTWRONG too), and log0.sph counts the steps that kept the order; -1 is 16.  A run started from the checkpoint
+    gives the last dump of the one that went on, also with k=3, which does not divide the 1000 steps between two of them.  log0.sph counts the trees made by the device: all but
+    those of the start, and none with block steps, two devices, the SPH on the CPUs, ngravoverlap=0 or two processes, which have the bytes of ngravdevtree=0 (that is the default) and a
+    line that says so.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    names_env = ('SPHGPU_GRAVFIRST', 'SPHGPU_NODIRECT', 'SPHGPU_NOSTATE', 'SPHGPU_NOINT', 'SPHGPU_NOAHEAD', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'STARSMASHER_TREE_HEAVY', 'STARSMASHER_TREE_POOL',
+                 'STARSMASHER_TREE_NODES', 'STARSMASHER_TREE_STACK', 'SPHGPU_NOGRAVAHEAD', 'SPHGPU_DTWRONG')
+    saved = {k: os.environ.get(k) for k in names_env}
+    out, star = [], []
+    def go(tag, env, th=None, init=None, start=None, np=1, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('gdt_%s' % tag)
+        if init:
+            open(os.path.join(d, 'star.sph'), 'wb').write(star[0])
+            kw['init'] = init
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
+        p, e = run(ctx.exe, d, np=np, threads=th, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        m = re.search(r'the device made the tree of (\d+) of the (\d+) visits', open(os.path.join(d, 'log0.sph'), errors='replace').read())
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else (0, 0), d, p.stdout + p.stderr
+    o4 = dict(ngravorder=4, treeacc=0.6)
+    fast = dict(o4, nvpred=3, cn3='0.3d0', hnewton='3d-4')
+    hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
+    first, few = {'SPHGPU_GRAVFIRST': '1'}, {'STARSMASHER_TREE_NODES': '40'}
+    heavy = {'STARSMASHER_TREE_HEAVY': '24'}      # (a leaf that is divided has other last digits than one that is not: these runs are compared with each other)
+    small = dict(n=3000, treeacc=0.3, nleafgrav=8, tf=0.3, dtout=0.3)
+    short, longer = {'STARSMASHER_TREE_STACK': '32'}, {'STARSMASHER_TREE_STACK': '-32'}
+    # a run, and those that must have its bytes: (name, environment, settings)
+    groups = [('order3', {}, {}, [('t1', {}, dict(th=1)), ('t4', {}, dict(th=4)), ('first', first, {}), ('nodirect', {'SPHGPU_NODIRECT': '1'}, {}), ('nostate', {'SPHGPU_NOSTATE': '1'}, {}),
+                                  ('noint', {'SPHGPU_NOINT': '1'}, {}), ('noahead', {'SPHGPU_NOAHEAD': '1'}, {}), ('few', few, {})]),
+              ('order4', {}, o4, [('t1', {}, dict(th=1)), ('first', first, {}), ('few', few, {})]),
+              ('fast', {}, fast, [('first', first, {}), ('nostate', {'SPHGPU_NOSTATE': '1'}, {}), ('few', few, {})]),
+              ('long', {}, small, [('few', few, {})]),
+              # (leaves of 8 particles are more than the room of the first call has places for; of this star one of the 1700 changes if the angle of the tree made again has other last digits)
+              ('leaf8', {'STARSMASHER_TREE_NODES': '2000000'}, dict(o4, nleafgrav=8, n=7450, tf=0.1, dtout=0.1), [('few', few, {}), ('plain', {}, {})]),
+              ('heavy', heavy, small, [('pool', dict(heavy, STARSMASHER_TREE_POOL='20'), {}), ('few', dict(heavy, **few), {})]),
+              ('heavyfast', heavy, dict(fast, **dict(small, n=8000, treeacc=0.35)), [('pool', dict(heavy, STARSMASHER_TREE_POOL='20'), {}), ('few', dict(heavy, **few), {})]),
+              ('stack', longer, {}, [('short', short, {}), ('few', dict(longer, **few), {})]),
+              ('stackfast', longer, fast, [('short', short, {}), ('fewshort', dict(short, **few), {})]),
+              # (only a few particles of this star need more than 136 or 140 entries, in the parts of heavy leaves that find room when the call is made again)
+              ('heavystack', dict(heavy, STARSMASHER_TREE_STACK='-136'), dict(small, n=4000), [('pool', dict(heavy, STARSMASHER_TREE_STACK='136', STARSMASHER_TREE_POOL='20'), {})]),
+              ('heavystack2', dict(heavy, STARSMASHER_TREE_STACK='-140'), dict(small, n=4000), [('pool', dict(heavy, STARSMASHER_TREE_STACK='140', STARSMASHER_TREE_POOL='20'), {})]),
+              ('left', {'SPHGPU_FLAGMOD': '7'}, {}, [('first', dict(first, SPHGPU_FLAGMOD='7'), {}), ('few', dict(few, SPHGPU_FLAGMOD='7'), {})]),
+              ('every4', {}, dict(ngravevery=4), [('noint', {'SPHGPU_NOINT': '1'}, {}), ('first', first, {})]),
+              ('relax', {}, dict(nrelax=1, trelax=1.0), [('first', first, {})]),
+              ('point', {}, hole, [('t1', {}, dict(th=1)), ('first', first, {}), ('few', few, {})]),
+              ('hold4', {}, dict(ngravrebuild=4), [('t1', {}, dict(th=1)), ('t4', {}, dict(th=4)), ('first', first, {}), ('nodirect', {'SPHGPU_NODIRECT': '1'}, {}), ('nostate', {'SPHGPU_NOSTATE': '1'}, {}),
+                                                   ('noint', {'SPHGPU_NOINT': '1'}, {}), ('noahead', {'SPHGPU_NOAHEAD': '1'}, {}), ('nogravahead', {'SPHGPU_NOGRAVAHEAD': '1'}, {}), ('few', few, {})]),
+              ('hold16', {}, dict(fast, ngravrebuild=16), [('auto', {}, dict(ngravrebuild=-1)), ('first', first, {}), ('nostate', {'SPHGPU_NOSTATE': '1'}, {}), ('noint', {'SPHGPU_NOINT': '1'}, {}),
+                                                           ('dtwrong', {'SPHGPU_DTWRONG': '5'}, {}), ('few', few, {})]),
+              ('holdevery', {}, dict(fast, ngravrebuild=3, ngravevery=4), [('noint', {'SPHGPU_NOINT': '1'}, {}), ('first', first, {})]),
+              ('holdleft', {'SPHGPU_FLAGMOD': '7'}, dict(ngravrebuild=4), [('first', dict(first, SPHGPU_FLAGMOD='7'), {}), ('noint', {'SPHGPU_NOINT': '1', 'SPHGPU_FLAGMOD': '7'}, {})])]
+    done = {}
+    try:
+        # the error against the direct sum, from a snapshot whose particles are not on a lattice
+        snap = bytearray(go('start', {}, ngravtree=0, tf='0.012d0', dtout='0.006d0', n=8000)[1][0][1])
+        pos, rng = struct.unpack_from('<i', snap, 0)[0] + 8, random.Random(7)
+        for i in range(struct.unpack_from('<i', snap, 4)[0]):
+            q = struct.unpack_from('<5d', snap, pos + 4)
+            struct.pack_into('<3d', snap, pos + 4, *(q[c] + 0.05 * q[4] * rng.uniform(-1, 1) for c in range(3)))
+            pos += struct.calcsize(PART_FMT) + 8
+        def acc(tag, **kw):
+            r = go('acc_' + tag, {}, start=bytes(snap), **dict(dict(tf='0.02d0', dtout=-2, n=8000), **kw))
+            return read_dump(os.path.join(r[3], r[1][1][0]), full=True)[1], r[2]
+        ref = acc('direct', ngravtree=0)[0]
+        def err(a):
+            if max(abs(x[c] - y[c]) for x, y in zip(a, ref) for c in (0, 1, 2)) > 1e-5:
+                raise Fail('the runs from the snapshot are not at the same state')
+            return math.sqrt(sum((x[c] - y[c]) ** 2 for x, y in zip(a, ref) for c in (9, 10, 11)) / len(a))
+        for name, kw in (('ngravorder=3 at 0.45', {}), ('4 at 0.60', o4)):
+            c, (d, made) = err(acc('cpu%d' % len(out), **kw)[0]), acc('dev%d' % len(out), ngravdevtree=1, **kw)
+            if made[0] < 1 or err(d) > 2 * c:
+                raise Fail('%s: rms error of the acceleration %.2e with the tree of the device (%d of %d visits), %.2e with that of the CPUs' % ((name, err(d)) + made + (c,)))
+            out.append('rms error of the acceleration with %s: %.1e (tree of the CPUs %.1e)' % (name, err(d), c))
+        a, b = go('off', {}), go('off0', {}, ngravdevtree=0)
+        if a[:2] != b[:2] or a[2][0]:
+            raise Fail('ngravdevtree=0 changes the energies or a dump of the default')
+        star.append(a[1][-1][1])
+        for name, env, kw, others in groups:
+            r = done[name] = go(name, env, ngravdevtree=1, **kw)
+            if r[2][0] == 0 or r[2][0] < r[2][1] - 2 or 'ngravdevtree=1 needs' in r[4]:      # (the CPUs make those of the start)
+                raise Fail('%s: the device made the tree of %d of the %d visits' % ((name,) + r[2]))
+            for tag, env2, kw2 in others:
+                q = go(name + '_' + tag, env2, ngravdevtree=1, **dict(kw, **kw2))
+                if q[0] != r[0] or q[1] != r[1]:
+                    raise Fail('%s, %s: the energies or a dump are not those of the run without' % (name, tag))
+                if q[2][0] == 0:
+                    raise Fail('%s, %s: the device made no tree' % (name, tag))
+                if tag == 'pool' and 'the pool of' not in q[4]:
+                    raise Fail('%s, %s: the pool was never full' % (name, tag))
+                if tag.startswith('few') and 'it is made again' not in q[4]:
+                    raise Fail('%s, %s: the tree was not made again' % (name, tag))
+                if tag.endswith('short') and 'a visit needed more than 32 entries' not in q[4]:
+                    raise Fail('%s, %s: no visit asked for the longer stack' % (name, tag))
+            out.append('%s: %d of %d visits, the same bytes with %s' % ((name,) + r[2] + (', '.join(t for t, _, _ in others),)))
+        for name, plain in (('stack', 'order3'), ('stackfast', 'fast')):
+            if done[name][1] == done[plain][1]:
+                raise Fail('%s: every visit had room in the short stack' % name)
+        # the order that is held
+        for name, plain in (('hold4', 'order3'), ('hold16', 'fast'), ('holdleft', 'left')):
+            a, b = done[name], done[plain]
+            m = re.search(r'put the particles in the order of the curve: (\d+); steps that kept the order of before \(ngravrebuild\): (\d+)', open(os.path.join(a[3], 'log0.sph'), errors='replace').read())
+            drift = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(b[0][0][4])
+            if a[1] == b[1] or not m or int(m.group(2)) < 2 * int(m.group(1)):
+                raise Fail('%s: the order was not held (%s)' % (name, m.group(0) if m else 'no line in log0.sph'))
+            if abs(len(a[0]) - len(b[0])) > 2 or drift > 5e-5:
+                raise Fail('%s: the energy differs from that of ngravrebuild=1 by %.2e of the total (limit 5e-5), rows %d and %d' % (name, drift, len(a[0]), len(b[0])))
+            out.append('%s: the order made in %s steps and held in %s, energy within %.1e of that of ngravrebuild=1' % (name, m.group(1), m.group(2), drift))
+        for name, env, kw in (('block', {}, dict(nblock=1)), ('ndev2', {'SPHGPU_NDEV': '2'}, {}), ('cpu', {}, dict(ngpusph=0)), ('overlap0', {}, dict(ngravoverlap=0)), ('ranks2', {}, dict(np=2, ngravprocs=1))):
+            a, b = go(name, env, ngravdevtree=1, **kw), go(name + '_off', env, **kw)
+            if a[:2] != b[:2] or a[2][0]:
+                raise Fail('%s: the bytes are not those of ngravdevtree=0, or the device made %d trees' % (name, a[2][0]))
+            said = ['ngravdevtree=1 needs' in x for x in (a[4], open(os.path.join(a[3], 'log0.sph'), errors='replace').read())] + ['faster as one process' in a[4]]
+            if said != [name != 'ndev2'] * 2 + [name == 'ranks2']:      # (the two devices are those of a switch of the tests, which init does not know)
+                raise Fail('%s: the lines that say that the CPUs make the tree are missing, or too many: %s' % (name, said))
+            out.append('%s: none, the bytes of ngravdevtree=0' % name)
+        for k in (1, 3):
+            long = dict(fast, n=1000, tf=14, dtout='1.d30', ngravdevtree=1, ngravrebuild=k)
+            a = go('long%d' % k, {}, **long)
+            ck = os.path.join(a[3], 'restartrad.sph')
+            if not os.path.exists(ck):
+                raise Fail('ngravrebuild=%d: the run of %d rows wrote no checkpoint' % (k, len(a[0])))
+            b = go('restart%d' % k, {}, start=open(ck, 'rb').read(), **long)
+            x, y = a[1][-1][1], b[1][-1][1]
+            # (bytes 88..95 of the header are tjumpahead, which nothing reads back: see t_gpu_rebuild)
+            if len(x) != len(y) or x[:88] != y[:88] or x[96:] != y[96:]:
+                raise Fail('ngravrebuild=%d: the last dump of the run started from the checkpoint is not that of the run that went on' % k)
+        out.append('a run started from the checkpoint of step 1000 gives the last dump of the one that went on, with ngravrebuild=1 and 3')
+        p, e = run(ctx.exe, ctx.dir('gdt_bad'), np=1, **dict(base, ngravdevtree=2))
+        if (os.path.exists(e) and os.path.getsize(e) > 0) or 'ngravdevtree must be 0 or 1' not in p.stdout + p.stderr:
+            raise Fail('ngravdevtree=2 was not refused with its message\n%s' % (p.stdout + p.stderr)[-500:])
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return '; '.join(out)
+
+def t_gpu_error(ctx):
+    """An error of the GPU in the middle of a run: the CPUs go on with the SPH, and the run ends as it would have.
+
+    SPHGPU_ERROR=40 makes the 40th call of the forces end with an error, like the one of a device without memory, and -40 the 40th call of the smoothing lengths.  An unrelaxed polytrope is run so with
+    ngpusph=7, with the tree of the gravity made by the device too (ngravdevtree=1) and
+    with a gravity that is predicted in every other step too (ngravevery=4, and gravevtol=0: the two runs then predict it in the same
+    steps, whatever the error of the tree, which is not the same on the device and on the CPUs).  log0.sph must say that the CPUs have taken over, and the steps, the
+    energies and the last positions must be those of the run without the error, but for the rounding: the gravity too is that of the particles of each step.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf=1, dtout=1, n=4000, ngravtree=2, nleafgrav=24, ngpusph=7)
+    names_env = ('SPHGPU_ERROR',)
+    saved = {k: os.environ.get(k) for k in names_env}
+    def go(tag, env, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('ger_' + tag)
+        p, e = run(ctx.exe, d, np=1, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        return energies(e), read_dump(os.path.join(d, f[-1]))[1], open(os.path.join(d, 'log0.sph'), errors='replace').read()
+    out = []
+    try:
+        for tag, env, kw in (('double', {}, {}), ('devtree', {}, dict(ngravdevtree=1)), ('devtree_every4', {}, dict(ngravdevtree=1, ngravevery=4, gravevtol='0.d0'))):
+            a = go(tag, env, **kw)
+            for name, k, what in (('forces', 40, 'the pair sums (forces)'), ('smoothing lengths', -40, 'h, rho and neighbour lists')):
+                b = go('%s_%s' % (tag, name[:6]), dict(env, SPHGPU_ERROR=str(k)), **kw)
+                if not any('error of CUDA' in l for l in b[2].split('\n')):
+                    raise Fail('%s: log0.sph does not say that the GPU had an error in the %s' % (tag, name))
+                de = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(a[0][0][4])
+                dx = max(abs(v - w) for p, q in zip(a[1], b[1]) for v, w in zip(p[:3], q[:3]))
+                if abs(len(a[0]) - len(b[0])) > 1 or de > 3e-4 or dx > 1e-2:
+                    raise Fail('%s, an error in the %s: %d steps instead of %d, energies within %.1e (limit 3e-4), positions within %.1e (limit 1e-2)' % (tag, name, len(b[0]), len(a[0]), de, dx))
+                out.append('%s, %s: energies within %.1e, positions within %.1e' % (tag, name, de, dx))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the CPUs go on after an error of the GPU: ' + '; '.join(out)
+
 def t_point_mass(ctx):
     """With the tree the gravity of a point particle (a black hole) is a direct sum over all the particles, on the CPUs and on the GPU.
 
@@ -3512,6 +3716,8 @@ TESTS = {
     'gravity_device':   t_gravity_device,
     'gpu_direct':       t_gpu_direct,
     'gpu_state':        t_gpu_state,
+    'gpu_devtree':      t_gpu_devtree,
+    'gpu_error':        t_gpu_error,
     'gravity_every':    t_gravity_every,
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,

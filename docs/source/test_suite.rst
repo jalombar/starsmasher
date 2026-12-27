@@ -225,6 +225,18 @@ something changed.  These tell you whether the answer is right.
      - The CPUs take the advanced particles from the GPU: the energies, the dumps, the
        checkpoint and the lines of ``log0.sph`` about the particles are those of
        ``SPHGPU_NOSTATE = 1``, in cases like those of ``gpu_direct``.
+   * - ``gpu_devtree``
+     - ``ngravdevtree = 1``, the gravity tree built by the GPU: against the direct sum
+       its errors are less than twice those of the tree of the CPUs, with ``ngravorder``
+       of 3 and 4; the bytes do not depend on the number of threads, on what is sent
+       back to the CPUs, or on the memory for the tree; a run started from a checkpoint
+       gives the last dump of the one that went on, also with ``ngravrebuild = 3``;
+       where the CPUs build the tree the bytes are those of ``ngravdevtree = 0``, and
+       ``log0.sph`` says so.
+   * - ``gpu_error``
+     - After an error of the GPU in the middle of a run (``SPHGPU_ERROR``) the CPUs go
+       on, ``log0.sph`` says so, and the results are those of the run without the error
+       except for roundoff.
    * - ``gravity_every``
      - ``ngravevery = k`` calculates the gravity at most once every ``k`` steps and
        predicts it in between: ``k = 1`` gives the bytes of the default; with a larger

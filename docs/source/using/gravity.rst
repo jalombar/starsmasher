@@ -195,6 +195,28 @@ The structure is also rebuilt after each ``restartrad.sph`` is written, so that 
 from that file gives the same results as one that continued, and whenever the number of
 particles changes.  The setting has no effect with block time steps or with the direct sum.
 
+Building the tree on the GPU
+----------------------------
+
+With ``ngravtree = 2`` the CPUs build the tree and the GPU walks it.  With
+``ngravdevtree = 1`` the GPU builds the tree as well, so the time for the gravity no longer
+depends on the number of threads.  This requires that the SPH is done on the GPU (``ngpusph``
+above 0), with one rank, one GPU (``ngpuperrank = 1``) and shared time steps, and that
+``ngravoverlap`` is not 0.  Otherwise the CPUs build the tree, and ``log0.sph`` says so.  They
+also build it at the first step of every run.
+
+* The tree is a different one: its nodes are cells of the space-filling curve along which the
+  GPU sorts the particles.  The accuracy is similar to that of the other tree for the same
+  ``treeacc``, but the results are not bit-for-bit the same.
+* With ``ngravorder = 4`` the opening criterion is based on the size of the first neglected
+  term, and ``treeacc`` sets the tolerance.  Light nodes are accepted at a wider angle than
+  heavy ones.
+* With ``ngravrebuild = k`` the GPU sorts the particles once every ``k`` steps.
+  ``ngravrebuild = -1`` is then 16, whatever the number of threads.
+
+The results do not depend on the number of threads, and a restarted run gives the same
+results as one that was not interrupted.
+
 Calculating the gravity less often
 ----------------------------------
 

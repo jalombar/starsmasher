@@ -318,6 +318,7 @@
       subroutine gpusph_usable(why,part)
       include 'starsmasher.h'
       integer why,part,ok,ierr
+      logical, external :: gt_devorder
       if(gs_state.eq.0) then
          call gpu_sph_available(ok)
          if(ok.eq.0) then
@@ -330,6 +331,7 @@
             call gpu_sph_setup(myrank/((nprocs+ppn-1)/ppn),ngpuperrank,ngravprocs,ierr)
             if(ierr.eq.0) call gpu_sph_tables(ntab,gtab,dgdhtab,wtab,dwdhtab,dphidhtab,ctab,ierr)
             if(ierr.eq.0) call gpu_sph_ftables(ntab,dwtab,dgtab,ierr)
+            call gpu_sph_tree_grid(merge(1,0,gt_devorder()))
             if(ierr.eq.0) then
                gs_state=1
                call gpusph_ranks
@@ -909,13 +911,16 @@
       call gpu_sph_many_stats(s)
       write(69,'(a,i0,a,i0,a,i0)') 'ngpusph: particles with more than ',s(3),' candidates: ',s(1),&
            '; particles left to the CPUs: ',s(2)
+      call gpu_sph_order_stats(s)
+      if(s(2).gt.0) write(69,'(a,i0,a,i0)') 'ngpusph: steps that put the particles in the order of the curve: ',s(1),&
+           '; steps that kept the order of before (ngravrebuild): ',s(2)
       call flush(69)
       end subroutine gpusph_report
 
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
       include 'starsmasher.h'
-      integer(8) s(20),sd(3)
+      integer(8) s(20),sd(5)
       if(.not.gi_on .or. myrank.ne.0) return
       call gpu_sph_int_stats(s)
       write(69,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'integration on the device: steps asked ',gi_ncall,', started ',s(1),&
@@ -934,6 +939,8 @@
       write(69,'(a,i0,a,i0)') 'integration on the device: results put in the arrays of the CPU by the device in steps ',sd(1),&
            ', the accelerations made again by the CPU in ',sd(2)
       write(69,'(a,i0)') 'integration on the device: steps whose corrector and next predictor were left to the device ',sd(3)
+      if(sd(4).gt.0) write(69,'(a,i0,a,i0)') 'integration on the device: visits of the tree of the gravity queued behind the &
+           &smoothing lengths ',sd(4),', used ',sd(5)
       call flush(69)
       end subroutine gi_report
 
