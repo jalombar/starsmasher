@@ -153,6 +153,11 @@ something changed.  These tell you whether the answer is right.
        spheres reach a good part of it, and three regions drawn together) run a few tens of steps with ``ngpusph`` 1, 3 and 7, with block steps, with two devices
        (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
        particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.
+   * - ``gpu_direct``
+     - With one device the results go straight to the arrays of the CPU: an unrelaxed polytrope gives the bytes of ``SPHGPU_NODIRECT = 1`` with 1 and 4 threads, with
+       ``ngravorder = 4``, ``ngravrebuild``, ``nvpred`` 2 and 3 and ``hnewton``, with the forces in single precision, with particles left to the CPU, with the switches of the
+       step (``SPHGPU_FASTDP``, ``_NOAHEAD``, ``_NODTDEV``, ``_DTWRONG``, ``_TREESPLIT``), in a relaxation, with visits of the gravity that are done again and with a point
+       particle; ``log0.sph`` counts the steps, and there are none where it cannot be done.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make

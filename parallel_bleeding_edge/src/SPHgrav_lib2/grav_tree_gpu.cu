@@ -1351,6 +1351,8 @@ unsigned char *h_need = NULL;
 int4 *h_ni = NULL;
 int *h_work = NULL;
 D4 *h_out = NULL;
+bool t_leave = false;       // the next launch leaves the results on the device (gpu_tree_leave_)
+bool t_here = true;         // the results of the last visit are, or will be when it has been waited for, in h_out
 float *h_ph = NULL, *h_nh = NULL;   // 2h of the particles and of the nodes, when the rest was sent before them (gpu_tree_send_)
 int *h_gind = NULL;                 // the particle at each place of the tree, from 1 (gpu_tree_order_buf_)
 size_t cap_gind = 0;
@@ -1729,6 +1731,7 @@ void redo_call(TreeDev &d, const int k)
   CUDA_SAFE_CALL(cudaMemcpyAsync(h_out + d.plo, d.out + d.plo, (size_t)(d.phi - d.plo + 1) * sizeof(D4), cudaMemcpyDeviceToHost, 0));
   CUDA_SAFE_CALL(cudaMemcpyAsync(&t_host_st[k], d.st, sizeof(TreeStats), cudaMemcpyDeviceToHost, 0));
   CUDA_SAFE_CALL(cudaDeviceSynchronize());
+  if (t_nd == 1) t_here = true;
 }
 
 // the division of nw leaves among nd devices in proportion to their speed (largest remainder; one leaf at least for each when there are enough)
@@ -1952,6 +1955,8 @@ extern "C"
     t_sent = 0;
     const bool src = t_src;
     t_src = false;
+    t_here = !(t_leave && nd == 1);
+    t_leave = false;
     if (src && (nd != 1 || t_order != n || nwork <= 0))
     {
       fprintf(stderr, "\nStarSmasher: the tree gravity on the gpu was launched without the order of its particles.\n\n");
@@ -2088,7 +2093,7 @@ extern "C"
         CUDA_SAFE_CALL(cudaEventRecord(d.em, 0));
       if (d.cnt > 0)
       {
-        CUDA_SAFE_CALL(cudaMemcpyAsync(h_out + d.plo, d.out + d.plo, (size_t)(d.phi - d.plo + 1) * sizeof(D4), cudaMemcpyDeviceToHost, 0));
+        if (t_here) CUDA_SAFE_CALL(cudaMemcpyAsync(h_out + d.plo, d.out + d.plo, (size_t)(d.phi - d.plo + 1) * sizeof(D4), cudaMemcpyDeviceToHost, 0));
         CUDA_SAFE_CALL(cudaMemcpyAsync(&t_host_st[k], d.st, sizeof(TreeStats), cudaMemcpyDeviceToHost, 0));
       }
       CUDA_SAFE_CALL(cudaEventRecord(d.e3, 0));
@@ -2113,6 +2118,36 @@ extern "C"
     *out = (void *)d.out;
     *ev = (void *)d.em2;
     return 1;
+  }
+
+  // on=1: the results of the next visit stay on the device (one device): the SPH library, which reads them there (gpu_tree_dev_), gives them to the CPU itself
+  void gpu_tree_leave_(int on)
+  {
+    t_leave = on != 0;
+  }
+
+  // The results of the last visit are wanted in the memory of the host after all: the copy is queued if the launch did not (gpu_tree_wait_, called next, waits for it too)
+  void gpu_tree_bring_()
+  {
+    if (t_here) return;
+    t_here = true;
+    int cur = 0;
+    CUDA_SAFE_CALL(cudaGetDevice(&cur));
+    TreeDev &d = tdev[0];
+    CUDA_SAFE_CALL(cudaSetDevice(d.dev));
+    if (d.cnt > 0)
+    {
+      CUDA_SAFE_CALL(cudaMemcpyAsync(h_out + d.plo, d.out + d.plo, (size_t)(d.phi - d.plo + 1) * sizeof(D4), cudaMemcpyDeviceToHost, 0));
+      if (d.events)
+      {
+        CUDA_SAFE_CALL(cudaEventRecord(d.e3, 0));
+      }
+      if (!t_pending)
+      {
+        CUDA_SAFE_CALL(cudaDeviceSynchronize());
+      }
+    }
+    CUDA_SAFE_CALL(cudaSetDevice(cur));
   }
 
   // Wait for the call in flight.  ierr: 0, 1 if the stack had no room, 2 if the pool of the chunks had none, -1 if the results are right but the call had to be done again (who has

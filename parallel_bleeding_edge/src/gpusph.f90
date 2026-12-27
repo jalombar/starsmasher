@@ -79,6 +79,10 @@
 !     gw_fsend: the velocities are sent to the device while it solves (gpu_sph_fearly), for the forces that follow (set by gpusph_rhoh when the
 !     lists stay on the device and the caller of rho_and_h has set gw_vkept)
       logical, save :: gw_fsend=.false.
+!     The results straight to the arrays of the CPU (Direct in SPHgrav_lib2/sph_gpu.cu; SPHGPU_NODIRECT=1 turns it off): gw_dlate: uvdots is called by advance, which waits
+!     itself for what is still on its way when uvdots returns; gs_dirask: uvdots takes the accelerations that the GPU made; gs_direct: they are, or will be, in vxdot, vydot
+!     and vzdot, and the gravity in gx, gy, gz and grpot (from the forces to the end of uvdots)
+      logical, save :: gw_dlate=.false., gs_dirask=.false., gs_direct=.false., gs_dirset=.false.
 !     gw_vkept: the caller of rho_and_h says that nothing writes the velocities and u between that call and the forces that follow it (advance
 !     does; eatem, which takes a half step back in between, does not, and its forces send them as they are then)
       logical, save :: gw_vkept=.false.
@@ -125,7 +129,7 @@
       integer ierrf
       if(gw_fsend) call gpu_sph_fearly(n,vx,vy,vz,u,ierrf)
       if(gw_kd) call rhoh_early_kd
-      if(gw_few) call rhoh_early_few(gs_nlist,gs_list)
+      if(gw_few) call rhoh_early_few(gs_nlist,gs_list,hp0)
       if(gw_tree) call tree_early_struct(gw_ffirst)
       end subroutine gpusph_work
 
@@ -192,7 +196,8 @@
       end subroutine gpusph_eosfew
 
 !     the pressures p and the temperatures tt that the device made, for the CPUs: what pressure leaves, but that the m particles idx (from 0)
-!     are made here.  chk=1 (SPHGPU_INTCHECK): the CPUs make all of them, and the run stops at a difference
+!     are made here.  chk=1 (SPHGPU_INTCHECK): the CPUs make all of them, and the run stops at a difference.  chk=2: the device has put them
+!     in por2 and tempcache itself
       subroutine gpusph_eosget(p,tt,m,idx,chk) bind(C, name='gpusph_eosget_cb')
       include 'starsmasher.h'
       real(c_double) p(*),tt(*)
@@ -201,7 +206,7 @@
       logical, allocatable :: mine(:)
       integer i,k
       if(.not.gw_pres) return
-      if(chk.ne.0) then
+      if(chk.eq.1) then
          call pressure
          gw_pres=.false.
          allocate(mine(n))
@@ -219,6 +224,8 @@
          return
       endif
       call pressure_memo_set
+      tmemo_all=chk.eq.2
+      if(chk.ne.2) then
 !$omp parallel do schedule(static)
       do i=n_lower,n_upper
          por2(i)=p(i)
@@ -229,6 +236,7 @@
             tmemo_mu(i)=meanmolecular(i)
          endif
       enddo
+      endif
       gmaxdev=0.d0
 !$omp parallel do schedule(static) reduction(max:gmaxdev) if(m.gt.200)
       do k=1,m
@@ -414,6 +422,7 @@
       hdarg=2.d-5
       if(hnewton.gt.0.d0) hdarg=1.d-2
       call gpu_sph_hnewton(hnarg,hdarg)
+      if(.not.gs_dirset) call gpusph_dset
       call gpu_sph_rhoh(n,n_lower,n_upper,nmax,x,y,z,am,u,hp,divv,rho,bonet_omega,bonet_0mega,bonet_psi,bonet_wn,zeta,nn,first,&
            gs_flag,list,listcap,ltot,dt,hfloor,nnopt,nselfgravity,skinarg,skiplist,workfn,ierr)
       gi_pending=.false.
@@ -437,6 +446,9 @@
          if(size(gs_list).lt.nown) deallocate(gs_list)
       endif
       if(.not.allocated(gs_list)) allocate(gs_list(nown))
+!     (the library may have them already)
+      call gpu_sph_left(nflag,gs_list)
+      if(nflag.lt.0) then
       allocate(tcnt(0:max(max_threads_gs(),1)))
       nflag=0
 !$omp parallel default(shared) private(nthl,tid,tlo,thi,c,k,io)
@@ -468,8 +480,9 @@
          endif
       enddo
 !$omp end parallel
-      gs_nlist=nflag
       deallocate(tcnt)
+      endif
+      gs_nlist=nflag
       done=.true.
 !     (with particles the CPU solves, the devices hold the data too when there are several: the library says so, and the forces
 !     take what the CPU made of those particles to the devices; otherwise the forces read the arrays of the CPU)
@@ -499,6 +512,36 @@
          ltot=0
       endif
       end subroutine gpusph_rhoh
+
+!     once: the arrays that the GPU may write itself, when what it needs for that is so for the whole run (one rank, shared steps, the forces from the lists on the GPU
+!     and the gravity of the tree on the GPU)
+      subroutine gpusph_dset
+      include 'starsmasher.h'
+      real*8 uijmax(nmax)
+      common/uijmax/ uijmax
+      double precision divv(nmax)
+      common/commdivv/divv
+      gs_dirset=.true.
+      if(nprocs.ne.1 .or. nblock.ne.0 .or. ngr.eq.0 .or. ngravtree.ne.2 .or. nusegpus.ne.1) return
+      if(gpusph_skiplist().ne.1) return
+      call gpu_sph_direct_arrays(nmax,vxdot,vydot,vzdot,gx,gy,gz,grpot,udot,uijmax,divv,por2,tempcache)
+      end subroutine gpusph_dset
+
+!     the accelerations of this step that the GPU has made (gs_direct): waits for them.  If the visit of the gravity had to be done again they are not the right ones: the
+!     sums of the pairs (mvx..mgz) and the gravity come to the CPU as without this, and gs_direct is cleared
+      subroutine gpusph_dend(mvx,mvy,mvz,mgx,mgy,mgz)
+      include 'starsmasher.h'
+      real*8 mvx(*),mvy(*),mvz(*),mgx(*),mgy(*),mgz(*)
+      logical again
+      call gt_visit_end(again)
+      if(again) then
+         call gpu_sph_direct_undo(n,mvx,mvy,mvz,mgx,mgy,mgz)
+         call gt_visit_take(gx,gy,gz,grpot)
+         gs_direct=.false.
+      else
+         call gpu_sph_direct_wait(1)
+      endif
+      end subroutine gpusph_dend
 
 !     1 if the lists stay on the GPU (the forces read them there): shared steps, no check against the CPU, the forces can be done on the GPU in this run (the same
 !     reasons as in gpusph_forces), and the CPU does not need them (tstep calls vdotsm when cn2 or cn4 is finite, see needvdotsm, which sums over list())
@@ -782,7 +825,7 @@
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
       include 'starsmasher.h'
-      integer(8) s(20)
+      integer(8) s(20),sd(2)
       if(.not.gi_on .or. myrank.ne.0) return
       call gpu_sph_int_stats(s)
       write(69,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'integration on the device: steps asked ',gi_ncall,', started ',s(1),&
@@ -797,6 +840,9 @@
       write(69,'(a,i0,a,i0)') 'integration on the device: forces queued behind the smoothing lengths ',s(17),', used ',s(18)
       write(69,'(a,i0,a,i0)') 'integration on the device: went on with the dt made there ',s(19),&
            ' times, dt with other bits than the one of the CPU ',s(20)
+      call gpu_sph_direct_stats(sd)
+      write(69,'(a,i0,a,i0)') 'integration on the device: results put in the arrays of the CPU by the device in steps ',sd(1),&
+           ', the accelerations made again by the CPU in ',sd(2)
       call flush(69)
       end subroutine gi_report
 
@@ -875,7 +921,7 @@
       subroutine gpusph_forces(nloop,alpha1,beta1,mvx,mvy,mvz,mgx,mgy,mgz,done)
       include 'starsmasher.h'
       include 'mpif.h'
-      integer nloop
+      integer nloop,ndir
       real*8 alpha1,beta1
       real*8 mvx(*),mvy(*),mvz(*),mgx(*),mgy(*),mgz(*)
       logical done
@@ -979,6 +1025,9 @@
       if(nt.gt.0) then
 !        (the device may go on by itself from the forces: the integration of the step, with the candidates of dt, see gi_arm)
          call gi_arm
+         ndir=0
+         if(gs_dirask) ndir=1
+         call gpu_sph_direct_ask(ndir)
          call steepcon(sk,sc,sf)
          call gpu_sph_steep(sk,sc,sf)
          call gpu_sph_forces(n,nmax,nt,nloop,ncontig,gtp,gtiw,x,y,z,vx,vy,vz,am,u,hp,rho,por2,bonet_omega,bonet_0mega,bonet_psi,&
@@ -986,6 +1035,8 @@
               mvx,mvy,mvz,mgx,mgy,mgz,udot,uijmax,divv,nlarge,workfn,ierr)
          call gpusph_pres
          gw_late=.false.
+         call gpu_sph_direct_now(ndir)
+         gs_direct=ierr.eq.0 .and. ndir.eq.1
          if(ierr.ne.0) then
             call gpusph_fail(7)
             call gpusph_say(what,7,2)

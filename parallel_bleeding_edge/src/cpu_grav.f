@@ -607,6 +607,46 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
+c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the CUDA library has it, this build does not
+      subroutine gpu_sph_direct_arrays(nm,ax,ay,az,g1,g2,g3,g4,ud,uj,dv,
+     $     po,te)
+      integer nm
+      real*8 ax(*),ay(*),az(*),g1(*),g2(*),g3(*),g4(*),ud(*),uj(*)
+      real*8 dv(*),po(*),te(*)
+      end
+
+      subroutine gpu_sph_direct_ask(yes)
+      integer yes
+      end
+
+      subroutine gpu_sph_direct_now(yes)
+      integer yes
+      yes=0
+      end
+
+      subroutine gpu_sph_direct_wait(what)
+      integer what
+      end
+
+      subroutine gpu_sph_direct_undo(n,mvx,mvy,mvz,mgx,mgy,mgz)
+      integer n
+      real*8 mvx(*),mvy(*),mvz(*),mgx(*),mgy(*),mgz(*)
+      end
+
+      subroutine gpu_sph_left(m,list)
+      integer m,list(*)
+      m=-1
+      end
+
+      subroutine gpu_sph_direct_stats(s)
+      integer*8 s(*)
+      s(1)=0
+      s(2)=0
+      end
+
+      subroutine gpu_tree_bring
+      end
+
       subroutine gpu_sph_many_stats(s)
       integer*8 s(*)
       s(1)=0

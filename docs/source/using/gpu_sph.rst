@@ -300,6 +300,12 @@ Measured with the same dumps, alternated with the code of the section before: on
 threads on 28 cores (5 repetitions, medians) the CPUs are not the limit and the gain is small: the first three go from 8.56 to 8.47 ms (-1%), from
 7.84 to 7.76 (-1%) and from 12.48 to 12.12 (-3%).
 
+The results straight to the arrays of the CPU (one device)
+----------------------------------------------------------
+
+With one rank, one device, shared steps, ``ngpusph = 7`` and the tree of the gravity on the GPU (``ngravtree = 2``) the device writes its results where the CPU wants them, in the order of the particles: the smoothing lengths, the
+densities, the pressures, ``div v``, ``du/dt``, the accelerations and the potential.  The threads no longer put them in place.  ``SPHGPU_NODIRECT=1`` turns it off.
+
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
 
@@ -329,4 +335,8 @@ Checking and measuring
   of K GPUs.
 * ``SPHGPU_FLAGMOD=K`` (a test of the code, not for a run): every Kth particle is left to the CPU as if it had too many candidates, to
   check that the particles solved by the CPU and by the GPU in the same step give the same bits as the CPU alone.
-* ``SPHGPU_NOMANY=1`` leaves the particles with more than 128 candidates to the CPUs, as before; ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of them.  The bits must stay the same.
+* Switches that send a part of the work back to the way it was done before, to look for the cause of a difference.  With each of them the bits must stay the same:
+  ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs),
+  ``SPHGPU_NODIRECT`` (the section above),
+  ``SPHGPU_NOSORTAHEAD`` (the sort of the terms of the pairs not queued in advance),
+  each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates.

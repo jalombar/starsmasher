@@ -24,7 +24,7 @@ c=======================================================================
       common/uijmax/ uijmax
       real*8 dwijin,pijin,sxijin,syijin,szijin,divin, diwkin
       real*8 sxijingc,syijingc,szijingc
-      logical switchedav,gdone,fuseacc,zlate
+      logical switchedav,gdone,fuseacc,zlate,gtaken
       double precision divv(nmax)
       common/commdivv/divv
       integer mylength, mygravlength
@@ -114,14 +114,10 @@ c  be made on the GPU for every particle, one rank and shared steps:
 c  they are written over whole then, and cleared below if the GPU did not
 c  make them after all)
       zlate=iand(ngpusph,2).ne.0 .and. nprocs.eq.1 .and. nblock.eq.0
-      if(.not.zlate) call uvzero(n,myvxdot,myvydot,myvzdot,myvxdotgc,
-     $     myvydotgc,myvzdotgc)
-!$omp parallel do schedule(static) private(i)
-      do i=1,n
-c     block steps: an inactive particle keeps its uijmax (tstep uses it)
-         if(actblk(i)) uijmax(i)=0.d0
-         udot(i)=0.d0
-      end do
+      if(.not.zlate) then
+         call uvzero(n,myvxdot,myvydot,myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
+         call uvzero2(uijmax)
+      endif
 
       if (nrelax.eq.1 .and.t.lt.treloff) then
          if(myrank.eq.0)write(69,*)
@@ -146,11 +142,15 @@ c     the pair loop, by chunks of particles on the threads (uvpairs, below),
 c     or on the GPU (bit 2 of ngpusph, gpusph.f90), which leaves the same
 c     arrays (and with ngpusphcheck=2 runs uvpairs too, to compare)
       gdone=.false.
+c     (in a step of advance the GPU may put the accelerations and the gravity in vxdot.. and gx.. itself: gs_direct says that it did)
+      gs_dirask=fuseacc .and. gw_dlate
       if(iand(ngpusph,2).ne.0)
      $     call gpusph_forces(nloop,alpha1,beta1,myvxdot,myvydot,
      $     myvzdot,myvxdotgc,myvydotgc,myvzdotgc,gdone)
-      if(.not.gdone .and. zlate) call uvzero(n,myvxdot,myvydot,myvzdot,
-     $     myvxdotgc,myvydotgc,myvzdotgc)
+      if(.not.gdone .and. zlate) then
+         call uvzero(n,myvxdot,myvydot,myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
+         call uvzero2(uijmax)
+      endif
       if(.not.gdone) call uvpairs(nloop,alpha1,beta1,myvxdot,myvydot,
      $     myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
 c      write(6,'(a)')'hydrompi'
@@ -328,8 +328,12 @@ c     one collective gives every rank the whole array (formerly one gather per r
 c      write(6,'(a)')'hydrompi_complete'
       if(ngr.ne.0 .and. myrank.lt.ngravprocs)then
          if(myrank.eq.ngravprocs-1) call wall_time(time0)
+         gtaken=gs_direct
+         if(gs_direct) call gpusph_dend(myvxdot,myvydot,myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
 c     (ngravevery>1: in the steps between two calculations the gravity is predicted, gravrate.f90)
-         if(gr_pred .and. gr_instep) then
+         if(gtaken) then
+            continue
+         else if(gr_pred .and. gr_instep) then
             if(nusegpus.eq.1) then
                call gr_predict(ntot,ngrav_lower,ngrav_upper,gx,gy,gz,grpot)
             else
@@ -405,7 +409,10 @@ c     to all processes
 
 c     Now that scaleheight has been calculated, we can include all
 c     relevant terms in the calculation of the acceleration:
-      if(fuseacc) then
+      if(gs_direct) then
+c        (they are there)
+         continue
+      else if(fuseacc) then
 !$omp parallel do simd schedule(static)
          do i=1,n
             vxdot(i)=(myvxdot(i)+gx(i))+myvxdotgc(i)
@@ -427,6 +434,7 @@ cc     if this is a relaxation calculation, add centrifugal and drag forces:
 c      if (nrelax.ne.0 .and. .not. gonedynamic ) then
           call relax        ! add drag and fictitious forces if necessary
 c     endif
+      gs_direct=.false.
 
       if(switchedav)then
          alpha=0.d0
@@ -946,6 +954,20 @@ c     the terms on the neighbours added to the accelerations in the order of the
       end
 
 c     the sums of the pairs are cleared (uvdots)
+      subroutine uvzero2(uijmax)
+c     clears du/dt and uijmax before the sums over the pairs
+      include 'starsmasher.h'
+      real*8 uijmax(nmax)
+      integer i
+!$omp parallel do schedule(static) private(i)
+      do i=1,n
+c     block steps: an inactive particle keeps its uijmax (tstep uses it)
+         if(actblk(i)) uijmax(i)=0.d0
+         udot(i)=0.d0
+      end do
+      return
+      end
+
       subroutine uvzero(m,ax,ay,az,bx,by,bz)
       implicit none
       integer m,i

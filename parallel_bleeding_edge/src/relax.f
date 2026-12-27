@@ -1,4 +1,5 @@
       subroutine relax
+      use gpusph_mod, only: gs_direct
       include 'starsmasher.h'
       integer i
       real*8 trelaxuse,trelaxmin,trelaxmax
@@ -120,7 +121,8 @@ c     run left at trelax=0 now skips the block above, so without this test it
 c     would read trelax0auto before anything set it.
       if(trelax.eq.0.d0 .and. autodone) trelaxeff=trelax0auto
 
-      if (nrelax.eq.1) then
+c     (gs_direct: the accelerations that the GPU made have the drag in them)
+      if (nrelax.eq.1 .and. .not.gs_direct) then
          trelaxuse=trelaxeff
          trelaxmin=1.d30
          trelaxmax=-1.d30
