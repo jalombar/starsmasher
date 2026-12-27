@@ -95,6 +95,10 @@
 !     nheatbal=1: du/dt pays for the work of the forces with the velocity that the corrector makes, not with the predicted one (heatbal.f90)
       integer nheatbal
       common/heatbalpar/nheatbal
+!     ntie>0: up to ntie light particles go with their neighbours where they ask for the shortest steps; tielight: what a light one is (tie.f90)
+      integer ntie
+      real*8 tielight
+      common/tiepar/tielight,ntie
 !     cnsteep: a particle swings in its own density by at most this many radians in a step (steepfac of balAV3.f; 0: off)
       real*8 cnsteep
       common/cnsteeppar/cnsteep

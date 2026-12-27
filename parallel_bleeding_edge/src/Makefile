@@ -217,7 +217,7 @@ NNMAX ?= $(DEFAULT_NNMAX)
 NTAB ?= $(DEFAULT_NTAB)
 
 # ---------------------------------------------------------------- objects ----
-FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o gravrate.o gravbal.o velpred.o heatbal.o eos_table_data.o riemann_data.o kdtree2.o advance.o balAV3.o  \
+FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o gravrate.o gravbal.o velpred.o heatbal.o tie.o eos_table_data.o riemann_data.o kdtree2.o advance.o balAV3.o  \
         blockstep.o                                              \
         getderivs.o getTemperature.o                             \
         initialize_hyperbolic.o init.o kernels.o                 \
@@ -255,10 +255,14 @@ gravbal.o: FFLAGS += -ffp-contract=off
 velpred.o: FFLAGS += -ffp-contract=off
 # heatbal.f90 (nheatbal=1) for the same reasons: the gpu makes the same du/dt
 heatbal.o: FFLAGS += -ffp-contract=off
+# and tie.f90 (ntie>0)
+tie.o: FFLAGS += -ffp-contract=off
+tie.o: omp_utils.o velpred.o
 hgcpu.o: FFLAGS += -cpp $(HGDEFS)
 hgroup.o: kdtree2.o
 advance.o: hgroup.o gpusph.o gravrate.o velpred.o
 gpusph.o init.o output.o: velpred.o
+gpusph.o: tie.o
 balAV3.o gpusph.o gravtree.o init.o main.o output.o: gravrate.o
 balAV3.o: gravbal.o heatbal.o
 main.o: gpusph.o

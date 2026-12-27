@@ -603,13 +603,101 @@ this is the file that says what the code thought it was doing at the time.
 
    There is nothing to gain where a single particle sets the step.  In A one light hot
    particle, which has sunk into the star, does it alone from t=6 to the end of the
-   run, with ``nheatbal`` and without, and it is ``cnsteep`` that limits it.
+   run, with ``nheatbal`` and without, and it is ``cnsteep`` that limits it (``ntie``,
+   below, is for this).
 
    It is for ``nintvar=2`` and shared steps, without cooling; with ``nintvar=1``,
    ``nblock=1`` or ``ncooling`` it is turned off, with a line in ``log0.sph``.  While
    a relaxation with ``nrelax=1`` takes the heat of the viscosity away (before
    ``treloff``) nothing is paid.  In a binary that is held (``nrelax=2`` or 3) it
    adds less than a tenth to the little heat that such a relaxation makes.
+
+   **One light hot particle can set the step of all (ntie).**  Where two stars touch,
+   the viscosity heats some of the lightest particles of their surfaces to tens or
+   hundreds of times the temperature of the gas around them.  They fall into the
+   stars and stay as they are: nothing shocks them any more, and nothing conducts
+   their heat away.  Each swings in the small hole that its own pressure keeps open,
+   several times faster than anything else in the star moves, and the shared step has
+   to follow it.  In the collision A of the last table one such particle, 4e-9 of the
+   mass, makes the step five times shorter from t=6 to the end of the run.
+
+   With ``ntie=256`` such particles go with the flow of their neighbours.  In each
+   step the code looks at the particles with the shortest limits, at most ``ntie`` of
+   them.  One is light if its mass is less than ``tielight`` (0.1) times the mean mass
+   of its neighbours, and its internal energy (the mass times ``u``) less than 16 times
+   the mean one of its neighbours: a particle with more would blow them away, and has
+   to be followed.  The step is that of the first one that is not light, at most 16
+   times the shortest limit.  The light ones that would need a shorter step go with
+   their neighbours, and among them to the place where the pressure leaves them at
+   rest, without swinging about it:
+
+   .. math::
+
+      {\bf v}_i\;\rightarrow\;\bar{\bf v}+s\,\bar{\bf a}
+      +\frac{({\bf v}_i-\bar{\bf v})+s\,({\bf a}_i-\bar{\bf a})}{1+(s/\delta t_i)^2},\qquad
+      \bar{\bf v}=\frac{\sum_j w_j{\bf v}_j}{\sum_j w_j},\qquad
+      \bar{\bf a}=\frac{\sum_j w_j{\bf a}_j}{\sum_j w_j}
+
+   where :math:`{\bf v}` is the velocity before the step :math:`s`,
+   :math:`w_j=m_j(1-r_{ij}^2/4h_i^2)`, and :math:`\delta t_i` the limit that the
+   pressure of the particle sets to the step (that of ``cn1``).  This is the implicit
+   step of the swing.  The force that it takes acts on the neighbours with the opposite
+   sign, shared with the same weights, and the energy that it takes from the motion of
+   the particle among them goes to their internal energy in the same way.  (Neighbours
+   whose ``u`` is less than a hundredth of the mean one are left out of these sums: they
+   could not pay for the motion that this gives them.)  The momentum stays the same to
+   the last digit, and so does, without gravity, the sum of the kinetic and the internal
+   energy.  The mass of the particle, its heat, its density and its pressure are what
+   they were, and so is what the others feel of them.  What is lost is its swing in the
+   hole, which the particles of the star do not resolve.
+
+   The pressure of a light particle still pushes its neighbours, which answer the
+   more slowly the heavier they are.  So it goes on counting in the step: the part of
+   its limit that comes from the pressure with the square root of its mass over the
+   mean mass of its neighbours, and that of ``cn3`` as it is.
+
+   The change of the velocity goes from the middle of the step before to the middle of
+   the next one.  When the step gets shorter, because another particle asks for it or
+   because a light one comes among lighter neighbours, half of that change is still
+   long.  The particles below 0.3 times the mean mass of their neighbours whose limit
+   is below 0.8 of it stay tied for that step too.
+
+   Everything is chosen anew in each step from that step alone, and a run that starts
+   from a checkpoint goes on as the other did.  ``log0.sph`` has a line for each step
+   with such particles, and one for the whole run at its end.  The steps and the
+   largest :math:`|\Delta E/E|`:
+
+   .. list-table::
+      :header-rows: 1
+
+      * - collision (one NVIDIA L40S)
+        - ``nheatbal=1``
+        - and ``ntie=256``
+      * - A, to t=50
+        - 44592 steps, 465 s, 3.4e-5
+        - 11085 steps, 118 s, 2.3e-5
+      * - such a pair relaxed before, ``rp=1.2``, to t=50
+        - 10651 steps, 115 s, 4.6e-5
+        - 10280 steps, 111 s, 2.1e-5
+      * - the same, ``rp=0.8`` to 0.8003, four runs
+        - 15162 to 17165 steps, 175 s in the mean, up to 2.2e-5
+        - 14958 to 18618 steps, 175 s in the mean, up to 2.2e-5
+      * - a Sun of 99954 particles and a dwarf of 50160, ``vinf2=1.1``, to t=756
+        - 74760 steps, 84 s, 1.1e-4
+        - 74760 steps, 88 s, 1.1e-4
+      * - A with ``rp=0.25`` to 0.2504, five runs to t=8
+        - 9220 to 12581 steps, 110 s in the mean, up to 1.1e-4
+        - 7963 to 9524 steps, 90 s in the mean, up to 1.1e-4
+      * - two Suns of 99954 particles, nearly head on, to t=45
+        - 6056 steps, 7.9 s, 5.6e-4
+        - 6003 steps, 8.2 s, 5.4e-4
+      * - three Suns, to t=30
+        - 6885 steps, 12.9 s, 3.2e-4
+        - 6442 steps, 12.5 s, 9.2e-4
+
+   Where a particle that is not light sets the step, or the core of a star does, there
+   is nothing to gain.  The option is for ``nheatbal=1``; in a relaxation it is turned
+   off, with a line in ``log0.sph``.
 
    **When energy conservation is strongly violated.**  It should vary by about a percent
    or less over a run, and the trace in ``energy*.sph`` is where you see this.  If

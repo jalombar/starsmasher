@@ -637,6 +637,7 @@ c      end
      $     nstartramp,twozone,rtwozone,
      $     gravconst,
      $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,nvpred,hnewton,cnsteep,nheatbal,
+     $     ntie,tielight,
      $     computeexclusivemode,ppn,
      $     omega_spin,neos,nselfgravity,gam,reat,starmass,starradius,
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
@@ -736,6 +737,8 @@ c     set some default values, so that they don't necessarily have to be set in 
       hnewton=0.d0 ! the smoothing length of a particle is the root of an equation, found with Newton steps until one is shorter than 2.d-6 of it.  With hnewton>0 (3.d-4 is the value to try) a step shorter than hnewton times the smoothing length is the last one: what is left after a Newton step is about its square, 1.d-7, so the smoothing lengths are as accurate as before with fewer sums over the neighbours, and they differ in the last digits.  At most 1.d-3.  0, the default: off
       cnsteep=0.d0 ! with cnsteep>0 (0.6d0 is the value to use) dt1 is min(cn1,cnsteep/w)*h/v_signal, where w*v_signal/h is the rate at which the particle swings in its own density: at most cnsteep radians in a step.  In an even density w is about 1 or less and nothing changes.  A light particle that the viscosity has heated far more than the others, where two stars touch, pushes all its neighbours to the edge of its kernel: its density then changes steeply with its place, w is from 3 to 15, and with the step of cn1 alone it gains energy at every step until the code stops.  w is found from s=3+dln(rho)/dln(h) (steepfac of balAV3.f).  0, the default: off
       nheatbal=0 ! 1: what the motion of a particle gets from the pressure and the viscosity in a step is taken from its internal energy exactly.  The code finds du/dt with the predicted velocity, while the work of the forces is made with the velocity in the middle of the change that the corrector makes; the difference comes from nothing, and a light hot particle that swings among its neighbours by a good part of a radian in a step gains energy from it at every step, until the code stops.  With 1 each particle pays for the difference, so the kinetic and the internal energy together change only by the gravity, whatever the length of the step.  Use it with cnsteep=0.6d0: with nvpred=3, cn1=0.4d0 and cn3=0.6d0 then keep the energy as well as shorter steps do without it.  For nintvar=2, shared steps and no cooling.  0, the default: off (heatbal.f90)
+      ntie=0 ! with ntie>0 (256 is the value to use) the few light particles that ask for the shortest steps go with the flow of their neighbours instead.  The viscosity heats some of the lightest particles of two stars that touch to a hundred times the temperature of the gas around them; they fall into the stars like that, each swings in the small hole that its pressure keeps open, and one of them, 5.d-9 of the mass, can make the step of all the others four or five times shorter until the end of the run.  At most ntie particles are looked at in a step, those with the shortest limits; one that is lighter than tielight times the mean mass of its neighbours moves with them, and among them to the place where their pressure leaves it at rest, without swinging about it; they get its momentum and, as heat, the energy of that motion.  Mass, momentum and energy are kept as without it.  For nheatbal=1, no relaxation.  At most 1024.  0, the default: off (tie.f90)
+      tielight=0.1d0 ! with ntie>0: a particle is light if its mass is less than tielight times the mean mass of its neighbours
 !     the final timestep dt is the minimum of dt_sph and dt_co for all particles i
       computeexclusivemode=0   ! set this to 1 if on machine like grapefree with gpus in compute exclusive mode; set this to 0 on supercomputers like lincoln
       omega_spin=0.d0 ! angular rotation rate of star, used in nrelax=1 relaxations to give a rigidly rotating model
@@ -888,6 +891,8 @@ c     own range of particles
       if(hnewton.lt.0.d0 .or. hnewton.gt.1.d-3) stop 'init: hnewton must be from 0 to 1.d-3'
       if(cnsteep.ne.0.d0 .and. cnsteep.lt.0.1d0) stop 'init: cnsteep must be 0 (off) or at least 0.1'
       if(nheatbal.lt.0 .or. nheatbal.gt.1) stop 'init: nheatbal must be 0 or 1'
+      if(ntie.lt.0 .or. ntie.gt.1024) stop 'init: ntie must be from 0 to 1024'
+      if(ntie.gt.0 .and. .not.(tielight.gt.0.d0 .and. tielight.le.0.5d0)) stop 'init: tielight must be above 0 and at most 0.5'
       if(cnsteep.ne.0.d0 .and. cn4.lt.1.d29) stop 'init: cnsteep does not work with cn4'
 c     ngravtree=-1 (automatic): which of 0, 1 and 2 is used is decided in gravtree_auto, called by the first gravquant, when the number of
 c     particles is known; here only whether there is a gpu that can walk the tree is found (ngravgpuok, in the block below)

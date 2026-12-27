@@ -243,6 +243,19 @@ something changed.  These tell you whether the answer is right.
        ``nheatbal = 0`` those of a run without the option, and a run that starts from the checkpoint of another ends as that
        one.  On a GPU a step that the device ends has the bytes of one that the CPU ends.  With block steps and with
        ``nintvar = 1`` the run is the one with ``nheatbal = 0``; 2 is refused.
+   * - ``tied_particles``
+     - ``ntie = 256``.  One particle of a star, or all those of a small ball, are made much lighter and hotter; the run needs
+       less than two thirds of the steps of ``ntie = 0`` with the three kernels, and the energy holds within 1e-2.  Two such
+       stars that fall on each other keep it within 5e-3, in no more steps than with ``ntie = 0``.  A light particle without
+       heat does not hold the run, one with much more heat than its neighbours is not tied, and one that flies through
+       them is stopped without a jump of the printed energy.  In a star that is stirred such a particle ends as hot as one
+       that is free, within 15%.  Without gravity the momentum stays the same to 1e-13 and the sum of the kinetic and the
+       internal energy to 1e-12 (on a GPU in single precision 1e-7 and 1e-6).  The bytes do not depend on the threads nor on a stop, and in a star without such
+       particles, or with ``ntie = 0``, they are those of a run without the option.  On a GPU a step that the device ends has
+       the bytes of one that the CPU ends, on every path of the step and in each precision.  Two and three ranks do the same,
+       and so do two ranks or two devices with the SPH on the GPU.
+       With block steps, with ``nheatbal = 0`` and in a relaxation the run is the one with ``ntie = 0``; values out of the
+       range are refused.
    * - ``hnewton``
      - An unrelaxed polytrope with ``hnewton = 3.d-4``: the smoothing lengths of the first step differ from
        those of the default by less than its tolerance (2e-6 of themselves), the energy moves as much, and

@@ -122,6 +122,7 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
                write (69,*) 'main: end of integration, t=',t,tf
                call gpusph_report
                call gi_report
+               if(ntie.gt.0) call tie_report
                call gt_report(nbld,nreu,nvis,ndvis)
                if(ndvis.gt.0) write(69,'(a,i0,a,i0,a)') 'gravity: the device made the particles of ',ndvis,' of the ',nvis,
      $              ' visits of the tree'
@@ -329,6 +330,19 @@ c     nheatbal=1 (heatbal.f90) is about du/dt and the corrector of the common st
       endif
       if(nheatbal.eq.1 .and. myrank.eq.0) write(69,'(a)')
      $     'nheatbal=1: the internal energy pays for the work of the pressure and the viscosity in every step'
+c     ntie>0 (tie.f90) is about the corrector of the common step
+      if(ntie.gt.0 .and. (nheatbal.ne.1 .or. nrelax.ne.0 .or. nav.eq.4 .or. cn2.lt.1.d29 .or. cn4.lt.1.d29 .or.
+     $     dtforce.gt.0.d0 .or. nstartramp.eq.1 .or. periodic)) then
+         ntie=0
+         if(myrank.eq.0) then
+            write(69,'(2a)') 'ntie>0 is only for nheatbal=1, without a relaxation, a periodic box, cn2, cn4, ',
+     $           'dtforce, nstartramp and nav=4: ntie=0'
+            write(6,'(2a)') 'ntie>0 is only for nheatbal=1, without a relaxation, a periodic box, cn2, cn4, ',
+     $           'dtforce, nstartramp and nav=4: ntie=0'
+         endif
+      endif
+      if(ntie.gt.0 .and. myrank.eq.0) write(69,'(a,i0,a,f5.3,a)') 'ntie=',ntie,': up to as many particles, lighter than ',tielight,
+     $     ' of their neighbours, go with them where they ask for the shortest steps'
 
 c     the force of the viscosity depends on the velocity and is predicted too: with more of it the steps must be shorter, less so with nheatbal=1
       if(nvpred.ge.2 .and. nav.ge.1 .and. nav.le.3 .and. myrank.eq.0) then

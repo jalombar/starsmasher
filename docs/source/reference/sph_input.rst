@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **125** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **127** settings.
 
 
 .. _sph-input-time-and-output:
@@ -400,6 +400,14 @@ Timestep control
      - ``0``
      - every run
      - 1: what the motion of a particle gets from the pressure and the viscosity in a step is taken from its internal energy exactly.  The code finds du/dt with the predicted velocity, while the work of the forces is made with the velocity in the middle of the change that the corrector makes; the difference comes from nothing, and a light hot particle that swings among its neighbours by a good part of a radian in a step gains energy from it at every step, until the code stops.  With 1 each particle pays for the difference, so the kinetic and the internal energy together change only by the gravity, whatever the length of the step.  Use it with cnsteep=0.6d0: with nvpred=3, cn1=0.4d0 and cn3=0.6d0 then keep the energy as well as shorter steps do without it.  For nintvar=2, shared steps and no cooling.  0, the default: off (heatbal.f90)
+   * - ``ntie``
+     - ``0``
+     - every run
+     - with ntie>0 (256 is the value to use) the few light particles that ask for the shortest steps go with the flow of their neighbours instead.  The viscosity heats some of the lightest particles of two stars that touch to a hundred times the temperature of the gas around them; they fall into the stars like that, each swings in the small hole that its pressure keeps open, and one of them, 5.d-9 of the mass, can make the step of all the others four or five times shorter until the end of the run.  At most ntie particles are looked at in a step, those with the shortest limits; one that is lighter than tielight times the mean mass of its neighbours moves with them, and among them to the place where their pressure leaves it at rest, without swinging about it; they get its momentum and, as heat, the energy of that motion.  Mass, momentum and energy are kept as without it.  For nheatbal=1, no relaxation.  At most 1024.  0, the default: off (tie.f90)
+   * - ``tielight``
+     - ``0.1d0``
+     - every run
+     - with ntie>0: a particle is light if its mass is less than tielight times the mean mass of its neighbours
    * - ``nblock``
      - ``0``
      - every run

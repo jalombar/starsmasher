@@ -226,7 +226,7 @@ GROUPS = [
                      ['mbh','dynhco','hcomin','hcomax','hcopnorm','bbh_m1','bbh_m2','bbh_rp','bbh_semimajoraxis','bbh_vinf2',
                       'bbh_e0','bbh_trueanomaly','bbh_argperi','bbh_inclination',
                       'bbh_longitude']),
- ('Timestep control', ['nintvar','cn1','cn2','cn3','cn4','cn5','cn6','cn7','nvpred','hnewton','cnsteep','nheatbal',
+ ('Timestep control', ['nintvar','cn1','cn2','cn3','cn4','cn5','cn6','cn7','nvpred','hnewton','cnsteep','nheatbal','ntie','tielight',
                       'nblock','nbinmax','dtmaxblk','nblimit','nblockfull',
                       'dtforce','nstartramp']),
  ('Parallelism and GPUs',
