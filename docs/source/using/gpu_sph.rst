@@ -272,6 +272,8 @@ The following environment variables are for timing and testing the code.
   candidates.
 * ``SPHGPU_NOMANY=1`` gives all of the particles with too many candidates for one thread to
   the CPUs.  ``SPHGPU_MANYROOM=K`` limits the room for their neighbors to K for each particle.
+  ``SPHGPU_MANYCAP=K`` makes the GPU search again, in a radius closer to :math:`2h`, for every
+  particle with more than K candidates.
 * ``SPHGPU_SLOWDRAIN=1`` and ``SPHGPU_NOEARLY=1`` turn off two of the ways in which the
   copies between the CPU and the GPU overlap with other work.  The results do not change.
 * ``SPHGPU_NOINT=1`` keeps the GPU from advancing the particles, and ``SPHGPU_INTCHECK=1``
