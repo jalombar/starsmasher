@@ -338,6 +338,8 @@
 
       enddo
       endif
+!     (ntie>0: of the particles that went with their neighbours in the last step the accelerations that are remembered are their own, tie.f90)
+      if(ntie.gt.0) call tie_remember
 
       t=t+dth
 
@@ -416,6 +418,8 @@
 !      if(ngr.ne.0) call gravforce
 
       call tstep
+!     (ntie>0: the step without the light particles that can go with their neighbours, tie.f90)
+      if(ntie.gt.0) call tie_end(gi_sdev)
       dthnew=0.5d0*dt
 !     the device goes on by itself (the corrector of this step, the predictor and the smoothing lengths of the next one) while the CPU does the same below
       call gi_go
@@ -483,6 +487,7 @@
          endif
       enddo
       if(nbad.gt.0) call notfinite('the velocities or internal energies')
+      if(ntie.gt.0) call tie_after
 
       call gpu_sph_direct_wait(3)
 

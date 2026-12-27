@@ -639,6 +639,7 @@
 !     the forces and the gravity of a step are done: may the CPU leave the corrector of this step and the predictor of the next to the device (gi_sdev)?  tstep will take gi_dtall, or dtforce
       subroutine gi_state
       use enout_early_mod, only: eo_ready
+      use tie_mod, only: tie_dev,tie_devdt
       include 'starsmasher.h'
       integer ok
       gi_sdev=.false.
@@ -646,6 +647,8 @@
       if(.not.gi_limok .or. gi_dbg .or. .not.eo_ready) return
       gi_sdt=gi_dtall
       if(dtforce.gt.0.d0) gi_sdt=dtforce
+!     (ntie>0: tie_end will give dt the step without the light particles, which the device has found)
+      if(tie_dev) gi_sdt=tie_devdt
       if(gi_wanted(t+0.5d0*gi_sdt)) return
       call gpu_sph_state(n,gi_sdt,ok)
       gi_sdev=ok.eq.1
@@ -889,6 +892,7 @@
 !     the end of a step (after tstep): the device is told dt and goes on
       subroutine gi_go
       use gravrate_mod, only: gr_pred,gr_nev,gr_line,gr_a1,gr_a2,gr_w,gr_give
+      use tie_mod, only: tie_n
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -928,7 +932,7 @@
       call gpu_sph_int_heat(merge(2,nheatbal,nheatbal.eq.1 .and. nrelax.eq.1 .and. t.lt.treloff))
       call gi_vpred
       call gpu_sph_int_go(n,n_lower,n_upper,dt,dth,dthnew,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,vxo,vyo,vzo,uo,&
-           vxdot,vydot,vzdot,udot,uijmax,divv,status)
+           vxdot,vydot,vzdot,udot,uijmax,divv,tie_n,status)
       gi_pending=status.eq.0
       end subroutine gi_go
 
@@ -968,6 +972,7 @@
 !     accelerations over the lists (vdotsm: cn2 or cn4 finite), ramp the step up at the start (nstartramp=1; a restart has it negative and never ramps), or when the visit of the gravity has not been queued yet.
       subroutine gi_arm
       use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_line,gr_a1,gr_a2,gr_w,gr_give
+      use tie_mod, only: tie_dev
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -977,7 +982,7 @@
       common/commdivv/divv
       integer armed,ngrav,skiplist,gok,ikeep
       real*8 skinarg,cn(4)
-      type(c_funptr), save :: cbf
+      type(c_funptr), save :: cbf,cbt
       logical needvdotsm
       external needvdotsm
       gi_limok=.false.
@@ -1033,6 +1038,10 @@
          if(gi_keep()) ikeep=1
       endif
       call gpu_sph_keep(ikeep)
+!     (ntie>0: the device finds the light particles that go with their neighbours, tie.f90)
+      tie_dev=.false.
+      cbt=c_funloc(gi_tie_cb)
+      call gpu_sph_int_tie(merge(ntie,0,armed.eq.1 .and. .not.dtforce.gt.0.d0),tielight,cbt)
       call gpu_sph_int_arm(armed,n,n_lower,n_upper,dth,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,cn,dtforce,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,cbf)
       end subroutine gi_arm
@@ -1066,6 +1075,16 @@
       gdt=dtmin
       gok=1
       end subroutine gi_dtcand_cb
+
+!     ntie>0: the device goes on with the step gdt, and gn particles go with their neighbours in it (tie.f90)
+      subroutine gi_tie_cb(gdt,gn) bind(C, name='gi_tie_cb')
+      use tie_mod, only: tie_dev,tie_devdt,tie_devn
+      real(c_double) :: gdt
+      integer(c_int) :: gn
+      tie_devdt=gdt
+      tie_devn=gn
+      tie_dev=.true.
+      end subroutine gi_tie_cb
 
 !     limit j of particle i: the smallest so far, and the first particle that has it (what the loop of tstep finds)
       subroutine gi_least(j,d,i)

@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **124** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **126** settings.
 
 
 .. _sph-input-time-and-output:
@@ -400,6 +400,14 @@ Timestep control
      - ``0``
      - every run
      - 1: the work that the pressure and the viscosity have done on a particle in a step is taken from its internal energy exactly, so the sum of the kinetic and the internal energies changes only because of gravity, whatever the length of the step.  Longer steps are then possible: cn1=0.4d0 and cn3=0.6d0, with nvpred=3 and cnsteep=0.6d0.  For nintvar=2, shared steps and no cooling.  0, the default: off (heatbal.f90)
+   * - ``ntie``
+     - ``0``
+     - every run
+     - with ntie>0 (256 is a good value, 1024 the largest) the light particles among the ntie ones with the shortest steps move with their neighbors instead of oscillating among them.  One particle with a few billionths of the mass, much hotter than the gas around it, can otherwise make the step of all the others several times shorter.  Its neighbors get the excess momentum, and the energy of the motion that is lost becomes heat.  For nheatbal=1, no relaxation and no point mass.  0, the default: off (tie.f90)
+   * - ``tielight``
+     - ``0.1d0``
+     - every run
+     - with ntie>0: a particle is light if its mass is less than tielight times the mean mass of its neighbors (at most 0.5)
    * - ``nblock``
      - ``0``
      - every run

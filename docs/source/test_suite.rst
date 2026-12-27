@@ -296,6 +296,12 @@ something changed.  These tell you whether the answer is right.
        conserved at least three times better than without it; the internal energy stays
        positive in a hot bubble that expands; block steps and ``nintvar = 1`` turn it
        off.
+   * - ``tied_particles``
+     - With ``ntie = 256`` a run with light hot particles needs fewer steps and
+       conserves the energy; the momentum and, without gravity, the energy are constant
+       to rounding errors; the bytes do not depend on the number of threads or on which
+       of the CPUs and the GPU advances the particles; it works on two and three ranks,
+       and it is off where it cannot be used.
    * - ``point_mass``
      - With the tree (``ngravtree`` 1 and 2) the potential and the acceleration of a
        black hole near a star are the exact sums over the particles, and inside the star

@@ -57,6 +57,31 @@ divided by the frequency.  We recommend ``cnsteep = 0.6d0``, in particular with 
 0.3.  Values below 0.1 are refused, and ``cn4`` cannot be used with it.  If no particle is in
 this situation, the results are not changed at all.
 
+Light particles that set the time step
+--------------------------------------
+
+With shared time steps, the particle with the shortest time step sets the step for all of the
+others.  After two stars have touched, this is often one light particle that the viscosity has
+made much hotter than the gas around it.  It can carry a few billionths of the mass and still
+make the step several times shorter until the end of the run.
+
+With ``ntie > 0`` such a particle moves with the gas around it instead of oscillating within it.
+At each step the code looks at the ``ntie`` particles with the shortest time steps.  Those with a
+mass below ``tielight`` (0.1 by default) times the mean mass of their neighbors are tied to these
+neighbors if they would need a shorter step than the others.  The neighbors receive the excess
+momentum, and the energy of the motion that is lost becomes heat.  The total mass, momentum and
+energy are conserved as well as before.
+
+* A particle with more than 16 times the thermal energy of its neighbors is not tied, because it
+  pushes them away.
+* When the time step gets shorter, particles of up to 0.3 times the mean mass can be tied too.
+  If all of the particles are heavier than that, the results are not changed at all.
+* The parameter requires ``nheatbal = 1``.  It is turned off in a relaxation and in a periodic
+  box, and with ``cn2``, ``cn4``, ``dtforce``, ``nstartramp = 1`` or ``nav = 4``.
+* It does nothing in a run with a point mass.
+
+We recommend ``ntie = 256``; the maximum is 1024.
+
 Solving for the smoothing lengths
 ---------------------------------
 
