@@ -75,7 +75,9 @@ the CPUs do so, and the reason is written to ``log0.sph``.
 The conditions for the pair forces are the same, except that the GPUs can calculate them
 in the first step and with block time steps, but not with the Riemann solver
 (``nav = 4``) or with ``nintvar = 3``.  If CUDA reports an error, the run continues on
-the CPUs.
+the CPUs.  The exception is an error in the pair forces after the GPU has already begun the
+next step: the neighbor lists are then lost, and the run stops.  It can be restarted from the
+last checkpoint.
 
 It is best to use one MPI rank for each GPU, with several threads per rank.  A rank
 without a GPU does its part of the SPH on the CPUs, and the other ranks wait for it at
@@ -314,5 +316,8 @@ The following environment variables are for timing and testing the code.
 * ``SPHGPU_NORATE=1`` returns the particles to the CPUs at every step if ``ngravevery`` is above
   1.  ``SPHGPU_NOSTART=1`` and ``SPHGPU_NOENDONE=1`` use several kernels instead of one at the
   start and at the end of a step.
+* ``SPHGPU_ERROR=K`` makes the Kth calculation of the pair forces end with an error, or the Kth
+  solution for the smoothing lengths if K is negative.  ``SPHGPU_LATEERROR=K`` does so after the
+  GPU has begun the next step.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
