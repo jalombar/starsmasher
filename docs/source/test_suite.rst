@@ -201,8 +201,11 @@ something changed.  These tell you whether the answer is right.
      - ``ngravevery = k`` finds the gravity in one step of every ``k`` at most and predicts it in
        the others: ``k = 1`` gives the bytes of the default; with ``k = 4`` the energy is kept to
        1e-3 and the bytes are the same with 4 threads, with ``SPHGPU_NOINT``, ``SPHGPU_INTCHECK``
-       and ``SPHGPU_GRAVFIRST``; ``ngravevery = 16`` is made 2, and a star at rest then keeps its
-       energy; a smaller ``gravevtol`` finds the gravity more often; a run that
+       and ``SPHGPU_GRAVFIRST``, and when the pool of the visit is so small that the CPU takes some
+       of the calculations; two stars that pass each other end at the distance and with the velocity
+       of ``k = 1`` to 5e-5, with the energy of every row within 1e-4; two that meet at a high
+       speed, with a step that falls by hundreds of times where they touch, keep it to 6e-4;
+       ``ngravevery = 16`` is made 4, and a star at rest then keeps its energy; a smaller ``gravevtol`` finds the gravity more often; a run that
        starts from the checkpoint of step 1000 gives the last dump of the run that went on; with a
        black hole that swallows gas (``reat``) the energy and the velocity of the black hole are those
        of ``k = 1``; block steps turn the option off; 0, 17 and a negative ``gravevtol`` are refused.

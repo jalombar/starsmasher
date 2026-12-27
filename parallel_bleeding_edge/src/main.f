@@ -347,13 +347,13 @@ c     corotating relaxation moves the stars by hand in every step (cmadj): the v
             write(6,'(a)') 'gravity: ngravevery>1 is not used with block steps, nrelax>=2 or no gravity: ngravevery=1'
          endif
       endif
-c     The particles that are close to each other bounce in a few times h/c, the time in which the sound crosses a smoothing length, and a step is at most cn1*h/c.  A line that is foll
-c     for too long a part of a bounce feeds it: a star at rest gains energy, little by little and for ever.  It happened with ngravevery*cn1 from 0.9 (alpha=0.1) or 1.8 (alpha=1) on
-      if(ngravevery.gt.1 .and. ngravevery*cn1.gt.0.601d0) then
-         ngravevery=max(1,int(0.601d0/cn1))
+c     The particles that are close to each other bounce in a few times h/c, the time in which the sound crosses a smoothing length, and a step is at most cn1*h/c.  A line that is followed
+c     for more than about half of a bounce feeds it: a star at rest gains energy, little by little and for ever.  It happened with ngravevery*cn1 above 1.2 (alpha=0.1) to 2.1 (alpha=1)
+      if(ngravevery.gt.1 .and. ngravevery*cn1.gt.1.25d0) then
+         ngravevery=max(1,int(1.25d0/cn1))
          if(myrank.eq.0) then
-            write(69,'(a,i0)') 'gravity: ngravevery*cn1 is at most 0.6 (a star gains energy with more): ngravevery=',ngravevery
-            write(6,'(a,i0)') 'gravity: ngravevery*cn1 is at most 0.6 (a star gains energy with more): ngravevery=',ngravevery
+            write(69,'(a,i0)') 'gravity: ngravevery*cn1 is at most 1.25 (a star gains energy with more): ngravevery=',ngravevery
+            write(6,'(a,i0)') 'gravity: ngravevery*cn1 is at most 1.25 (a star gains energy with more): ngravevery=',ngravevery
          endif
       endif
       if(ngravevery.gt.1 .and. myrank.eq.0) then

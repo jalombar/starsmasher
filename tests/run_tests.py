@@ -2629,16 +2629,19 @@ def t_gravity_every(ctx):
     An unrelaxed polytrope (nrelax=0) is run with the tree on the GPU and ngpusph=7.  ngravevery=1 (the default, and written) must give the bytes of the code without the option.  With k=4
     the energy stays close to that of k=1, log0.sph counts the steps with a predicted gravity and gives the largest error measured, and the bytes are the same with 1 and 4 threads, with the step
     as the CPU makes it (SPHGPU_NOINT), with the check of the device against the CPU (SPHGPU_INTCHECK) and with the gravity started before the forces (SPHGPU_GRAVFIRST).  A smaller gravevtol finds
-    the gravity more often.  A star at rest with little viscosity (alpha=0.1) keeps its energy to 5e-4 for 260 dynamical times: ngravevery=16 is made 2 with cn1=0.3, which log0.sph says, because with lines
-    followed for longer it gains energy all the time.  A run that starts from the checkpoint of step 1000 gives the last dump of the run that went on, a black hole that swallows gas (reat) keeps its energy and velocity,
-    block steps turn the option off and say so, and values outside 1..16 and a
-    negative gravevtol are refused.
+    the gravity more often.  When the pool of the visit of the tree is too small (STARSMASHER_TREE_POOL) the CPU takes some of the calculations, and the bytes are those of the step that the CPU makes.
+    Two stars that pass each other end where they do with k=1, because each calculation gives back what the predicted steps before it have lost: the distance and the velocity agree to 5e-5 (1.5e-5 in
+    the runs this limit comes from, 8e-4 without the return), and the total energy of every row stays within 1e-4 (4e-5; 3e-4 if the potential energy of a predicted step were the sum of the predictions
+    of the particles).  Two stars that meet at a high speed, with a step that falls by hundreds of times where they touch, keep the energy to 6e-4 (1.3e-4 in the runs this limit comes from; 2.8e-3 when
+    what was lost is given back as if the next step were as long as the last one).  A star at rest with little viscosity (alpha=0.1) keeps its energy to 5e-4 for 260 dynamical times (1.6e-4 with k=1): ngravevery=16 is made 4, which log0.sph says, because
+    with lines followed for longer it loses or gains energy all the time (3.7e-3 in this run).  A run that starts from the checkpoint of step 1000 gives the last dump of the run that went on, a black hole that swallows gas (reat)
+    keeps its energy and velocity, block steps turn the option off and say so, and values outside 1..16 and a negative gravevtol are refused.
     """
     out = []
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1.5, dtout=0.5, n=2000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, cn1='0.15d0')      # (cn1: ngravevery*cn1 is at most 0.6)
-    names_env = ('SPHGPU_NOINT', 'SPHGPU_INTCHECK', 'SPHGPU_GRAVFIRST')
+    base = dict(POLY, nrelax=0, tf=1.5, dtout=0.5, n=2000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    names_env = ('SPHGPU_NOINT', 'SPHGPU_INTCHECK', 'SPHGPU_GRAVFIRST', 'SPHGPU_NODIRECT', 'STARSMASHER_TREE_POOL')
     saved = {k: os.environ.get(k) for k in names_env}
     def dumps(d):
         return [(f, open(os.path.join(d, f), 'rb').read()) for f in sorted(os.listdir(d)) if f.startswith('out') and f.endswith('.sph')]
@@ -2678,19 +2681,64 @@ def t_gravity_every(ctx):
             if e != e4 or f != f4:
                 raise Fail('k=4 with %s does not give the bytes of k=4 with the defaults' % tag)
         out.append('the same bytes with 4 threads, without the integration on the device, with its check and with the gravity before the forces')
+        few = [go('k4pool' + tag, ngravevery=4, env=dict(STARSMASHER_TREE_POOL='20', **kw))[1:] for tag, kw in (('', {}), ('noint', {'SPHGPU_NOINT': '1'}), ('nodirect', {'SPHGPU_NODIRECT': '1'}))]
+        if few[1] != few[0] or few[2] != few[0]:
+            raise Fail('k=4 with a small pool for the visit of the tree: the step that the device makes does not give the bytes of the one that the CPU makes')
+        out.append('and with a pool so small that the visits are made again')
+        d, e, f = go('k4poolcheck', ngravevery=4, env=dict(STARSMASHER_TREE_POOL='20', SPHGPU_INTCHECK='1'))
+        if e != few[0][0] or f != few[0][1]:
+            raise Fail('k=4 with a small pool for the visit of the tree: the check of the device (SPHGPU_INTCHECK) changes a byte')
+        # a star at rest
+        d, e, f = go('rest', n=1000, nrelax=1, trelax='0.2d0', treloff='4.d0', tf=60, dtout='1.d30', alpha='0.1d0', beta='0.2d0', ngravevery=16)
+        r = [x for x in e if x[0] > 8]
+        gain = max(abs(x[4] / r[0][4] - 1) for x in r)
+        if 'ngravevery*cn1 is at most 1.25 (a star gains energy with more): ngravevery=4' not in open(os.path.join(d, 'log0.sph'), errors='replace').read():
+            raise Fail('ngravevery=16 with cn1=0.3 is not made 4, or log0.sph does not say so')
+        if gain > 5e-4:
+            raise Fail('a star at rest, k=4: its energy moves by %.1e of the total in %d steps (limit 5e-4)' % (gain, len(r)))
+        out.append('a star at rest keeps its energy to %.1e for %d steps (k=16, made 4)' % (gain, len(r)))
+        # two stars that pass each other without touching
+        def orbit(k):
+            d = ctx.dir('ge_orbit%d' % k)
+            for i in '12':
+                open(os.path.join(d, 'sph.start%su' % i), 'wb').write(star)
+            p, e = run(ctx.exe, d, np=1, **dict(base, init="'hyp'", sep0=2, rp='0.8d0', vinf2='0d0', tf=4, dtout=4, treeacc=0.3, nleafgrav=8, ngravevery=k, gravevtol='0.d0'))
+            if p.returncode != 0 or len(dumps(d)) < 2:
+                raise Fail('two stars, k=%d: the run stopped\n%s' % (k, (p.stdout + p.stderr)[-800:]))
+            t, q = read_dump(os.path.join(d, dumps(d)[-1][0]))
+            h = len(q) // 2
+            c = [[sum(a[3] * a[i] for a in w) / sum(a[3] for a in w) for i in (0, 1, 2, 5, 6, 7)] for w in (q[:h], q[h:])]
+            w = [x[4] for x in energies(e)]
+            return t, [b - a for a, b in zip(*c)], sum(a[3] for a in q), max(abs(x - w[0]) for x in w) / abs(w[0])
+        star = dumps(go('star', n=2000, nrelax=1, tf=6, dtout=6)[0])[-1][1]
+        (t1, a, m, r1), (t2, b, m, r4) = orbit(1), orbit(4)
+        # (a run ends at the first step after tf: the second orbit is taken to the time of the first)
+        s, r3 = t1 - t2, sum(x * x for x in b[:3]) ** 1.5
+        b = [x + s * v - 0.5 * s * s * m * x / r3 for x, v in zip(b[:3], b[3:])] + [v - s * m * x / r3 for x, v in zip(b[:3], b[3:])]
+        dr, dv = (math.sqrt(sum((x - y) ** 2 for x, y in zip(a[i:i + 3], b[i:i + 3])) / sum(x * x for x in a[i:i + 3])) for i in (0, 3))
+        if dr > 5e-5 or dv > 5e-5:
+            raise Fail('two stars that pass each other, k=4: their distance differs from that of k=1 by %.1e and their velocity by %.1e (limit 5e-5)' % (dr, dv))
+        if r4 > 1e-4:
+            raise Fail('two stars that pass each other, k=4: the energy moves by %.1e of the total (limit 1e-4; %.1e with k=1)' % (r4, r1))
+        out.append('two stars that pass each other end at the distance of k=1 to %.1e and with its velocity to %.1e, energy kept to %.1e (%.1e with k=1)' % (dr, dv, r4, r1))
+        # two stars that meet at a high speed: the step falls by hundreds of times where they touch
+        def meet(k):
+            d = ctx.dir('ge_meet%d' % k)
+            for i in '12':
+                open(os.path.join(d, 'sph.start%su' % i), 'wb').write(star)
+            p, e = run(ctx.exe, d, np=1, **dict(base, init="'hyp'", sep0='0.56d0', rp='0.21d0', vinf2='320.d0', tf='0.2d0', dtout='1.d30', nvpred=3, cn1='0.4d0', cn3='0.6d0', cnsteep='0.6d0', ngravevery=k, gravevtol='1.d-3'))
+            if p.returncode != 0:
+                raise Fail('two stars that meet at a high speed, k=%d: the run stopped\n%s' % (k, (p.stdout + p.stderr)[-800:]))
+            w = [x[4] for x in energies(e)]
+            return max(abs(x - w[0]) for x in w) / abs(w[0])
+        r1, r3 = meet(1), meet(3)
+        if r3 > 6e-4:
+            raise Fail('two stars that meet at a high speed, k=3: the energy moves by %.1e of the total (limit 6e-4; %.1e with k=1)' % (r3, r1))
+        out.append('two stars that meet at a high speed keep the energy to %.1e (%.1e with k=1)' % (r3, r1))
         n = [counts(go('tol%d' % i, ngravevery=16, gravevtol=t)[0]) for i, t in enumerate(('1.d-2', '1.d-3', '1.d-5'))]
         if not n[0][0] <= n[1][0] < n[2][0]:
             raise Fail('a smaller gravevtol does not find the gravity more often: %s' % n)
-        out.append('k=16 (made 4 with cn1=0.15): gravity found in %d, %d and %d steps with gravevtol 1e-2, 1e-3 and 1e-5' % tuple(x[0] for x in n))
-        # a star at rest
-        d, e, f = go('rest', n=1000, nrelax=1, trelax='0.2d0', treloff='4.d0', tf=60, dtout='1.d30', alpha='0.1d0', beta='0.2d0', cn1='0.3d0', ngravevery=16)
-        r = [x for x in e if x[0] > 8]
-        gain = max(abs(x[4] / r[0][4] - 1) for x in r)
-        if 'ngravevery*cn1 is at most 0.6 (a star gains energy with more): ngravevery=2' not in open(os.path.join(d, 'log0.sph'), errors='replace').read():
-            raise Fail('ngravevery=16 with cn1=0.3 is not made 2, or log0.sph does not say so')
-        if gain > 5e-4:
-            raise Fail('a star at rest, k=2: its energy moves by %.1e of the total in %d steps (limit 5e-4)' % (gain, len(r)))
-        out.append('a star at rest keeps its energy to %.1e for %d steps (k=16, made 2)' % (gain, len(r)))
+        out.append('k=16: gravity found in %d, %d and %d steps with gravevtol 1e-2, 1e-3 and 1e-5' % tuple(x[0] for x in n))
         long = dict(tf=12, dtout='1.d30', ngravevery=3)
         d, e, f = go('long', **long)
         ck = os.path.join(d, 'restartrad.sph')

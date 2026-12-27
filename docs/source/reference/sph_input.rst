@@ -469,7 +469,7 @@ Parallelism and GPUs
    * - ``ngravevery``
      - ``1``
      - every run
-     - how often the gravity is found, in steps.  1: every step, the default: the option is off unless written.  k (2 to 16): in one step of every k, and in the others each particle takes the straight line in time through its last two values (any gravity, shared steps, nrelax 0 or 1).  ngravevery\*cn1 is at most 0.6, 2 steps with cn1=0.3: a larger value is made smaller, because a star gains energy when the lines are followed for longer.  Changes the result at the level of the error of the tree
+     - how often the gravity is found, in steps.  1: every step, the default: the option is off unless written.  k (2 to 16): in one step of every k, and in the others each particle takes the straight line in time through its last two values; the step that finds the gravity again also gives the particles the velocity that the line made them lose (any gravity, shared steps, nrelax 0 or 1).  ngravevery\*cn1 is at most 1.25, 4 steps with cn1=0.3: a larger value is made smaller, because a star gains energy when the lines are followed for longer.  Changes the result at the level of the error of the tree
    * - ``gravevtol``
      - ``1.d-3``
      - every run

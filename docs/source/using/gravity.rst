@@ -326,8 +326,8 @@ setting, and who makes the tree      pericentre          between the two     lat
 
 With ``ngravrebuild = k`` the order of the curve, and with it the nodes of this tree, is made every ``k`` steps, and the steps in between use it with the positions of their own time: the boxes in which the GPU looks for the
 neighbours, the sizes and the moments of the nodes are always those of now.  Here it saves the time of the GPU that goes in sorting the particles, so it does not matter how many threads there are, and ``ngravrebuild = -1`` is
-16 whatever their number.  As with the other tree the order is made again after each checkpoint, so that a run that goes on and one that starts from the file give the same bits.  On an L40S the step of the collision is
-shorter by 5 to 6%; ``k = 8`` and 16 are the same within the noise.
+16 whatever their number.  As with the other tree the order is made again after each checkpoint, so that a run that goes on and one that starts from the file give the same bits.  On an L40S a whole collision takes
+4% less time with it, and 10% less with ``ngravevery = 4``; ``k = 8`` and 16 are the same within the noise.
 The errors of the tree have the same sign as long as the order is held, and what they leave of the angular momentum adds up: its drift grows with the square root of ``k``.  Write ``ngravbal = 1`` too, which takes it away (below).
 
 ``log0.sph`` counts, at the end of a run, the visits of trees made by the GPU, and the steps that made or kept the order.
@@ -342,33 +342,44 @@ viscosity forces are found in every step, as always.  ``ngravevery = 1`` (the de
 ``k`` is a limit.  Every calculation is compared with what the line through the two values before it would have given (the root of the sum of the squared differences over that of the squared
 accelerations), and the next prediction stops where its error would pass ``gravevtol`` (default ``1.d-3``; 0 turns this off, and ``k`` is then the rule).
 
-``ngravevery`` times ``cn1`` is at most 0.6, which is 2 steps with ``cn1 = 0.3``: a larger value is made smaller, and ``log0.sph`` says so.  Particles that are close to each other bounce, in a few times the
-time :math:`h/c` in which the sound crosses a smoothing length, and a step is at most ``cn1`` of those times.  A line that is followed for too long a part of a bounce pushes them at the wrong moment and
-feeds it.  A collision of some thousand steps does not show it, but a star at rest gains energy without end: one of 3000 particles gained 2.8e-3 of its energy in 25,000 steps with a gravity found every 8 or 16
-steps, 3e-5 with 2 and 1e-5 with ``k = 1``.  The viscosity damps the bounces: the gain began at 6 steps with ``alpha = 1``, at 4 with 0.5 and at 3 with 0.1.
+``ngravevery`` times ``cn1`` is at most 1.25, which is 4 steps with ``cn1 = 0.3``: a larger value is made smaller, and ``log0.sph`` says so.  Particles that are close to each other bounce, in a few times the
+time :math:`h/c` in which the sound crosses a smoothing length, and a step is at most ``cn1`` of those times.  A line that is followed for more than about half of a bounce pushes them at the wrong moment and
+feeds it.  A collision of some thousand steps does not show it, but a star at rest gains energy without end: with a gravity found every 16 steps a Sun of 99954 particles gained 8.9e-4 of its energy in 16,700
+steps (150 units of time), with 6 it gained 8.4e-5, and with 4 it gained 8e-6, against 3e-6 with ``k = 1``.  The viscosity damps the bounces: a star of 3000 particles showed nothing up to ``k cn1 = 2.1`` with
+``alpha = 1``, up to 1.5 with 0.5 and up to 1.2 with 0.1 (steps with ``cn1`` from 0.15 to 0.45, and the three kernels).  What is left of the nearly head-on collision of the table below, followed for 255 units of time
+(39,000 steps) with 4 steps, keeps its energy to 8e-5.
 
-Largest relative change of the energy over the whole run (``ngravtree = 2``, ``treeacc = 0.45``, ``ngpusph = 7``; the first three rows are collisions of two Suns of 99954 particles each):
+What a line gets wrong does not add up from one to the next.  As long as the gravity of a particle bends the same way, all its lines miss it on the same side, and the velocity that the particle has not got would grow
+with every predicted step.  The next calculation measures that error, and the step that makes it gives the velocity back: its acceleration is the gravity just found plus a part of the difference from the line, which follows from the
+times of the steps alone.  For how long that acceleration will move the velocities is known only when the next step is: the longest step since the calculation before stands for it, and what was given too little or too much goes to the
+next calculation.  So a step that becomes a hundred times shorter for a moment, where two stars begin to touch, does no harm.  Two stars that pass each other, with a calculation every 4 steps, end 1.5e-5 from where they end with
+``k = 1``; without the return it was 6e-4.
 
-================================ ============== ====================== =====================
-case                             ``k = 1``      ``ngravevery = 2``     steps with gravity
-================================ ============== ====================== =====================
-parabolic, to t = 30             5.6e-5         4.7e-5                 3416 of 6811
-hyperbolic (vinf2 = 1)           5.3e-5         4.3e-5                 4181 of 8336
-nearly head-on (rp = 0.25)       1.7e-3         1.5e-3                 6346 of 12651
-three Suns, to t = 30            2.4e-3         2.0e-3                 8491 of 16922
-two stars, 39876 particles       4.4e-5         6.0e-5                 2077 of 3846
-two stars, 100320 particles      4.8e-5         4.3e-5                 2817 of 5613
-================================ ============== ====================== =====================
+Largest relative change of the energy over the whole run, and the one at its end, with the settings for one GPU of :doc:`faster_settings`:
 
-With two steps ``gravevtol`` hardly ever acts: 0, ``1.d-3`` and ``3.d-3`` give the same bits in the parabolic collision, and with ``3.d-4`` the gravity is found in 9 steps of 10.
+============================== ================== ==================== ====================
+run                            ``k = 1``          ``ngravevery = 4``   steps with gravity
+============================== ================== ==================== ====================
+parabolic, to t = 30           2.0e-5, -4.5e-6    3.7e-5, 1.9e-6       1123 of 4248
+nearly head on, to t = 45      4.7e-4, 8.5e-5     4.9e-4, 4.5e-6       2386 of 8192
+hyperbolic, to t = 40          5.0e-5, 4.0e-5     4.6e-5, 2.8e-5       1391 of 5380
+three Suns, to t = 30          4.6e-4, 9.4e-5     4.0e-4, 7.5e-5       2603 of 9392
+two stars of 50160, to t = 30  3.4e-5, -1.7e-5    3.3e-5, 3.8e-6       877 of 3150
+two stars of 19938, to t = 30  7.6e-5, 2.2e-5     4.7e-5, -4.4e-6      682 of 2232
+============================== ================== ==================== ====================
 
-The gain is that of the steps without a tree and without its visit on the GPU.  On an L40S with 8 threads the whole parabolic collision takes 76.2 s instead of 80.9 s (-6%, two runs each), that of the three Suns
-265 s instead of 269 s.
+With so few predicted steps ``gravevtol`` matters little: with 0, ``5.d-4`` and ``2.d-3`` the largest change of the energy is 3.7e-5 to 4.2e-5 in the parabolic collision, 4.9e-4 to 5.4e-4 in the nearly head-on one and 4.7e-5
+to 6.2e-5 with two stars of 19938, and the times are the same within the noise.
 
-* The energies in ``energy0.sph`` of a step with a predicted gravity contain the error of the predicted potential.
+The potential energy in ``energy*.sph`` is found by the gravity too.  For a step that predicts it, the row gives the value at its time of the polynomial through the last four calculated ones.  It is less exact than the others: the
+largest change of the total energy of a run is that of these rows, not of the particles.
+
+The gain is that of the steps without a tree and without its visit on the GPU.  With the settings for one GPU, on an L40S with 8 threads, the whole parabolic collision takes 6.1 s instead of 8.0 s (-24%) and the run with three
+Suns 17.1 s instead of 23.6 s (-28%).  With the tree made by the CPUs and the forces in double precision it is 27.7 s instead of 31.8 s (-13%) and 91.1 s instead of 100 s (-9%).
+
 * The result differs from that of ``k = 1`` from the first predicted step on; it does not depend on the number of threads, and is the same with and without the integration on the device.
 * The two values are forgotten when the checkpoint ``restartrad.sph`` is written (every 1000 steps) and when the number of particles changes, so that a run that goes on and one that starts from the
-  checkpoint give the same bits.
+  checkpoint give the same bits.  The step that ends with a checkpoint always finds the gravity, so that what the steps before it have lost is given back.
 * It is not used with block steps (``nblock = 1``), in a corotating relaxation (``nrelax`` 2 or more) and without gravity: the value is 1 there, and the log says so.
 * At the end ``log0.sph`` counts the steps of each kind and gives the largest error measured.
 
@@ -384,17 +395,17 @@ acceleration of a rigid body, :math:`\delta\mathbf{g} = \mathbf{c} + \mathbf{w}\
 press, stretch or shear a star, and the error of the accelerations can only become smaller, because the exact gravity is one of the fields without a net force and torque.  The potential is not changed.
 When all the particles are almost on a line (nothing but two stars some hundreds of radii from each other) no such field takes the torque about that line away, and only the net force is.
 
-Largest relative change of the total angular momentum over the whole run, without and with the option, with the defaults and the tree of the gravity on the GPU:
+Largest relative change of the total angular momentum over the whole run, without and with the option, for the defaults (with the tree of the gravity on the GPU) and for the settings for one GPU of :doc:`faster_settings` with the gravity found in every step:
 
-============================== ============== ==============
-run                            defaults       with ngravbal
-============================== ============== ==============
-parabolic, to t = 30           8.1e-5         5.9e-6
-nearly head on, to t = 45      2.0e-4         2.8e-5
-hyperbolic, to t = 40          1.1e-4         3.5e-6
-three Suns, to t = 30          4.1e-3         5.4e-6
-two stars of 19938, to t = 30  7.5e-5         3.7e-5
-============================== ============== ==============
+============================== ============== ============== ================ ==============
+run                            defaults       with ngravbal  for one GPU      with ngravbal
+============================== ============== ============== ================ ==============
+parabolic, to t = 30           8.1e-5         5.9e-6         2.9e-4           5.0e-6
+nearly head on, to t = 45      2.0e-4         2.8e-5         3.2e-4           2.4e-5
+hyperbolic, to t = 40          1.1e-4         3.5e-6         3.0e-4           4.4e-6
+three Suns, to t = 30          4.1e-3         5.4e-6         3.8e-4           6.8e-6
+two stars of 19938, to t = 30  7.5e-5         3.7e-5         6.5e-4           2.3e-5
+============================== ============== ============== ================ ==============
 
 The energy is conserved as without the option, and the sums over the particles take 1% of a step at most.  The result does not depend on the number of threads, nor on where the step is integrated.  The option needs a tree
 (``ngravtree`` 1 or 2; the direct sum has nothing to take away), one process and shared steps, and it is not used in the relaxation of a star with a core particle that is held in its place (``nrelax = 1``); there the code turns it off

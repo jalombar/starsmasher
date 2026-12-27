@@ -2670,7 +2670,7 @@ subroutine gt_step_begin
      gr_e2=esum(1)
      gr_g2=esum(2)
   end if
-  call gr_begin(ngravevery,gravevtol,ntot,t,dumped)
+  call gr_begin(ngravevery,gravevtol,ntot,t,dumped,mod(nit,nitch).eq.0)
   call gt_step_begin_m(ngravrebuild,dumped)
   call gt_order_say(.true.)
   return

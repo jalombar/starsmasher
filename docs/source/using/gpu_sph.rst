@@ -345,7 +345,7 @@ organized in another way as well:
 What ``ngpusphprec = 2`` changes in one evaluation, against double precision on the same particles (the collision of two Suns near the pericentre and later, stars of 499860 and 1999440 particles): the smoothing lengths by
 4e-6 at most, the densities by 1.2e-5 at most (2e-7 in the mean), the acceleration that the gas gives a particle by 1e-6 in the median and 4e-6 for 99 particles in a hundred, with 1.5e-4 for the worst particle of all.
 
-The tolerances of the tests are those of ``gpu_mixed``, ``gpu_devtree`` and ``gpu_keep`` (see :doc:`../test_suite`).
+The energy of whole runs is in :doc:`faster_settings`.  The tolerances of the tests are those of ``gpu_mixed``, ``gpu_devtree`` and ``gpu_keep`` (see :doc:`../test_suite`).
 
 The correction of the forces for the smoothing length needs neighbours between 1.5 and 2 smoothing lengths.  A particle can have none, or one at the very edge: it then has no correction in single precision, as it has none in double precision when
 there is no such neighbour.  This is frequent with ``nnopt`` of 15 or less.  With the default ``nnopt`` it is rare: it happened to a particle 6 times in the 21,626 steps of a collision of 1.4 million particles, and never in two others.

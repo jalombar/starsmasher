@@ -867,7 +867,7 @@
 
 !     the end of a step (after tstep): the device is told dt and goes on
       subroutine gi_go
-      use gravrate_mod, only: gr_pred,gr_nev,gr_a1,gr_a2
+      use gravrate_mod, only: gr_pred,gr_nev,gr_line,gr_a1,gr_a2,gr_w,gr_give
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -900,7 +900,8 @@
          ngrav=1
       endif
       dthnew=0.5d0*dt
-      call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
+      if(ngrav.ne.0 .and. ngravevery.gt.1) call gr_give(n,2-ngrav)
+      call gpu_sph_int_grav(ngravevery,gr_nev,merge(1,0,gr_line),gr_a1,gr_a2,gr_w)
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_bal(ngravbal)
       call gi_vpred
@@ -944,7 +945,7 @@
 !     accelerations and the gravity are on the device as soon as the forces and the visit are done: much before they are on the CPU).  That is not so when tstep would smooth the
 !     accelerations over the lists (vdotsm: cn2 or cn4 finite), ramp the step up at the start (nstartramp=1; a restart has it negative and never ramps), or when the visit of the gravity has not been queued yet.
       subroutine gi_arm
-      use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_a1,gr_a2,gr_c1,gr_c2
+      use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_line,gr_a1,gr_a2,gr_w,gr_give
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -999,11 +1000,8 @@
          cbf=c_funloc(gi_dtcand_cb)
       endif
 !     (ngravevery>1: the number that the gravity of this step will have when it is kept, or that of the last one kept if this step takes the predicted gravity)
-      if(gr_pred .and. gr_instep) then
-         call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
-      else
-         call gpu_sph_int_grav(ngravevery,gr_nev+1,gr_c1,gr_c2)
-      endif
+      if(armed.eq.1 .and. ngrav.ne.0 .and. ngravevery.gt.1) call gr_give(n,0)
+      call gpu_sph_int_grav(ngravevery,gr_nev+merge(0,1,gr_pred .and. gr_instep),merge(1,0,gr_line),gr_a1,gr_a2,gr_w)
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_bal(ngravbal)
       call gi_vpred

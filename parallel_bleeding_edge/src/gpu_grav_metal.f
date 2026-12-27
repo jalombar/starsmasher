@@ -288,9 +288,14 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       g2=0.d0
       end
 
-      subroutine gpu_sph_int_gget(n,ld,nev,g)
-      integer n,ld,nev
-      real*8 g(*)
+      subroutine gpu_sph_int_gget(n,nev,g)
+      integer n,nev
+      real*4 g(4,*)
+      end
+
+      subroutine gpu_sph_int_gput(n,nev,g)
+      integer n,nev
+      real*4 g(4,*)
       end
 
       subroutine gpu_sph_keep(yes)
@@ -375,9 +380,9 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       return
       end
 
-      subroutine gpu_sph_int_grav(k,nev,a1,a2)
-      integer k,nev
-      real*8 a1,a2
+      subroutine gpu_sph_int_grav(k,nev,line,a1,a2,w)
+      integer k,nev,line
+      real*8 a1,a2,w
       end
 
       subroutine gpu_sph_solved(yes)

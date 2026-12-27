@@ -16,7 +16,7 @@
       module gravbal_mod
       implicit none
       private
-      public :: gb_apply
+      public :: gb_apply,flt
       integer, parameter :: ns=16          ! the sums: m, m*r (3), m*g (3), m*(r x g) (3), m*(xx yy zz xy yz zx)
 !     sums side by side, rows of these, parts of a block (1024 particles), parts of all the blocks
       integer, parameter :: nl=32,nrow=8,nw=4,nv=16
