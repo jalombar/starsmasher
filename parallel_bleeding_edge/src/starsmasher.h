@@ -221,6 +221,9 @@
       logical gonedynamic
       real*8 omeg
       common/rotating/omeg,gonedynamic
+!     a checkpoint (restartrad.sph) is written every nitch iterations (checkpt in output.f)
+      integer nitch
+      parameter(nitch=1000)
       integer nprocsmax
       parameter(nprocsmax=128)
       integer displs(nprocsmax),recvcounts(nprocsmax)
