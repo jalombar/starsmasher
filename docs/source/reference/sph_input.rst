@@ -473,7 +473,7 @@ Parallelism and GPUs
    * - ``ngravevery``
      - ``1``
      - every run
-     - the gravity is calculated at most once every ngravevery steps, from 1 (the default: at every step) to 16, and in between it is predicted by extrapolating its last two values linearly in time.  ngravevery\*cn1 is at most 0.6, because a star at rest gains energy when the same prediction is used for longer: a larger value is reduced, and log0.sph says so.  Not used with block steps, with nrelax>=2 or without gravity (gravrate.f90)
+     - the gravity is calculated at most once every ngravevery steps, from 1 (the default: at every step) to 16, and in between it is predicted by extrapolating its last two values linearly in time.  The step that calculates it again also gives the particles the velocity that the error of the prediction has cost them.  ngravevery\*cn1 is at most 1.25, because a star at rest gains energy when the same prediction is used for longer: a larger value is reduced, and log0.sph says so.  Not used with block steps, with nrelax>=2 or without gravity (gravrate.f90)
    * - ``gravevtol``
      - ``1.d-3``
      - every run

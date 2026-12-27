@@ -229,7 +229,9 @@ calculated at every step.
 * At each calculation the code measures the error that the prediction would have had.  It
   calculates the gravity again as soon as it expects the relative error to exceed
   ``gravevtol`` (``1.d-3`` by default).  With ``gravevtol = 0`` only ``ngravevery`` counts.
-* The product of ``ngravevery`` and ``cn1`` is limited to 0.6, or two steps for
+* The same calculation also gives back the velocity that the particles did not receive because
+  of that error.  Without this, the errors of successive predictions would add up.
+* The product of ``ngravevery`` and ``cn1`` is limited to 1.25, or four steps for
   ``cn1 = 0.3``, because a star at rest slowly gains energy when the same prediction is used
   for longer.  A larger value is reduced, and ``log0.sph`` says so.
 * The stored values are discarded at each checkpoint, so a restarted run gives the same

@@ -2572,6 +2572,7 @@ int4 *h_ni = NULL;
 int *h_work = NULL;
 D4 *h_out = NULL;
 bool t_leave = false;       // the next launch leaves the results on the device (gpu_tree_leave_)
+bool t_again = false;       // the last visit that was waited for had to be made again (gpu_tree_again_)
 // The tree and the visit of the next step, queued before the host asks for them (gpu_tree_ahead_)
 struct TreeAhead
 {
@@ -3742,6 +3743,14 @@ extern "C"
     return 1;
   }
 
+  // 1 if the last visit had to be made again, since the last time this was asked: what a caller that did not wait made from its results is not right, and is not used
+  int gpu_tree_again_()
+  {
+    const int a = t_again;
+    t_again = false;
+    return a;
+  }
+
   // on=1: the results of the next visit stay on the device (one device): the SPH library, which reads them there (gpu_tree_dev_), gives them to the CPU itself
   void gpu_tree_leave_(int on)
   {
@@ -3838,6 +3847,7 @@ extern "C"
         *ierr = (t_host_st[k].err & 1) ? 1 : 2;
     }
     if (redone && *ierr == 0) *ierr = -1;
+    t_again = redone;
     // the speed of the next call: leaves per ms of the first pass, relative to the fastest, half old and half new.  The second pass (the chunks of the heavy leaves) is not counted: its work is
     // not proportional to the leaves, and a device that held heavy leaves looked slow, was given fewer leaves, and its second pass ran on fewer warps (the step of the collision of two stars of
     // 500k particles with eight GPUs was 16% longer)

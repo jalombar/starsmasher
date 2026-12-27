@@ -255,7 +255,7 @@ hgcpu.o: FFLAGS += -cpp $(HGDEFS)
 hgroup.o: kdtree2.o
 advance.o: hgroup.o gpusph.o gravrate.o velpred.o
 gpusph.o init.o output.o: velpred.o
-balAV3.o gpusph.o gravtree.o init.o main.o: gravrate.o
+balAV3.o gpusph.o gravtree.o init.o main.o output.o: gravrate.o
 main.o: gpusph.o
 tstep.o: dtlimit.inc gpusph.o
 relax.o output.o: gpusph.o

@@ -258,7 +258,9 @@ something changed.  These tell you whether the answer is right.
        of threads or on which of the CPUs and the GPU advances the particles; a smaller
        ``gravevtol`` calculates it more often; a run started from a checkpoint gives the
        last dump of the one that went on; the energy is conserved too when a black hole
-       swallows gas; block steps turn it off.
+       swallows gas; block steps turn it off. Two stars that pass each other end where
+       they do with ``k = 1``, and two that meet at a high speed conserve the energy,
+       although the time step becomes hundreds of times shorter.
    * - ``velocity_prediction``
      - ``nvpred`` 2 and 3 predict the velocities from the last two or three
        accelerations: in a collision of two polytropes the energy error is at least
