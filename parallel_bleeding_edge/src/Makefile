@@ -257,7 +257,7 @@ gpusph.o init.o output.o: velpred.o
 balAV3.o gpusph.o gravtree.o init.o main.o: gravrate.o
 main.o: gpusph.o
 tstep.o: dtlimit.inc gpusph.o
-relax.o: gpusph.o
+relax.o output.o: gpusph.o
 
 CPUOBJS = $(FOBJS) cpu_grav.o
 GPUOBJS = $(FOBJS) $(GPU_GRAV_OBJ)

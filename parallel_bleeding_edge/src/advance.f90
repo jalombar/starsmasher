@@ -124,7 +124,8 @@
 !*********************************************************
       subroutine advance
 !     implements second-order accurate leap-frog sph step
-      use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gw_dlate,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed
+      use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gw_dlate,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed,&
+           gi_sdev,gi_vold,gi_vsync,gi_shere,gi_wanted
       use enout_early_mod, only: eo_ready
       use gravrate_mod, only: gr_pred
       use velpred_mod, only: vp_begin,vp_on,vp_n,vp_b,vp_c,vpax,vpay,vpaz,vqax,vqay,vqaz
@@ -224,9 +225,16 @@
       if(ngr.ne.0) gsend=gi_allowed()
       call gt_int_mark(gsend)
 !     (nvpred=2 or 3: the accelerations of the last steps were forgotten, after a checkpoint for instance, and what the device made in advance was made with them)
-      if(vp_on .and. vp_n.eq.0) call gi_drop
+      if(vp_on .and. vp_n.eq.0) then
+         if(gi_sdev) stop 'advance: the accelerations of the last steps were forgotten, and the predictor is made'
+         call gi_drop
+      endif
       call vp_begin(nvpred,n,dt)
-      if(gi_pending) then
+      if(gi_sdev) then
+!        the device has made this step's predictor, and its numbers are in the arrays or on their way to them (gi_state in gpusph.f90): for all of them there is gi_shere
+         gi_fresh=gi_pending
+         gi_vold=vp_on
+      else if(gi_pending) then
 !        the same loop, with the sum of the check of what the device made in advance (gi_hash14 in gpusph.f90, written out here: a call for each particle would not be
 !        inlined).  The device has done the corrector and the predictor already; the sum is added over the particles modulo 2**64, in any order.  (the integration on the device
 !        is only started with ncooling=0 and nintvar=2)
@@ -335,7 +343,10 @@
 !     if binary relaxation, adjust center of mass positions and velocities:
       if (nrelax.ge.2 .and. .not.gonedynamic) call cmadj
 
-      if(nrelax.gt.0 .and. t.lt.tresplintmuoff) call resplintmu
+      if(nrelax.gt.0 .and. t.lt.tresplintmuoff) then
+         if(gi_sdev) call gpu_sph_state_wait(1)
+         call resplintmu
+      endif
 
       ! Note: we call rho_and_h before gravforce because the gravity calculation can
       ! need the most up-to-date smoothing lengths for the integrator to achieve
@@ -354,6 +365,8 @@
       gw_vkept=.true.
       call rho_and_h            ! evaluate rho and h at half-timestep
       gw_vkept=.false.
+      if(gi_sdev) call gpu_sph_state_wait(2)
+      gi_sdev=.false.
       call gi_drop
       gw_tree=.false.
       gv_ok=.false.
@@ -374,6 +387,7 @@
       call uvdots                ! evaluate udot and accelerations at half-timestep
       gw_dlate=.false.
       gw_enout=.false.
+      if(.not.gi_sdev) call gi_vsync
       call gt_step_end
       if(myrank.eq.nprocs-1) then
          call wall_time(time2)
@@ -396,6 +410,12 @@
       dthnew=0.5d0*dt
 !     the device goes on by itself (the corrector of this step, the predictor and the smoothing lengths of the next one) while the CPU does the same below
       call gi_go
+!     (it does all of it when nothing reads the particles at the end of this step: gi_state in gpusph.f90)
+      if(gi_sdev) then
+         t=t+dthnew
+         if(gi_wanted(t)) stop 'advance: the particles are wanted at the end of a step that was left to the device'
+         return
+      endif
 
 !     advance velocities:
 !$omp parallel do simd schedule(static)

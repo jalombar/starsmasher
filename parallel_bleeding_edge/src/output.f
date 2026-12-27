@@ -11,8 +11,7 @@ c     where the state is exactly what an out*.sph dump holds.
       use velpred_mod, only: vp_forget
       include 'starsmasher.h'                                          
       include 'mpif.h'
-      integer nitch,itype
-      parameter (nitch=1000) ! dump a restartrad.sph checkpoint file every nitch iterations
+      integer itype
       real*8 divv(nmax)
       common/commdivv/divv
       integer mylength, ierr
@@ -318,6 +317,7 @@ c     (which calls this routine itself when advance has not).  They are the same
       double precision myeint,mystot,myekin
       real*8 rhocgs, ucgs, temperature, ugas, runit3
       real*8 xi,yi,zi
+      integer ipx(8)
 
       xmin=0.d0
       ymin=0.d0
@@ -327,6 +327,7 @@ c     (which calls this routine itself when advance has not).  They are the same
       zmax=0.d0
       vcm=0.d0
       ajtot=0.d0
+      eo_npoint=0
       if(myrank.eq.0) then
 c     find system box and center of mass:
          xmin=1.d30
@@ -346,7 +347,7 @@ c     find system box and center of mass:
          ajy=0.d0
          ajz=0.d0
          nb=nredblocks(ntot)
-         call reserve_rpart(16,nb)
+         call reserve_rpart(17,nb)
 !$omp parallel do schedule(static) private(ib,i,xi,yi,zi,bs,bm)
          do ib=1,nb
             bm(1)=1.d30
@@ -356,7 +357,9 @@ c     find system box and center of mass:
             bm(5)=-1.d30
             bm(6)=-1.d30
             bs=0.d0
+            rpart(17,ib)=0.d0
             do i=(ib-1)*redblock+1,min(ib*redblock,ntot)
+               if(hp(i).le.0.d0 .or. u(i).eq.0.d0) rpart(17,ib)=rpart(17,ib)+1.d0
                bm(1)=min(x(i),bm(1))
                bm(2)=min(y(i),bm(2))
                bm(3)=min(z(i),bm(3))
@@ -404,6 +407,7 @@ c     find system box and center of mass:
             xmax=max(rpart(14,ib),xmax)
             ymax=max(rpart(15,ib),ymax)
             zmax=max(rpart(16,ib),zmax)
+            eo_npoint=eo_npoint+nint(rpart(17,ib))
          enddo
          xcm=xcm/amtot
          ycm=ycm/amtot
@@ -656,6 +660,12 @@ c     particle to reach a minimum or maximum, as the plain loop gave)
       eo_eint=myeint
       eo_stot=mystot
       eo_ekin=myekin
+      ipx=nint((/myrhomin(2),myrhomax(2),mypmin(2),mypmax(2),myumin(2),
+     $     myumax(2),myhpmin(2),myhpmax(2)/))
+      do i=1,8
+         eo_px(:,i)=0.d0
+         if(ipx(i).gt.0) eo_px(:,i)=(/x(ipx(i)),y(ipx(i)),z(ipx(i))/)
+      enddo
       eo_ready=.true.
       return
       end
@@ -663,6 +673,7 @@ c     particle to reach a minimum or maximum, as the plain loop gave)
       subroutine enout(printingenergytofile)
       use omp_utils
       use enout_early_mod
+      use gpusph_mod, only: gi_sdev
       include 'starsmasher.h'
       include 'mpif.h'
       real*8 xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
@@ -694,6 +705,8 @@ c     do not depend on the number of threads
       double precision mynneavr,nneavr,mynnesig,nnesig
       double precision myeint,mystot,myekin
       real*8 rhocgs, ucgs, temperature, ugas
+      integer ipx(8)
+      real*8 px(3,8)
 
 c     variables used for radiative cooling portion of the code:
       real*8 erad
@@ -780,16 +793,16 @@ c     old way, so it runs only when there is something to report
                do i=(ib-1)*redblock+1,min(ib*redblock,ntot)
                   rpart(1,ib)=rpart(1,ib)+am(i)*grpot(i)
                   if(grpot(i).ne.grpot(i)) rpart(2,ib)=rpart(2,ib)+1.d0
-                  if(logit .and. (hp(i).le.0.d0 .or. u(i).eq.0.d0))
-     $                 rpart(2,ib)=rpart(2,ib)+1.d0
                enddo
             enddo
             nspecial=0
+            if(logit) nspecial=eo_npoint
             do ib=1,nb
                epot=epot+rpart(1,ib)
                nspecial=nspecial+nint(rpart(2,ib))
             enddo
             if(nspecial.gt.0) then
+               if(gi_sdev) call gpu_sph_state_wait(2)
                epot=0.d0
                do i=1,ntot
                   if(logit .and. (hp(i).le.0.d0 .or. u(i).eq.0.d0)) then
@@ -883,24 +896,32 @@ c     old way, so it runs only when there is something to report
          ihpmax=nint(hpmax(2))
          ipmin=nint(pmin(2))
          ipmax=nint(pmax(2))
+c     their positions (one rank: enout_early has kept them, because x, y and z may be those of the next step already)
+         ipx=(/irhomin,irhomax,ipmin,ipmax,iumin,iumax,ihpmin,ihpmax/)
+         if(nprocs.eq.1) then
+            px=eo_px
+         else if(logit) then
+            do i=1,8
+               px(:,i)=(/x(ipx(i)),y(ipx(i)),z(ipx(i))/)
+            enddo
+         endif
          
-         if(logit) write(69,906) rhomin(1),x(irhomin),y(irhomin),
-     $        z(irhomin),irhomin,
-     $        rhomax(1),x(irhomax),y(irhomax),z(irhomax),irhomax,
-     $        pmin(1),x(ipmin),y(ipmin),z(ipmin),ipmin,
-     $        pmax(1),x(ipmax),y(ipmax),z(ipmax),ipmax
+         if(logit) write(69,906) rhomin(1),px(:,1),irhomin,
+     $        rhomax(1),px(:,2),irhomax,
+     $        pmin(1),px(:,3),ipmin,
+     $        pmax(1),px(:,4),ipmax
          
 
          if(logit .and. nintvar.eq.1)then
-            write(69,908) umin(1),x(iumin),y(iumin),z(iumin),iumin,
-     $           umax(1),x(iumax),y(iumax),z(iumax),iumax,
-     $           hpmin(1),x(ihpmin),y(ihpmin),z(ihpmin),ihpmin,
-     $           hpmax(1),x(ihpmax),y(ihpmax),z(ihpmax),ihpmax !,
+            write(69,908) umin(1),px(:,5),iumin,
+     $           umax(1),px(:,6),iumax,
+     $           hpmin(1),px(:,7),ihpmin,
+     $           hpmax(1),px(:,8),ihpmax !,
          else if(logit) then
-            write(69,909) umin(1),x(iumin),y(iumin),z(iumin),iumin,
-     $           umax(1),x(iumax),y(iumax),z(iumax),iumax,
-     $           hpmin(1),x(ihpmin),y(ihpmin),z(ihpmin),ihpmin,
-     $           hpmax(1),x(ihpmax),y(ihpmax),z(ihpmax),ihpmax !,
+            write(69,909) umin(1),px(:,5),iumin,
+     $           umax(1),px(:,6),iumax,
+     $           hpmin(1),px(:,7),ihpmin,
+     $           hpmax(1),px(:,8),ihpmax !,
          endif
  908     format(
      $        '  in entropy: amin=',g10.3,' at (',g10.3,',',g10.3,',',

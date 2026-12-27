@@ -83,6 +83,12 @@
 !     itself for what is still on its way when uvdots returns; gs_dirask: uvdots takes the accelerations that the GPU made; gs_direct: they are, or will be, in vxdot, vydot
 !     and vzdot, and the gravity in gx, gy, gz and grpot (from the forces to the end of uvdots)
       logical, save :: gw_dlate=.false., gs_dirask=.false., gs_direct=.false., gs_dirset=.false.
+!     The state of the next step from the device (gpu_sph_state_ in SPHgrav_lib2/sph_gpu.cu; SPHGPU_NOSTATE=1 turns it off).  When the device has gone on with the right dt it has made the corrector of this
+!     step and the predictor of the next.  If nothing reads the particles between the two (gi_wanted) the CPU makes neither: the numbers of the device are copied to x, y, z, vx, vy, vz, u, vxo, vyo, vzo
+!     and uo.  gi_sdev: from the end of uvdots to the smoothing lengths of the next step, they are there or on their way (the library waits for them, and gpu_sph_state_wait where the CPU reads them first);
+!     gi_sdt: the dt they were made with.  gi_vold: the accelerations of the last predictors (nvpred=2 or 3, velpred.f90) are on the device and not in the arrays of the CPU
+      logical, save :: gi_sdev=.false., gi_vold=.false.
+      real*8, save :: gi_sdt=0.d0
 !     gw_vkept: the caller of rho_and_h says that nothing writes the velocities and u between that call and the forces that follow it (advance
 !     does; eatem, which takes a half step back in between, does not, and its forces send them as they are then)
       logical, save :: gw_vkept=.false.
@@ -128,6 +134,7 @@
       include 'starsmasher.h'
       integer ierrf
       if(gw_fsend) call gpu_sph_fearly(n,vx,vy,vz,u,ierrf)
+      if(gi_sdev) call gpu_sph_state_wait(1)
       if(gw_kd) call rhoh_early_kd
       if(gw_few) call rhoh_early_few(gs_nlist,gs_list,hp0)
       if(gw_tree) call tree_early_struct(gw_ffirst)
@@ -386,6 +393,7 @@
       ltot=0
       call gpusph_usable(why,1)
       if(why.ne.0) then
+         call gi_shere
          call gpusph_say(what,why,1)
          return
       endif
@@ -428,6 +436,7 @@
       gi_pending=.false.
       gw_fsend=.false.
       if(ierr.ne.0) then
+         call gi_shere
          if(ierr.eq.2) then
             call gpusph_say(what,8,1)
          else
@@ -521,14 +530,17 @@
       common/uijmax/ uijmax
       double precision divv(nmax)
       common/commdivv/divv
+      real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
+      common/oldarrays/uo,vxo,vyo,vzo
       gs_dirset=.true.
       if(nprocs.ne.1 .or. nblock.ne.0 .or. ngr.eq.0 .or. ngravtree.ne.2 .or. nusegpus.ne.1) return
       if(gpusph_skiplist().ne.1) return
-      call gpu_sph_direct_arrays(nmax,vxdot,vydot,vzdot,gx,gy,gz,grpot,udot,uijmax,divv,por2,tempcache)
+      call gpu_sph_direct_arrays(nmax,vxdot,vydot,vzdot,gx,gy,gz,grpot,udot,uijmax,divv,por2,tempcache,x,y,z,vx,vy,vz,u,&
+           vxo,vyo,vzo,uo)
       end subroutine gpusph_dset
 
-!     the accelerations of this step that the GPU has made (gs_direct): waits for them.  If the visit of the gravity had to be done again they are not the right ones: the
-!     sums of the pairs (mvx..mgz) and the gravity come to the CPU as without this, and gs_direct is cleared
+!     the accelerations of this step that the GPU has made (gs_direct): waits for them, or leaves them there if nobody reads them (gi_state).  If the visit of the gravity had to be done again they are
+!     not the right ones: the sums of the pairs (mvx..mgz) and the gravity come to the CPU as without this, and gs_direct is cleared
       subroutine gpusph_dend(mvx,mvy,mvz,mgx,mgy,mgz)
       include 'starsmasher.h'
       real*8 mvx(*),mvy(*),mvz(*),mgx(*),mgy(*),mgz(*)
@@ -539,9 +551,57 @@
          call gt_visit_take(gx,gy,gz,grpot)
          gs_direct=.false.
       else
-         call gpu_sph_direct_wait(1)
+         call gi_state
+         if(.not.gi_sdev) call gpu_sph_direct_wait(1)
       endif
       end subroutine gpusph_dend
+
+!     the forces and the gravity of a step are done: may the CPU leave the corrector of this step and the predictor of the next to the device (gi_sdev)?  tstep will take gi_dtall, or dtforce
+      subroutine gi_state
+      use enout_early_mod, only: eo_ready
+      include 'starsmasher.h'
+      integer ok
+      gi_sdev=.false.
+      if(.not.gi_limok .or. gi_dbg .or. .not.eo_ready) return
+      gi_sdt=gi_dtall
+      if(dtforce.gt.0.d0) gi_sdt=dtforce
+      if(gi_wanted(t+0.5d0*gi_sdt)) return
+      call gpu_sph_state(n,gi_sdt,ok)
+      gi_sdev=ok.eq.1
+      end subroutine gi_state
+
+!     true if something reads or changes the particles between the forces of this step, which ends at the time tend, and the smoothing lengths of the next, besides the corrector and the predictor: a
+!     checkpoint or a snapshot (checkpt and output, output.f), the end of the run, eatem or jumpahead (main.f), a binary that is relaxed (cmadj), the end of a relaxation in a frame that rotates (main.f), the
+!     change of the variable that is integrated (advance)
+      logical function gi_wanted(tend)
+      include 'starsmasher.h'
+      real*8 tend
+      common /jumpcomm/ tjumpahead,rjump,rjumpfactor,rjumppercent,reentryfactor
+      gi_wanted=.true.
+      if(mod(nit,nitch).eq.0 .or. tend.ge.tf) return
+      if(dtout.gt.0.d0) then
+         if(tend.ge.dble(nout)*dtout) return
+      else if(dtout.lt.0.d0) then
+         if(nit.ge.nout*int(abs(dtout))) return
+      endif
+      if(reat.ge.0.d0 .or. tend.gt.abs(tjumpahead) .or. nrelax.ge.2 .or. iswitchtou.ne.0) return
+      if(omeg.ne.0.d0 .and. .not.gonedynamic) return
+      gi_wanted=.false.
+      end function gi_wanted
+
+!     the CPU needs all of the state now
+      subroutine gi_shere
+      if(gi_sdev) call gpu_sph_state_wait(2)
+      call gi_vsync
+      end subroutine gi_shere
+
+!     nvpred=2 or 3: the accelerations of the last predictors, if only the device has them: a step whose predictor the device has made is to be finished by the CPU
+      subroutine gi_vsync
+      use velpred_mod, only: vpax,vpay,vpaz,vqax,vqay,vqaz
+      include 'starsmasher.h'
+      if(gi_vold) call gpu_sph_vpget(n,nit,vpax,vpay,vpaz,vqax,vqay,vqaz)
+      gi_vold=.false.
+      end subroutine gi_vsync
 
 !     1 if the lists stay on the GPU (the forces read them there): shared steps, no check against the CPU, the forces can be done on the GPU in this run (the same
 !     reasons as in gpusph_forces), and the CPU does not need them (tstep calls vdotsm when cn2 or cn4 is finite, see needvdotsm, which sums over list())
@@ -642,6 +702,10 @@
       integer status,skiplist,ngrav,gok
       real*8 skinarg,dthnew
       gi_pending=.false.
+      if(gi_sdev .and. dt.ne.gi_sdt) then
+         write(6,*) 'gi_go: the step is not the one that the device went on with:',dt,gi_sdt
+         stop 'gi_go: the step is not the one that the device went on with'
+      endif
       if(.not.gi_set) call gi_setup
       if(.not.gi_allowed()) return
       gi_ncall=gi_ncall+1
@@ -674,14 +738,14 @@
       include 'starsmasher.h'
       real*8 none(1)
       if(vp_on .and. allocated(vpax)) then
-         call gpu_sph_int_vpred(nvpred,vp_n,vp_dt2,vpax,vpay,vpaz,vqax,vqay,vqaz)
+         call gpu_sph_int_vpred(nvpred,vp_n,vp_dt2,vpax,vpay,vpaz,vqax,vqay,vqaz,nit)
       else
          none(1)=0.d0
-         call gpu_sph_int_vpred(1,0,0.d0,none,none,none,none,none,none)
+         call gpu_sph_int_vpred(1,0,0.d0,none,none,none,none,none,none,nit)
       endif
       end subroutine gi_vpred
 
-!     at the smoothing lengths: decides, with the sums, what to do with what the device made in advance
+!     at the smoothing lengths: decides, with the sums, what to do with what the device made in advance (if the particles of the CPU are the ones of the device, gi_sdev, there is nothing to compare)
       subroutine gi_check(skinarg,skiplist)
       include 'starsmasher.h'
       real*8 skinarg
@@ -690,9 +754,12 @@
       common/oldarrays/uo,vxo,vyo,vzo
       double precision divv(nmax)
       common/commdivv/divv
-      integer adopt
+      integer adopt,trust
+      trust=0
+      if(gi_sdev) trust=1
       call gpu_sph_int_check(n,n_lower,n_upper,dt,skinarg,skiplist,hfloor,nnopt,nselfgravity,gi_hash,x,y,z,vx,vy,vz,u,vxo,vyo,vzo,&
-           uo,hp,divv,am,adopt)
+           uo,hp,divv,am,trust,adopt)
+      if(adopt.eq.0) call gi_shere
       end subroutine gi_check
 
 !     Before the forces of a step: what the device needs to go on by itself from them, and whether it may do it in the middle of the step, with dt made of the candidates it sends (the
@@ -825,7 +892,7 @@
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
       include 'starsmasher.h'
-      integer(8) s(20),sd(2)
+      integer(8) s(20),sd(3)
       if(.not.gi_on .or. myrank.ne.0) return
       call gpu_sph_int_stats(s)
       write(69,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'integration on the device: steps asked ',gi_ncall,', started ',s(1),&
@@ -843,6 +910,7 @@
       call gpu_sph_direct_stats(sd)
       write(69,'(a,i0,a,i0)') 'integration on the device: results put in the arrays of the CPU by the device in steps ',sd(1),&
            ', the accelerations made again by the CPU in ',sd(2)
+      write(69,'(a,i0)') 'integration on the device: steps whose corrector and next predictor were left to the device ',sd(3)
       call flush(69)
       end subroutine gi_report
 

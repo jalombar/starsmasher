@@ -158,6 +158,9 @@ something changed.  These tell you whether the answer is right.
        ``ngravorder = 4``, ``ngravrebuild``, ``nvpred`` 2 and 3 and ``hnewton``, with the forces in single precision, with particles left to the CPU, with the switches of the
        step (``SPHGPU_FASTDP``, ``_NOAHEAD``, ``_NODTDEV``, ``_DTWRONG``, ``_TREESPLIT``), in a relaxation, with visits of the gravity that are done again and with a point
        particle; ``log0.sph`` counts the steps, and there are none where it cannot be done.
+   * - ``gpu_state``
+     - The CPU takes the particles of the next step from the device: the energies, the dumps, the checkpoint and the lines of ``log0.sph`` about the particles are those
+       of ``SPHGPU_NOSTATE = 1``, in the cases of ``gpu_direct``, with a dump every 7 steps and across a checkpoint; ``log0.sph`` counts the steps.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make

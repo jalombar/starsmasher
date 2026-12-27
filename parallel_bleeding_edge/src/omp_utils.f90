@@ -159,6 +159,10 @@
       real*8, save :: eo_rhomin(2)=0.d0,eo_rhomax(2)=0.d0,eo_umin(2)=0.d0,eo_umax(2)=0.d0
       real*8, save :: eo_hpmin(2)=0.d0,eo_hpmax(2)=0.d0,eo_pmin(2)=0.d0,eo_pmax(2)=0.d0
       double precision, save :: eo_nneavr=0.d0,eo_nnesig=0.d0,eo_eint=0.d0,eo_stot=0.d0,eo_ekin=0.d0
+!     how many particles have h or u of zero (point particles; rank 0), and the positions of the particles with the smallest and the largest
+!     density, pressure, u and h on this rank: when enout writes them x, y and z may be those of the next step (gi_state in gpusph.f90)
+      integer, save :: eo_npoint=0
+      real*8, save :: eo_px(3,8)=0.d0
       end module enout_early_mod
 
 

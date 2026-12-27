@@ -609,10 +609,26 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
 
 c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the CUDA library has it, this build does not
       subroutine gpu_sph_direct_arrays(nm,ax,ay,az,g1,g2,g3,g4,ud,uj,dv,
-     $     po,te)
+     $     po,te,x,y,z,vx,vy,vz,u,vxo,vyo,vzo,uo)
       integer nm
       real*8 ax(*),ay(*),az(*),g1(*),g2(*),g3(*),g4(*),ud(*),uj(*)
-      real*8 dv(*),po(*),te(*)
+      real*8 dv(*),po(*),te(*),x(*),y(*),z(*),vx(*),vy(*),vz(*),u(*)
+      real*8 vxo(*),vyo(*),vzo(*),uo(*)
+      end
+
+      subroutine gpu_sph_state(n,dt,ok)
+      integer n,ok
+      real*8 dt
+      ok=0
+      end
+
+      subroutine gpu_sph_state_wait(what)
+      integer what
+      end
+
+      subroutine gpu_sph_vpget(n,nit,ax,ay,az,bx,by,bz)
+      integer n,nit
+      real*8 ax(*),ay(*),az(*),bx(*),by(*),bz(*)
       end
 
       subroutine gpu_sph_direct_ask(yes)
@@ -642,6 +658,7 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       integer*8 s(*)
       s(1)=0
       s(2)=0
+      s(3)=0
       end
 
       subroutine gpu_tree_bring
@@ -681,8 +698,8 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
 
       subroutine gpu_sph_int_check(n,nlow,nup,dt,skin,skiplist,hfloor,
      $     nnopt,nselfg,hosthash,x,y,z,vx,vy,vz,u,vxo,vyo,vzo,uo,hp,
-     $     divv,am,adopt)
-      integer n,nlow,nup,skiplist,nnopt,nselfg,adopt
+     $     divv,am,trust,adopt)
+      integer n,nlow,nup,skiplist,nnopt,nselfg,trust,adopt
       integer*8 hosthash
       real*8 dt,skin,hfloor
       real*8 x(*),y(*),z(*),vx(*),vy(*),vz(*),u(*),vxo(*),vyo(*)
@@ -716,8 +733,8 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       real*8 ospin,tdrag
       end
       subroutine gpu_sph_int_vpred(np,kept,dt2,vpax,vpay,vpaz,
-     $     vqax,vqay,vqaz)
-      integer np,kept
+     $     vqax,vqay,vqaz,nit)
+      integer np,kept,nit
       real*8 dt2,vpax(*),vpay(*),vpaz(*),vqax(*),vqay(*),vqaz(*)
       end
 

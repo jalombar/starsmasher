@@ -306,6 +306,9 @@ The results straight to the arrays of the CPU (one device)
 With one rank, one device, shared steps, ``ngpusph = 7`` and the tree of the gravity on the GPU (``ngravtree = 2``) the device writes its results where the CPU wants them, in the order of the particles: the smoothing lengths, the
 densities, the pressures, ``div v``, ``du/dt``, the accelerations and the potential.  The threads no longer put them in place.  ``SPHGPU_NODIRECT=1`` turns it off.
 
+When the device has gone on by itself with the right dt it has also made the corrector of the step and the predictor of the next one, which the CPU would make again.  If nothing reads the particles between the two (no output,
+no checkpoint, no point particle), the CPU makes neither and takes the particles from the device.  ``SPHGPU_NOSTATE=1`` turns it off.  ``log0.sph`` counts the steps at the end of the run.  No bit changes.
+
 Single precision for the forces (``ngpusphprec = 1``)
 -----------------------------------------------------
 
@@ -337,6 +340,6 @@ Checking and measuring
   check that the particles solved by the CPU and by the GPU in the same step give the same bits as the CPU alone.
 * Switches that send a part of the work back to the way it was done before, to look for the cause of a difference.  With each of them the bits must stay the same:
   ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs),
-  ``SPHGPU_NODIRECT`` (the section above),
+  ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE`` (the sections above),
   ``SPHGPU_NOSORTAHEAD`` (the sort of the terms of the pairs not queued in advance),
   each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates.
