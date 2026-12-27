@@ -208,6 +208,10 @@
       integer tmemo_nv
       real*8 tmemo_u(nmax),tmemo_rho(nmax),tmemo_mu(nmax)
       common/tempmemocom/tmemo_u,tmemo_rho,tmemo_mu,tmemo_nv
+!     tmemo_all: every temperature in tempcache is that of the u, rho and mean molecular weight of now, whatever tmemo_u.. hold (the
+!     GPU made them, gpusph_eosget): from the pressure of a step of advance to the enout of that step
+      logical tmemo_all
+      common/tempmemocom2/tmemo_all
       parameter(kdm=5000)
       integer ntypes,cc(nmax)
       parameter(ntypes=32)

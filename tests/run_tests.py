@@ -2886,6 +2886,70 @@ def t_gravity_device(ctx):
                 os.environ[k] = v
     return 'the visits whose particles the device made give the bytes of the others: ' + ', '.join(out)
 
+def t_gpu_direct(ctx):
+    """The device puts its results in the arrays of the CPU by itself, and no bit changes.
+
+    With one rank, one device, shared steps, ngpusph=7 and ngravtree=2 the smoothing lengths, densities, pressures, du/dt, div v, accelerations and the potential are written by the device into the
+    arrays of the CPU, in the order of the particles.  An unrelaxed polytrope is run so and with SPHGPU_NODIRECT=1 (the CPUs put the results in place): the energies and the dumps must have the same
+    bytes.  As it is, with 1 and 4 threads, with ngravorder=4, with ngravrebuild, with nvpred=2 and 3, with hnewton, with the pair sums in single precision (ngpusphprec=1, each against itself),
+    with particles left to the CPU (SPHGPU_FLAGMOD), with both kinds of pair kernels (SPHGPU_FASTDP), with the forces not queued in advance (SPHGPU_NOAHEAD), with dt decided by the CPU
+    (SPHGPU_NODTDEV) or made wrong now and then by the device (SPHGPU_DTWRONG), with the construction of the tree never and always interrupted (SPHGPU_TREESPLIT), in a relaxation, and with visits of the
+    gravity that must be done again (STARSMASHER_TREE_HEAVY and STARSMASHER_TREE_POOL), after which the CPUs make the accelerations again, and with a point particle.  log0.sph counts the steps: some with the default, none with
+    the switch.  Where it cannot be done there are none and the bytes are the same too: gravity found every 4 steps, no integration on the device, gravity started before the forces, block steps, two
+    devices.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    names_env = ('SPHGPU_NODIRECT', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NODTDEV', 'SPHGPU_DTWRONG', 'SPHGPU_NOINT', 'SPHGPU_GRAVFIRST',
+                 'STARSMASHER_TREE_HEAVY', 'STARSMASHER_TREE_POOL')
+    saved = {k: os.environ.get(k) for k in names_env}
+    out, star = [], []
+    def go(tag, env, th=None, init=None, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('gdir_%s' % tag)
+        if init:
+            open(os.path.join(d, 'star.sph'), 'wb').write(star[0])
+            kw['init'] = init
+        p, e = run(ctx.exe, d, np=1, threads=th, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        m = re.search(r'by the device in steps (\d+), the accelerations made again by the CPU in (\d+)', open(os.path.join(d, 'log0.sph'), errors='replace').read())
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
+    cases = [('plain', {}, {}, True), ('t1', {}, dict(th=1), True), ('t4', {}, dict(th=4), True), ('order4', {}, dict(ngravorder=4, treeacc=0.6), True), ('rebuild4', {}, dict(ngravrebuild=4), True),
+             ('vpred2', {}, dict(nvpred=2), True), ('vpred3', {}, dict(nvpred=3, cn3='0.3d0'), True), ('hnewton', {}, dict(hnewton='3d-4'), True), ('prec1', {}, dict(ngpusphprec=1), True),
+             ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('fm100', {'SPHGPU_FLAGMOD': '100'}, {}, True), ('dp0', {'SPHGPU_FASTDP': '0'}, {}, True), ('dp1', {'SPHGPU_FASTDP': '1'}, {}, True), ('noahead', {'SPHGPU_NOAHEAD': '1'}, {}, True),
+             ('nodtdev', {'SPHGPU_NODTDEV': '1'}, {}, True), ('dtwrong', {'SPHGPU_DTWRONG': '5'}, {}, True), ('split0', {'SPHGPU_TREESPLIT': '0'}, {}, True), ('split1', {'SPHGPU_TREESPLIT': '1'}, {}, True),
+             ('relax', {}, dict(nrelax=1, trelax=1.0), True), ('all', {'SPHGPU_TREESPLIT': '1'}, dict(ngravorder=4, treeacc=0.6, ngravrebuild=3, nvpred=3, cn3='0.3d0', hnewton='3d-4', th=3), True),
+             ('again', {'STARSMASHER_TREE_HEAVY': '24', 'STARSMASHER_TREE_POOL': '20'}, dict(n=3000, treeacc=0.3, nleafgrav=8, tf=0.3, dtout=0.3), True), ('every4', {}, dict(ngravevery=4), False), ('noint', {'SPHGPU_NOINT': '1'}, {}, False),
+             ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}, {}, False), ('point', {}, hole, True), ('block', {}, dict(nblock=1), False), ('ndev2', {'SPHGPU_NDEV': '2'}, {}, False)]
+    try:
+        for tag, env, kw, some in cases:
+            a = go(tag, env, **kw)
+            if not star:
+                star.append(a[1][-1][1])
+            b = go(tag + '_off', dict(env, SPHGPU_NODIRECT='1'), **kw)
+            if a[0] != b[0] or a[1] != b[1]:
+                raise Fail('%s: the energies or a dump are not those of the run whose results the CPUs put in place' % tag)
+            if b[2][0]:
+                raise Fail('SPHGPU_NODIRECT=1 did not turn it off')
+            if (a[2][0] > 0) != some:
+                raise Fail('%s: the device put the results in the arrays of the CPU in %d steps' % (tag, a[2][0]))
+            if (a[2][1] > 0) != (tag == 'again'):
+                raise Fail('%s: the CPUs made the accelerations again in %d steps' % (tag, a[2][1]))
+            out.append('%s: %d (%d again)' % ((tag,) + a[2]) if tag == 'again' else '%s: %d' % (tag, a[2][0]) if some else '%s: none' % tag)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the steps whose results the device put in the arrays of the CPU give the bytes of the others: ' + ', '.join(out)
+
 def t_point_mass(ctx):
     """With the tree the gravity of a point particle (a black hole) is a direct sum over all the particles, on the CPUs and on the GPU.
 
@@ -3374,6 +3438,7 @@ TESTS = {
     'gpu_integ':        t_gpu_integ,
     'gpu_rebuild':      t_gpu_rebuild,
     'gravity_device':   t_gravity_device,
+    'gpu_direct':       t_gpu_direct,
     'gravity_every':    t_gravity_every,
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,

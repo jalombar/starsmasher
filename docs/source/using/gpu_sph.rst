@@ -254,5 +254,8 @@ The following environment variables are for timing and testing the code.
   double precision, whatever the GPU is.
 * ``SPHGPU_NOTREESRC=1`` makes the CPUs prepare the particles for the gravity tree, even if the
   GPU already has them.
+* ``SPHGPU_NODIRECT=1`` keeps the GPU from writing its results directly into the arrays of the
+  CPU code.  The CPU threads then copy them into place.  ``SPHGPU_NOSORTAHEAD=1`` makes the GPU
+  wait for the CPUs before it sorts the pair terms.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.

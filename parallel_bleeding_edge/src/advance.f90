@@ -62,13 +62,14 @@
       end subroutine rhoh_early_kd
 !     The candidates of the particles numbered io(1:np) in the work of the rank (one rank: the particles themselves), out to the first search of their solve and
 !     a margin.  A particle whose number is not one of the present ones is left out.
-      subroutine rhoh_few(f,np,io)
+!     h: their guesses of h (particle io(k) has h(io(k)))
+      subroutine rhoh_few(f,np,io,h)
       use kdearly_mod
       use hgroup_mod
       include 'starsmasher.h'
       type(hgfew) :: f
       integer np,io(np),k,m,id(hg_fewmax)
-      real*8 r2(hg_fewmax),hg
+      real*8 r2(hg_fewmax),hg,h(*)
       double precision divv(nmax)
       common/commdivv/divv
       m=0
@@ -76,16 +77,18 @@
          if(io(k).lt.1 .or. io(k).gt.n) cycle
          m=m+1
          id(m)=io(k)
-         hg=max((hp(io(k))-hfloor)*(1.d0+divv(io(k))*dt/3.d0),2.d-6*(hp(io(k))-hfloor))
-         r2(m)=(2.d0*max(hg,hp(io(k)))*1.2d0)**2
+         hg=max((h(io(k))-hfloor)*(1.d0+divv(io(k))*dt/3.d0),2.d-6*(h(io(k))-hfloor))
+         r2(m)=(2.d0*max(hg,h(io(k)))*1.2d0)**2
       enddo
       call hg_few_scan(f,m,id,r2,n,x,y,z)
       end subroutine rhoh_few
-!     The particles that the last call left to the CPUs (gs_list), while the GPU solves (gpusph_work in gpusph.f90)
-      subroutine rhoh_early_few(np,io)
+!     The particles that the last call left to the CPUs (gs_list), while the GPU solves (gpusph_work in gpusph.f90).  h: a copy of the guesses, because the GPU may
+!     be writing its results in hp
+      subroutine rhoh_early_few(np,io,h)
       use kdearly_mod
       integer np,io(np)
-      call rhoh_few(few,np,io)
+      real*8 h(*)
+      call rhoh_few(few,np,io,h)
       end subroutine rhoh_early_few
 !*********************************************************
 !     What a thread of rho_and_h needs for the particle it is solving: the
@@ -121,7 +124,7 @@
 !*********************************************************
       subroutine advance
 !     implements second-order accurate leap-frog sph step
-      use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed
+      use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gw_dlate,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed
       use enout_early_mod, only: eo_ready
       use gravrate_mod, only: gr_pred
       use velpred_mod, only: vp_begin,vp_on,vp_n,vp_b,vp_c,vpax,vpay,vpaz,vqax,vqay,vqaz
@@ -365,7 +368,11 @@
 !     reads is changed by uvdots: it writes accelerations, du/dt and div v)
       eo_ready=.false.
       gw_enout=nprocs.eq.1 .and. nrelax.le.1
+!     (the potential and the gravity may be still on their way from the GPU when uvdots returns: enout waits for the first, the end of this
+!     routine for the rest)
+      gw_dlate=.true.
       call uvdots                ! evaluate udot and accelerations at half-timestep
+      gw_dlate=.false.
       gw_enout=.false.
       call gt_step_end
       if(myrank.eq.nprocs-1) then
@@ -377,6 +384,11 @@
 !     output stuff to standard output (for log file) each iteration:
 !	  if(myrank.eq.0)
       call enout(.true.)
+!     (the temperatures that the GPU made for the pressure are those of the u and rho of this moment)
+      if(tmemo_all) then
+         tmemo_all=.false.
+         tmemo_nv=-1
+      endif
 
 !      if(ngr.ne.0) call gravforce
 
@@ -440,6 +452,8 @@
          endif
       enddo
       if(nbad.gt.0) call notfinite('the velocities or internal energies')
+
+      call gpu_sph_direct_wait(3)
 
       if(myrank.eq.0 .and. ncooling.ne.0)&
            write(69,*)'mass not in thermal equilibrium=',amnotte
@@ -793,7 +807,7 @@
                pfew(k)=-nmfew
             endif
          enddo
-         if(nmfew.gt.0) call rhoh_few(few2,nmfew,mfew)
+         if(nmfew.gt.0) call rhoh_few(few2,nmfew,mfew,hp)
       else if(.not.usebrute .and. .not.useown) then
          if(ek_valid) then
             tree2 => ek_tree

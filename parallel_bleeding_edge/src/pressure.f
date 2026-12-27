@@ -189,6 +189,7 @@ c     Says whether the temperatures that pressure_one is going to keep (see tmem
 c     they are for the ideal gas plus radiation with u or entropy stored, and for no other equation of state.  Called by whoever
 c     is going to call pressure_one for the particles, before it does, outside any parallel region (that is pressure).
       include 'starsmasher.h'
+      tmemo_all=.false.
       if(neos.eq.1 .and. nintvar.ne.3) then
          tmemo_nv=nintvar
       else

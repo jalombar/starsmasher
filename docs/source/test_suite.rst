@@ -216,6 +216,11 @@ something changed.  These tell you whether the answer is right.
        several options of the gravity, in a relaxation and with particles left to the
        CPUs; with a point particle, block steps or two GPUs the CPUs do it, and
        ``log0.sph`` counts the steps.
+   * - ``gpu_direct``
+     - The GPU writes its results directly into the arrays of the CPU code: the bytes
+       are those of ``SPHGPU_NODIRECT = 1``, with several options of the gravity and of
+       the time step, in a relaxation, with particles left to the CPUs and with a point
+       particle.
    * - ``gravity_every``
      - ``ngravevery = k`` calculates the gravity at most once every ``k`` steps and
        predicts it in between: ``k = 1`` gives the bytes of the default; with a larger
