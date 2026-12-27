@@ -28,7 +28,8 @@ something changed.  These tell you whether the answer is right.
        some or all of them.  The first step ends (it used to go on for ever), and
        its smoothing lengths and densities are those of the right guesses to
        1e-6.  From a smoothing length of 0 (without gravity), or with fewer
-       particles than ``nnopt``, the run stops and says why.
+       particles than ``nnopt``, the run stops and says why. The GPU gives the bytes of
+       the CPUs in double precision, and the same smoothing lengths to 1e-5 in single.
    * - ``quiet``
      - A relaxed star stays put: kinetic energy remains negligible.
    * - ``start_kernel``
