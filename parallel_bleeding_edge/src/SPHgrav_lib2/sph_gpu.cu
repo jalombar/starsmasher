@@ -9,11 +9,12 @@
 // distance below r2 = 4*h*h, in the order of the particle index: whatever finds the candidates, that set in that order is
 // what the CPU makes, so the search only has to be complete.  The search is made on a tree of boxes built here for each call
 // (it is not the tree of the CPU, which is not built when the GPU does the work):
-//   1. the particles are sorted along a Morton curve (a radix sort of 63-bit keys: exact and the same on every run),
+//   1. the particles are sorted along a Hilbert curve (a radix sort of 63-bit keys: exact and the same on every run),
 //   2. the leaves hold LEAF consecutive particles of that order, a node holds the boxes of BR nodes of the level below,
-//   3. a thread takes a particle of the rank and walks the tree with a test of the boxes and of the points in single precision
-//      with a margin (it can only let too many through, never drop one).  The places that pass are put in the order of the
-//      index (a merge sort in the thread) and then tested, in that order, with the exact double precision arithmetic.
+//   3. a thread takes a particle of the rank, and the 32 threads of a warp, whose particles are neighbours, walk the tree together
+//      with a test of the boxes and of the points in single precision with a margin (it can only let too many through, never drop
+//      one).  The places that pass are put in the order of the index (a merge sort in the thread) and then tested, in that order,
+//      with the exact double precision arithmetic.  A search that has to be made again is of the thread alone.
 // A particle with more than CAP candidates is left to the CPU (flag), by a rule that depends on the particles only.
 //
 // The particles are done in chunks (SPHGPU_CHUNK, 131072 by default): while the kernel of a chunk runs, the results of the chunk before
@@ -83,6 +84,7 @@ constexpr int VMINLIFE = 12;  // calls a set of Verlet lists has to serve (the b
 #endif
 constexpr int LEAF = SPH_LEAF;   // particles of a leaf
 constexpr int BR = 4;         // nodes of a level under a node
+constexpr int RB = 4;         // entries of a list of candidates that a thread reads together (the waits for the memory overlap)
 constexpr int MAXLEV = 24;
 constexpr int NTHR = 128;     // threads of a block of the solve kernel
 constexpr int NBLK = 4;
@@ -175,8 +177,8 @@ constexpr double PATCHED = -1.0;      // in wn: the CPU solved this particle and
 struct View
 {
   int n, nlow, nup;               // particles; the particles of the rank are nlow..nup-1 (from 0)
-  const D4 *rec;             // x y z mass of the particles in the order of the Morton curve
-  const float4 *frec;             // x y z (single precision, from the corner of the box) and 1 for gas, 0 else
+  const D4 *rec;             // x y z mass of the particles in the order of the curve
+  const float4 *frec;             // x y z (single precision, from the corner of the box) and, as bits, 2*index of the particle, plus 1 for gas
   const int *perm;                // the particle at each place of the curve
   const float4 *box;              // two float4 per node: lower and upper corner
   int nlev;
@@ -241,7 +243,7 @@ __global__ void k_bbox(int n, const double *x, const double *y, const double *z,
     for (int k = 0; k < 6; k++) part[blockIdx.x * 6 + k] = s[k][0];
 }
 
-// bb[0..2] lower corner, bb[3..5] upper corner, bb[6] the largest side, bb[7] the scale of the Morton cells
+// bb[0..2] lower corner, bb[3..5] upper corner, bb[6] the largest side, bb[7] the scale of the cells of the curve
 __global__ void k_bbox_final(int nb, const double *part, double *bb)
 {
   __shared__ double s[6][256];
@@ -277,7 +279,7 @@ __global__ void k_bbox_final(int nb, const double *part, double *bb)
   }
 }
 
-// ---------------------------------------------------------------------------------------------------- the Morton curve
+// ---------------------------------------------------------------------------------------------------- the order of the particles along the Hilbert curve
 __device__ __forceinline__ unsigned long long spread21(unsigned long long v)
 {
   v &= 0x1fffffULL;
@@ -289,20 +291,44 @@ __device__ __forceinline__ unsigned long long spread21(unsigned long long v)
   return v;
 }
 
-__global__ void k_morton(int n, const double *x, const double *y, const double *z, const double *bb, unsigned long long *key, int *idx)
+// The place of the cell (x, y, z), 21 bits each, along the Hilbert curve (J. Skilling, "Programming the Hilbert curve", AIP Conf. Proc. 707, 381, 2004).  Two consecutive cells of this curve
+// always have a face in common (a Morton curve jumps), so the particles of a leaf, and those of a warp, are nearer to each other.
+__device__ __forceinline__ unsigned long long hilbert63(unsigned x, unsigned y, unsigned z)
+{
+  unsigned a[3] = {x, y, z};
+  for (unsigned q = 1u << 20; q > 1; q >>= 1)
+  {
+    const unsigned p = q - 1;
+#pragma unroll
+    for (int k = 0; k < 3; k++)
+    {
+      const unsigned t = (a[k] & q) ? 0u : ((a[0] ^ a[k]) & p);
+      a[0] ^= (a[k] & q) ? p : t;
+      a[k] ^= t;
+    }
+  }
+  a[1] ^= a[0];
+  a[2] ^= a[1];
+  unsigned t = 0;
+  for (unsigned q = 1u << 20; q > 1; q >>= 1)
+    if (a[2] & q) t ^= q - 1;
+  return (spread21(a[0] ^ t) << 2) | (spread21(a[1] ^ t) << 1) | spread21(a[2] ^ t);
+}
+
+__global__ void k_hilbert(int n, const double *x, const double *y, const double *z, const double *bb, unsigned long long *key, int *idx)
 {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const double s = bb[7];
-  unsigned long long c[3];
+  unsigned c[3];
   const double p[3] = {x[i] - bb[0], y[i] - bb[1], z[i] - bb[2]};
   for (int k = 0; k < 3; k++)
   {
     double v = p[k] * s;
     v = v < 0.0 ? 0.0 : (v > 2097151.0 ? 2097151.0 : v);
-    c[k] = (unsigned long long)v;
+    c[k] = (unsigned)v;
   }
-  key[i] = spread21(c[0]) | (spread21(c[1]) << 1) | (spread21(c[2]) << 2);
+  key[i] = hilbert63(c[0], c[1], c[2]);
   idx[i] = i;
 }
 
@@ -314,7 +340,7 @@ __global__ void k_gather(int n, const int *perm, const double *x, const double *
   if (k >= n) return;
   const int j = perm[k];
   rec[k] = make_d4(x[j], y[j], z[j], am[j]);
-  frec[k] = make_float4((float)(x[j] - bb[0]), (float)(y[j] - bb[1]), (float)(z[j] - bb[2]), u[j] != 0.0 ? 1.0f : 0.0f);
+  frec[k] = make_float4((float)(x[j] - bb[0]), (float)(y[j] - bb[1]), (float)(z[j] - bb[2]), __uint_as_float(((unsigned)j << 1) | (u[j] != 0.0 ? 1u : 0u)));
 }
 
 // ---------------------------------------------------------------------------------------------------- the boxes
@@ -527,17 +553,25 @@ __device__ __forceinline__ int tab_place(double x, double &fq)
 __device__ __forceinline__ int dense_exact(const View &V, double xi, double yi, double zi, double Rc2, const double *src, int sst, unsigned *ck, double *cd, int np, int st)
 {
   int m = 0;
-  for (int a = 0; a < np; a++)
+  for (int a = 0; a < np; a += RB)
   {
-    const u64 e = ent_ld(src, a * sst);
-    const D4 r = V.rec[(unsigned)(e & 0xffffffffull)];
-    const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
-    const double d2 = (ex * ex + ey * ey) + ez * ez;
-    if (dle(d2, Rc2))
+    u64 e[RB];
+    D4 r[RB];
+#pragma unroll
+    for (int q = 0; q < RB; q++) e[q] = ent_ld(src, min(a + q, np - 1) * sst);
+#pragma unroll
+    for (int q = 0; q < RB; q++) r[q] = V.rec[(unsigned)(e[q] & 0xffffffffull)];
+#pragma unroll
+    for (int q = 0; q < RB; q++)
     {
-      ck[m * st] = (unsigned)(e >> 32);
-      cd[m * st] = d2;
-      m++;
+      const double ex = xi - r[q].x, ey = yi - r[q].y, ez = zi - r[q].z;
+      const double d2 = (ex * ex + ey * ey) + ez * ez;
+      if (a + q < np && dle(d2, Rc2))
+      {
+        ck[m * st] = (unsigned)(e[q] >> 32);
+        cd[m * st] = d2;
+        m++;
+      }
     }
   }
   return m;
@@ -555,7 +589,7 @@ __device__ int collect_by_insertion(const View &V, double xi, double yi, double 
   const float Rf = (float)(R * (1.0 + 2.0e-4) + 1.0e-6 * V.bb[6]);
   const float Rf2 = Rf * Rf;
   const float qx = (float)(xi - V.bb[0]), qy = (float)(yi - V.bb[1]), qz = (float)(zi - V.bb[2]);
-  int stk[3 * MAXLEV + 4];
+  int stk[(BR - 1) * MAXLEV + 4];
   int sp = 0, m = 0;
   stk[sp++] = (V.nlev - 1) << LSH;
   while (sp > 0)
@@ -577,7 +611,7 @@ __device__ int collect_by_insertion(const View &V, double xi, double yi, double 
           if (d2 <= Rc2)
           {
             if (m == CAP) return -1;
-            ck[m * st] = ((unsigned)V.perm[p] << 1) | (f.w > 0.5f ? 1u : 0u);
+            ck[m * st] = __float_as_uint(f.w);
             cd[m * st] = d2;
             m++;
           }
@@ -598,9 +632,7 @@ __device__ int collect_by_insertion(const View &V, double xi, double yi, double 
       }
     }
   }
-  // By index (insertion: the lists have a few tens of entries).  Other ways were tried: the rank of each key found by comparing it
-  // with all the others, and a walk of the tree by the 32 threads of a warp together for a group of particles, the points sorted once
-  // and each thread taking its own from the sorted list; neither was faster than this in the time of the whole kernel.
+  // by index (insertion: this way is rare)
   for (int a = 1; a < m; a++)
   {
     const unsigned k = ck[a * st];
@@ -613,7 +645,18 @@ __device__ int collect_by_insertion(const View &V, double xi, double yi, double 
   return m;
 }
 
+// the np entries that the visit left in cd, sorted and tested: the candidates in ck and cd; returns their number
+__device__ __forceinline__ int sort_and_test(const View &V, double xi, double yi, double zi, double Rc2, unsigned *ck, double *cd, int np, int st)
+{
+  double tmp[CAP];
+  const int passes = sort_entries(cd, tmp, np, st);
+  // (the exact test is written twice so that each call reads a vector the compiler knows)
+  if (passes & 1) return dense_exact(V, xi, yi, zi, Rc2, cd, st, ck, cd, np, st);
+  return dense_exact(V, xi, yi, zi, Rc2, tmp, 1, ck, cd, np, st);
+}
 
+// the candidates of one particle, found by its thread alone (the searches after the first): every particle at a squared distance up to Rc2, in ck and cd (element k at [k*st]) in the order of the
+// index; returns their number, or -1 if they are more than CAP
 __device__ int collect(const View &V, double xi, double yi, double zi, double Rc2, unsigned *ck, double *cd, int st)
 {
   if (!(Rc2 < 1e300)) return -1;
@@ -623,7 +666,7 @@ __device__ int collect(const View &V, double xi, double yi, double zi, double Rc
   const float Rf = (float)(R * (1.0 + 2.0e-4) + 1.0e-6 * V.bb[6]);
   const float Rf2 = Rf * Rf;
   const float qx = (float)(xi - V.bb[0]), qy = (float)(yi - V.bb[1]), qz = (float)(zi - V.bb[2]);
-  int stk[3 * MAXLEV + 4];
+  int stk[(BR - 1) * MAXLEV + 4];
   int sp = 0, np = 0;
   stk[sp++] = (V.nlev - 1) << LSH;
   while (sp > 0)
@@ -640,8 +683,7 @@ __device__ int collect(const View &V, double xi, double yi, double zi, double Rc
         if ((dx * dx + dy * dy) + dz * dz <= Rf2)
         {
           if (np == CAP) return collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, st);
-          const unsigned key = ((unsigned)V.perm[p] << 1) | (f.w > 0.5f ? 1u : 0u);
-          ent_st(cd, np * st, ((u64)key << 32) | (unsigned)p);
+          ent_st(cd, np * st, ((u64)__float_as_uint(f.w) << 32) | (unsigned)p);
           np++;
         }
       }
@@ -660,11 +702,79 @@ __device__ int collect(const View &V, double xi, double yi, double zi, double Rc
       }
     }
   }
-  double tmp[CAP];
-  const int passes = sort_entries(cd, tmp, np, st);
-  // (the exact test is written twice so that each call reads a vector the compiler knows)
-  if (passes & 1) return dense_exact(V, xi, yi, zi, Rc2, cd, st, ck, cd, np, st);
-  return dense_exact(V, xi, yi, zi, Rc2, tmp, 1, ck, cd, np, st);
+  return sort_and_test(V, xi, yi, zi, Rc2, ck, cd, np, st);
+}
+
+// The first search of the 32 threads of a warp, each for a particle of its own (want: this one has one to search for; Rc2 and the result as in collect).  The threads visit the tree together:
+// a node is opened if the sphere of any of them reaches its box, and every thread tests the points of every leaf the warp comes to.  The particles of a warp are neighbours on the curve, so
+// most of what one of them needs the others need too, and the warp reads one line of memory for each node or leaf where threads that go each their own way read one each.  The points
+// that pass the test of a thread are those that pass it in collect, in another order, and the sort makes the order.  Every thread of the warp calls it.
+__device__ __forceinline__ int collect_warp(const View &V, bool want, double xi, double yi, double zi, double Rc2, unsigned *ck, double *cd)
+{
+  const unsigned full = 0xffffffffu;
+  const bool on = want && Rc2 < 1e300;
+  float qx = 0.0f, qy = 0.0f, qz = 0.0f, Rf2 = -1.0f;      // (a thread with nothing to search for: no point passes)
+  if (on)
+  {
+    const float Rf = (float)(sqrt(Rc2) * (1.0 + 2.0e-4) + 1.0e-6 * V.bb[6]);
+    Rf2 = Rf * Rf;
+    qx = (float)(xi - V.bb[0]); qy = (float)(yi - V.bb[1]); qz = (float)(zi - V.bb[2]);
+  }
+  int np = 0;
+  if (__ballot_sync(full, on))
+  {
+    int stk[(BR - 1) * MAXLEV + 4];
+    int sp = 0;
+    stk[sp++] = (V.nlev - 1) << LSH;
+    while (sp > 0)
+    {
+      const int e = stk[--sp];
+      const int l = e >> LSH, i = e & LMASK;
+      if (l == 0)
+      {
+        const int p0 = i * LEAF;
+        float4 f[LEAF];
+#pragma unroll
+        for (int q = 0; q < LEAF; q++) f[q] = V.frec[min(p0 + q, V.n - 1)];
+#pragma unroll
+        for (int q = 0; q < LEAF; q++)
+        {
+          const float dx = f[q].x - qx, dy = f[q].y - qy, dz = f[q].z - qz;
+          if ((dx * dx + dy * dy) + dz * dz <= Rf2 && p0 + q < V.n)
+          {
+            if (np < CAP) ent_st(cd, np, ((u64)__float_as_uint(f[q].w) << 32) | (unsigned)(p0 + q));
+            np++;
+          }
+        }
+      }
+      else
+      {
+        const int c0 = BR * i, nc = V.lcnt[l - 1], off = V.loff[l - 1];
+        float4 lo[BR], hi[BR];
+#pragma unroll
+        for (int q = 0; q < BR; q++) { const int nd = off + min(c0 + q, nc - 1); lo[q] = V.box[2 * nd]; hi[q] = V.box[2 * nd + 1]; }
+        unsigned hit = 0;
+#pragma unroll
+        for (int q = 0; q < BR; q++)
+        {
+          const float gx = fmaxf(fmaxf(lo[q].x - qx, qx - hi[q].x), 0.0f);
+          const float gy = fmaxf(fmaxf(lo[q].y - qy, qy - hi[q].y), 0.0f);
+          const float gz = fmaxf(fmaxf(lo[q].z - qz, qz - hi[q].z), 0.0f);
+          if (__ballot_sync(full, (gx * gx + gy * gy) + gz * gz <= Rf2) && c0 + q < nc) hit |= 1u << q;
+        }
+        while (hit)
+        {
+          const int q = __ffs(hit) - 1;
+          hit &= hit - 1;
+          stk[sp++] = ((l - 1) << LSH) | (c0 + q);
+        }
+      }
+    }
+  }
+  if (!want) return 0;
+  if (!on) return -1;
+  if (np > CAP) return collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, 1);
+  return sort_and_test(V, xi, yi, zi, Rc2, ck, cd, np, 1);
 }
 
 // ---------------------------------------------------------------------------------------------------- the smoothing length
@@ -723,28 +833,32 @@ __device__ bool recollect(const View &V, double xi, double yi, double zi, double
   return true;
 }
 
-// the first search of a particle: in the call that builds the Verlet lists it reaches vskin further and its candidates are kept (unless they are too many)
-__device__ bool first_search(const View &V, int slot, double xi, double yi, double zi, double r2, Cand &C)
+// The first search of the particles of a warp (want: this thread has one to search for).  In the call that builds the Verlet lists it reaches vskin further and its candidates are kept (unless
+// they are too many); a thread whose Verlet list reaches far enough takes the candidates from there by itself, the others visit the tree together.  Every thread of the warp calls it.
+__device__ __forceinline__ bool first_search(const View &V, int slot, bool want, double xi, double yi, double zi, double r2, Cand &C)
 {
+  double Rn = r2 * (GROW * GROW);
+  if (V.vmode == 2) { const double f = 1.0 + V.vskin; Rn = Rn * (f * f); }
+  const bool list = want && V.vmode != 2 && C.vslot >= 0 && Rn <= C.vRc2;
+  int m = 0;
+  if (list) m = collect_vl(V, C.vslot, xi, yi, zi, Rn, C.ck, C.cd, C.st);
+  if (want && !list && C.vslot >= 0 && C.vhas) atomicAdd(V.nfall, 1);   // its list does not reach: the search goes to the tree
+  const int mt = collect_warp(V, want && !list, xi, yi, zi, Rn, C.ck, C.cd);
+  if (!want) return false;
+  if (!list) m = mt;
   if (V.vmode == 2)
   {
-    const double f = 1.0 + V.vskin;
-    const double Rb = r2 * (GROW * GROW) * (f * f);
-    const int m = collect(V, xi, yi, zi, Rb, C.ck, C.cd, C.st);
-    if (m >= 0)
-    {
-      int *li = V.vl_idx + (size_t)slot * CAP;
-      for (int a = 0; a < m; a++) li[a] = (int)(C.ck[a * C.st] >> 1);
-      V.vl_len[slot] = m;
-      V.vl_R[slot] = sqrt(Rb);
-      C.nrec++;
-      C.m = m;
-      C.Rc2 = Rb;
-      return true;
-    }
-    V.vl_len[slot] = -1;
+    if (m < 0) { V.vl_len[slot] = -1; return recollect(V, xi, yi, zi, r2, C); }
+    int *li = V.vl_idx + (size_t)slot * CAP;
+    for (int a = 0; a < m; a++) li[a] = (int)(C.ck[a * C.st] >> 1);
+    V.vl_len[slot] = m;
+    V.vl_R[slot] = sqrt(Rn);
   }
-  return recollect(V, xi, yi, zi, r2, C);
+  C.nrec++;
+  if (m < 0) return false;
+  C.m = m;
+  C.Rc2 = Rn;
+  return true;
 }
 
 // bfun of advance.f90 (bonetsum_d2 on the candidates): the function of the solve, wn-nnopt, and its derivative, 0mega, for the
@@ -756,19 +870,30 @@ __device__ bool bfun(const View &V, double xi, double yi, double zi, Cand &C, do
   const double h2 = h * h;
   const double ctoh2 = V.ctab / h2;
   double wn = 0.0, om0 = 0.0;
-  for (int k = 0; k < C.m; k++)
+  for (int k = 0; k < C.m; k += RB)
   {
-    const double d2 = C.cd[k * C.st];
-    if (dlt(d2, r2) && (C.ck[k * C.st] & 1u))
+    double d2[RB], fq[RB];
+    unsigned kk[RB];
+    int it[RB];
+    double2 g0[RB], g1[RB];
+#pragma unroll
+    for (int q = 0; q < RB; q++) { const int a = min(k + q, C.m - 1) * C.st; d2[q] = C.cd[a]; kk[q] = C.ck[a]; }
+#pragma unroll
+    for (int q = 0; q < RB; q++)
     {
-      double xq = ctoh2 * d2;
+      double xq = ctoh2 * d2[q];
       xq = dlt(xq, V.c4) ? xq : V.c4;
-      double fq;
-      const int it = tab_place(xq, fq);
-      const double2 g0 = V.gd[it], g1 = V.gd[it + 1];
-      wn = wn + (g0.x + fq * (g1.x - g0.x));
-      om0 = om0 - (g0.y + fq * (g1.y - g0.y));
+      it[q] = tab_place(xq, fq[q]);
     }
+#pragma unroll
+    for (int q = 0; q < RB; q++) { g0[q] = V.gd[it[q]]; g1[q] = V.gd[it[q] + 1]; }
+#pragma unroll
+    for (int q = 0; q < RB; q++)
+      if (k + q < C.m && dlt(d2[q], r2) && (kk[q] & 1u))
+      {
+        wn = wn + (g0[q].x + fq[q] * (g1[q].x - g0[q].x));
+        om0 = om0 - (g0[q].y + fq[q] * (g1[q].y - g0[q].y));
+      }
   }
   om0 = om0 / h;
   f = wn - V.nnopt;
@@ -1218,35 +1343,36 @@ __global__ void __launch_bounds__(NTHR, NBLK) k_solve(View V)
   D4 r = make_d4(0.0, 0.0, 0.0, 0.0);
   bool gas = false, ok = true;
   double hin = 0.0;
+  double r2s = 0.0, divvi = 0.0;     // the squared radius of the first search, and div v
   if (valid)
   {
     const int k = V.tgt[tid];
     i = V.perm[k];
     r = V.rec[k];
-    gas = V.frec[k].w > 0.5f;
+    gas = (__float_as_uint(V.frec[k].w) & 1u) != 0u;
     hin = V.hp[i - V.nlow];
-    const int slot = i - V.nlow;
-    vl_setup(V, slot, C);
+    vl_setup(V, i - V.nlow, C);
     ok = !(V.flagmod > 0 && (i + 1) % V.flagmod == 0);
     if (!gas)
-    {
-      // the list at the smoothing length it has
-      if (ok) ok = first_search(V, slot, r.x, r.y, r.z, 4.0 * (hin * hin), C);
-    }
+      r2s = 4.0 * (hin * hin);       // the list at the smoothing length it has
     else
     {
       // the first search reaches past the guess by the margin, the later ones past the radius asked for
-      const double divvi = V.divv[i - V.nlow];
+      divvi = V.divv[i - V.nlow];
       const double hg = hin - V.hfloor;
       const double hguess0 = hg * (1.0 + (divvi * step_dt(V)) / 3.0);
       const double hstart = hguess0 > 2.0e-6 * hg ? hguess0 : 2.0e-6 * hg;
-      if (ok) ok = first_search(V, slot, r.x, r.y, r.z, 4.0 * (hstart * hstart), C);
-      if (ok)
-      {
-        solve_init(V, hin, divvi, S);
-        for (int t = 0; t < RESCUEK && S.phase < 3; t++) solve_step(V, r.x, r.y, r.z, C, S);
-      }
+      r2s = 4.0 * (hstart * hstart);
     }
+  }
+  {
+    const bool got = first_search(V, i - V.nlow, valid && ok, r.x, r.y, r.z, r2s, C);
+    if (valid && ok) ok = got;
+  }
+  if (valid && gas && ok)
+  {
+    solve_init(V, hin, divvi, S);
+    for (int t = 0; t < RESCUEK && S.phase < 3; t++) solve_step(V, r.x, r.y, r.z, C, S);
   }
   // the threads that are not done: when there are few of them in the warp the whole warp solves them, one after the other (every thread of the warp is here)
   rescue_solve(V, lane, valid && gas && ok, r, C, S, ok);
@@ -1534,8 +1660,8 @@ void upload_and_build(Dev &d, int n, int nlow, int nup, const double *x, const d
   k_bbox<<<nbb, 256, 0, d.st>>>(n, d.x, d.y, d.z, d.bbpart);
   k_bbox_final<<<1, 256, 0, d.st>>>(nbb, d.bbpart, d.bb);
   if (mk) mark("bbox", d.st);
-  k_morton<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.x, d.y, d.z, d.bb, d.keya, d.ida);
-  if (mk) mark("morton", d.st);
+  k_hilbert<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.x, d.y, d.z, d.bb, d.keya, d.ida);
+  if (mk) mark("curve", d.st);
   size_t bytes = d.tmpbytes;
   CK(cub::DeviceRadixSort::SortPairs(d.tmp, bytes, d.keya, d.keyb, d.ida, d.idb, n, 0, 63, d.st));
   if (mk) mark("sort", d.st);
