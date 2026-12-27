@@ -125,6 +125,43 @@ def t_quiet(ctx):
         raise Fail('kinetic energy %.3e is not negligible against internal %.3e' % (T, U))
     return 'final T=%.3e, which is %.1e of U' % (T, abs(T / U))
 
+def t_held_pair(ctx):
+    """The particles of a held pair of two equal stars keep their velocities from one step to the next.
+
+    With nrelax=2 the centers of the two stars stay where they are put, and two equal stars are made the exact image of
+    each other in every step.  A step must give a particle its acceleration times the length of the step and nothing else,
+    but for the motion of the center of its star, which is taken away.  The files of the steps say whether it does.
+    """
+    d = ctx.dir('held_pair_star')
+    p, _ = run(ctx.exe, d, np=ctx.np, **dict(POLY, n=2000, tf=2, dtout=1))
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the relaxation produced no snapshot to use as a start file\n' + p.stdout[-800:])
+    d = ctx.dir('held_pair')
+    for name in ('body_one.sph', 'body_two.sph'):
+        shutil.copy(snaps[-1], os.path.join(d, name))
+    p, _ = run(ctx.exe, d, np=ctx.np, init="'2cr'", tf=0.2, dtout=-1, nrelax=2, trelax='1.d30', treloff='1.d30', sep0=0.9, sepfinal=0.9,
+               ngravprocs=1, startfile1="'body_one.sph'", startfile2="'body_two.sph'")
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))[-4:]
+    if len(snaps) < 4:
+        raise Fail('the pair made %d snapshots only\n' % len(snaps) + '\n'.join(read_log(d).splitlines()[-8:]) + p.stdout[-600:])
+    # (the length of the next step is the 18th number of the header, 108 bytes after its beginning)
+    dt = [struct.unpack_from('<d', open(f, 'rb').read(), 4 + 108)[0] for f in snaps]
+    parts = [read_dump(f, full=True)[1] for f in snaps]
+    n1 = len(parts[0]) // 2
+    worst = [0., 0., 0.]
+    for q0, q1, dt0, dt1 in zip(parts, parts[1:], dt, dt[1:]):
+        for k in range(3):
+            for star in (slice(0, n1), slice(n1, 2 * n1)):
+                m = [(b[3], b[6 + k] - a[6 + k] - 0.5 * (dt0 + dt1) * b[9 + k]) for a, b in zip(q0[star], q1[star])]
+                mean = sum(w * v for w, v in m) / sum(w for w, v in m)
+                worst[k] = max(worst[k], max(abs(v - mean) for w, v in m))
+    fast = max(abs(v) for a in parts[-1] for v in a[6:9])
+    if max(worst) > 1e-9 * fast:
+        raise Fail('the velocities of a held pair change by up to %.1e in x, %.1e in y and %.1e in z beside what the accelerations give '
+                   '(the largest velocity is %.1e)' % (*worst, fast))
+    return 'the velocities follow the accelerations within %.0e of the largest one' % max(1e-16, max(worst) / fast)
+
 def t_ranks(ctx):
     """The answer must not depend on the number of MPI ranks."""
     out = {}
@@ -641,6 +678,7 @@ TESTS = {
     'virial':           t_virial,
     'energy':           t_energy,
     'quiet':            t_quiet,
+    'held_pair':        t_held_pair,
     'ranks':            t_ranks,
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,

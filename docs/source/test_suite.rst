@@ -22,6 +22,9 @@ something changed.  These tell you whether the answer is right.
      - Total energy is conserved through the run.
    * - ``quiet``
      - A relaxed star stays put: kinetic energy remains negligible.
+   * - ``held_pair``
+     - The particles of a held pair of two equal stars (``nrelax=2``) keep
+       their velocities from one step to the next, in the three directions.
    * - ``ranks``
      - The answer does not depend on how many MPI ranks are used.
    * - ``cpu_gpu``
