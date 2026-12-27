@@ -7,7 +7,7 @@ c
 c *****************************************
 
       use omp_utils
-      use gpusph_mod, only: gi_report
+      use gpusph_mod, only: gi_report,gpusph_report
       use gravrate_mod, only: gr_ncalc,gr_npred,gr_errmax
       include 'starsmasher.h'
       include 'mpif.h'
@@ -120,6 +120,7 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
          if (t.ge.tf) then
             if(myrank.eq.0) then
                write (69,*) 'main: end of integration, t=',t,tf
+               call gpusph_report
                call gi_report
                call gt_report(nbld,nreu,nvis,ndvis)
                if(ndvis.gt.0) write(69,'(a,i0,a,i0,a)') 'gravity: the device made the particles of ',ndvis,' of the ',nvis,

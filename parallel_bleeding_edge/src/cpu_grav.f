@@ -277,6 +277,14 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       return
       end
 
+      subroutine gpu_sph_many_stats(s)
+      integer*8 s(*)
+      s(1)=0
+      s(2)=0
+      s(3)=0
+      return
+      end
+
       subroutine gpu_sph_int_stats(s)
       integer*8 s(*)
       integer k

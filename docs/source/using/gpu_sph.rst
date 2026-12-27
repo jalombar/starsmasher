@@ -108,10 +108,12 @@ The maximum number of candidates
 
 The GPU has room for 416 candidate neighbors per particle.  The candidates are the
 particles within a radius slightly larger than :math:`2h`, so there are somewhat more of
-them than there are neighbors.  Any particle with more than 416 is done by the CPUs
-instead.  The results are the same either way, but the run slows down if there are many
-such particles, or if a few of them have thousands of neighbors, as can happen for
-material ejected in a collision.
+them than there are neighbors.  A particle with more than 416 is done by 32 threads of the
+GPU together, which have room for 2048 candidates.  If it has even more, or if its neighbors
+do not fit in the lists, it is done by the CPUs.  The results are the same either way, but
+the run slows down if particles are left to the CPUs, as can happen for material ejected in a
+collision that has thousands of neighbors.  The number of such particles is written to
+``log0.sph`` at the end of the run.
 
 The limit of 416 is sufficient for ``nnopt`` up to about 80 with ``gflag = 2``, which
 gives about three neighbors for each unit of ``nnopt``, and for larger values with the
@@ -230,6 +232,8 @@ The following environment variables are for timing and testing the code.
   ones.  It tests the code for several GPUs on a machine with only one.
 * ``SPHGPU_FLAGMOD=K`` gives every Kth particle to the CPUs, as if it had too many
   candidates.
+* ``SPHGPU_NOMANY=1`` gives all of the particles with too many candidates for one thread to
+  the CPUs.  ``SPHGPU_MANYROOM=K`` limits the room for their neighbors to K for each particle.
 * ``SPHGPU_SLOWDRAIN=1`` and ``SPHGPU_NOEARLY=1`` turn off two of the ways in which the
   copies between the CPU and the GPU overlap with other work.  The results do not change.
 * ``SPHGPU_NOINT=1`` keeps the GPU from advancing the particles, and ``SPHGPU_INTCHECK=1``

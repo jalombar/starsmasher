@@ -1795,12 +1795,34 @@ def t_gpu_sph(ctx):
             out.append('%s np=%d: %d rows, %d dumps' % (tag, np_, len(res['0'][0]), len(res['0'][1])))
     return 'ngpusph=0, 1 and 1 with the check give the same bits: ' + '; '.join(out)
 
+def moved(first, how):
+    """The snapshot whose bytes are first, with the positions that how(x) gives (x: the positions of all)."""
+    b = bytearray(first)
+    pos0, size = struct.unpack_from('<i', b, 0)[0] + 12, struct.calcsize(PART_FMT) + 8
+    x = [struct.unpack_from('<3d', b, pos0 + k * size) for k in range(struct.unpack_from('<i', b, 4)[0])]
+    for k, y in enumerate(how(x)):
+        struct.pack_into('<3d', b, pos0 + k * size, *y)
+    return bytes(b)
+
+def far_points(x):
+    """One particle in 200 at 2 to 4 radii of the star: its sphere reaches a good part of it."""
+    rng = random.Random(11)
+    return [[c * (rng.uniform(0.4, 0.8) / math.sqrt(sum(v * v for v in q)) if k % 200 == 0 else 1) for c in q] for k, q in enumerate(x)]
+
+def clumped(x):
+    """The 40, 150 and 400 particles nearest to three points, drawn 5 times nearer to them, and the 1200 nearest to a fourth one, drawn 2.5 times nearer.  Some hundreds of them have more than 416 candidates then."""
+    x = [list(q) for q in x]
+    for m, s, c in ((40, 0.2, (0.1, 0.0, 0.0)), (150, 0.2, (-0.05, 0.09, 0.0)), (400, 0.2, (0.0, -0.05, 0.08)), (1200, 0.4, (0.0, -0.03, -0.09))):
+        for k in sorted(range(len(x)), key=lambda k: sum((a - b) ** 2 for a, b in zip(x[k], c)))[:m]:
+            x[k] = [b + s * (a - b) for a, b in zip(x[k], c)]
+    return x
+
 def t_gpu_search(ctx):
     """The search of the neighbours on the GPU gives the bits of the CPU where the particles are far from even.
 
     The 32 threads of a warp look for the neighbours of their particles together, so what one of them needs changes what the others visit.  Three snapshots are made from a polytrope: 'far', with
-    one particle in 200 moved to 2 to 4 radii of the star (their spheres reach a good part of it), 'clumps', with the 40, 150 and 400 particles nearest to three points drawn 5 times nearer to
-    them (some have more candidates than the GPU takes and are left to the CPU), and 'few', a star of 300 particles.  From each of them a few steps are made with the smoothing lengths and the lists of the CPUs (ngpusph=0), of the GPU (1) and of
+    one particle in 200 moved to 2 to 4 radii of the star (their spheres reach a good part of it), 'clumps', with four regions drawn together
+    (some particles have more candidates than one thread of the GPU takes), and 'few', a star of 300 particles.  From each of them a few steps are made with the smoothing lengths and the lists of the CPUs (ngpusph=0), of the GPU (1) and of
     the GPU with the check of every particle (ngpusphcheck=1), then with the forces on the GPU too, without and with the Verlet lists (3 and 7): the energies and the dumps of 1 must be those of 0,
     and those of 7 the ones of 3.
     """
@@ -1817,25 +1839,9 @@ def t_gpu_search(ctx):
             raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
         log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
         return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], log
-    def moved(first, how):      # the snapshot with the positions that how(k, r) gives (r: the positions of all)
-        b = bytearray(first)
-        pos0, size = struct.unpack_from('<i', b, 0)[0] + 12, struct.calcsize(PART_FMT) + 8
-        x = [struct.unpack_from('<3d', b, pos0 + k * size) for k in range(struct.unpack_from('<i', b, 4)[0])]
-        for k, y in enumerate(how(x)):
-            struct.pack_into('<3d', b, pos0 + k * size, *y)
-        return bytes(b)
-    def far(x):
-        rng = random.Random(11)
-        return [[c * (rng.uniform(0.4, 0.8) / math.sqrt(sum(v * v for v in q)) if k % 200 == 0 else 1) for c in q] for k, q in enumerate(x)]
-    def clumps(x):
-        x = [list(q) for q in x]
-        for m, c in ((40, (0.1, 0.0, 0.0)), (150, (-0.05, 0.09, 0.0)), (400, (0.0, -0.05, 0.08))):
-            for k in sorted(range(len(x)), key=lambda k: sum((a - b) ** 2 for a, b in zip(x[k], c)))[:m]:
-                x[k] = [b + 0.2 * (a - b) for a, b in zip(x[k], c)]
-        return x
     first = go('start')[1][0][1]
     out = []
-    for name, start, kw in (('far', moved(first, far), {}), ('clumps', moved(first, clumps), {}), ('few', None, dict(n=300))):
+    for name, start, kw in (('far', moved(first, far_points), {}), ('clumps', moved(first, clumped), {}), ('few', None, dict(n=300))):
         res = {m: go('%s_%s' % (name, m), start, ngpusph=int(m[0]), ngpusphskin='0.05d0', **dict(kw, **({'ngpusphcheck': 1} if m == '1c' else {}))) for m in ('0', '1', '1c', '3', '7')}
         if 'ngpusph: h, rho and neighbour lists on the GPU' not in res['1'][2]:
             raise Fail('%s: log0.sph does not say that the smoothing lengths are solved on the GPU' % name)
@@ -1844,6 +1850,65 @@ def t_gpu_search(ctx):
                 raise Fail('%s: ngpusph mode %s does not give the energies and the dumps of %s' % (name, b, a))
         out.append('%s: %d dumps' % (name, len(res['0'][1])))
     return 'the GPU gives the bits of the CPUs where the particles are far from even: ' + '; '.join(out)
+
+def t_gpu_many(ctx):
+    """The particles with more candidates than one thread of the GPU takes (SPHCAP) are solved on the GPU by 32 threads together, with the bits that the CPUs give.
+
+    Two snapshots with many such particles are made from a polytrope: some particles far from the star, whose spheres reach a good part of it, and four regions drawn together.  From each of them a
+    few tens of steps are made with the smoothing lengths on the GPU (ngpusph=1), with the forces too (3), with the Verlet lists (7, two margins), with block steps and with two devices (SPHGPU_NDEV), and again with
+    SPHGPU_NOMANY=1, which leaves those particles to the CPUs: the energies and the dumps must have the same bytes.  So must they with ngpusph=7 when only some of the lists find room, or none
+    (SPHGPU_MANYROOM), with the pair kernels of the other kind of GPU (SPHGPU_FASTDP), with the forces not queued in advance (SPHGPU_NOAHEAD) and with single precision for the pairs against itself.
+    Which lists find no room can change from run to run: with one search of the tree for each particle (hgroup=0) and little room the bytes must be the same too.
+    log0.sph counts the particles: with SPHGPU_NOMANY=1 all are left to the CPUs, without it none, or only those with more than 2048 candidates.  With block steps the CPUs find the neighbours of all the
+    particles, and only the sums of the forces with many terms are at stake.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf='0.1d0', dtout='0.05d0')
+    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV')
+    saved = {k: os.environ.get(k) for k in names_env}
+    def go(tag, start=None, env={}, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('gm_%s' % tag)
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
+        p, e = run(ctx.exe, d, np=1, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        m = re.search(r'more than \d+ candidates: (\d+); particles left to the CPUs: (\d+)', open(os.path.join(d, 'log0.sph'), errors='replace').read())
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else None
+    out = []
+    try:
+        first = go('start')[1][0][1]
+        for name, start in (('far', moved(first, far_points)), ('clumps', moved(first, clumped))):
+            for mode, kw, env in (('1', dict(ngpusph=1), {}), ('3', dict(ngpusph=3), {}), ('7', dict(ngpusph=7), {}), ('7v', dict(ngpusph=7, ngpusphskin='0.05d0'), {}), ('block', dict(ngpusph=3, nblock=1), {}),
+                                  ('ndev2', dict(ngpusph=7), {'SPHGPU_NDEV': '2'}), ('prec', dict(ngpusph=7, ngpusphprec=1), {}),
+                                  ('ungrouped', dict(ngpusph=7, hgroup=0), {'SPHGPU_MANYROOM': '40'})):
+                a = go('%s_%s_off' % (name, mode), start, dict(env, SPHGPU_NOMANY='1'), **kw)
+                if len(a[0]) < (2 if mode == 'block' else 8):      # (with block steps a row is a whole cycle of them)
+                    raise Fail('%s, %s: only %d rows of energies' % (name, mode, len(a[0])))
+                more = (('some', {'SPHGPU_MANYROOM': '40'}), ('none', {'SPHGPU_MANYROOM': '0'}), ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}),
+                        ('dp1some', {'SPHGPU_FASTDP': '1', 'SPHGPU_MANYROOM': '40'}), ('noahead', {'SPHGPU_NOAHEAD': '1'})) if mode == '7' else ()
+                if a[2] is None or a[2][0] != 0 or (a[2][1] == 0) != (mode == 'block'):      # (with block steps the CPUs make the lists of all the particles)
+                    raise Fail('%s, %s: SPHGPU_NOMANY=1 did not leave the particles to the CPUs (%s)' % (name, mode, a[2]))
+                for sub, e2 in (('', {}),) + more:
+                    b = go('%s_%s%s' % (name, mode, '_' + sub if sub else ''), start, dict(env, **e2), **kw)
+                    if a[0] != b[0] or a[1] != b[1]:
+                        raise Fail('%s, %s %s: the energies or a dump are not those of the run whose particles with many candidates the CPUs solve' % (name, mode, sub))
+                    if b[2] is None or (mode != 'block' and (b[2][0] == 0 or (b[2][1] >= b[2][0]) != (sub == 'none'))):
+                        raise Fail('%s, %s %s: %s particles with more candidates than one thread of the GPU takes (SPHCAP) and left to the CPUs' % (name, mode, sub, b[2]))
+                    if not sub:
+                        out.append('%s %s: %d in %d rows, %d of them left' % (name, mode, b[2][0], len(b[0]), b[2][1]))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the GPU gives the bits of the CPUs for the particles with more candidates than one thread of the GPU takes (SPHCAP): ' + '; '.join(out)
 
 def t_gpu_forces(ctx):
     """ngpusph=3 (the pair sums of the forces on the GPU too) agrees with ngpusph=1, to the rounding of the sums.
@@ -3296,6 +3361,7 @@ TESTS = {
     'gravity_balance':  t_gravity_balance,
     'gpu_sph':          t_gpu_sph,
     'gpu_search':       t_gpu_search,
+    'gpu_many':         t_gpu_many,
     'gpu_forces':       t_gpu_forces,
     'gpu_ranks':        t_gpu_ranks,
     'gpu_resident':     t_gpu_resident,
