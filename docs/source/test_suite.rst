@@ -54,6 +54,10 @@ something changed.  These tell you whether the answer is right.
        one rank and on several; a run with ``ngpusphcheck = 1`` finishes (the CPUs
        and the GPU agree particle by particle); the CPU build says in ``log0.sph``
        that it has no GPU code and gives the same bits.
+   * - ``h_search``
+     - The smoothing lengths are found from any guess: a star starts from a file whose smoothing lengths are up to 1e5 times too large or 1e12 times too small for some of the particles, or with a
+       floor ``hfloor`` larger than some or all of them.  The first step ends (it used to go on for ever), its smoothing lengths and densities are those of the right guesses to 1e-6, and the GPU gives the bytes of
+       the CPUs.  From a smoothing length of 0 (without gravity), or with fewer particles than ``nnopt``, the run stops and says why.
    * - ``gpu_search``
      - Where the particles are far from even the search of the neighbours on the GPU, which 32
        threads make together, gives the bits of the CPUs: a polytrope with one particle in 200 at 2

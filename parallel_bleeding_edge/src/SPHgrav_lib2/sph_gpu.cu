@@ -1151,7 +1151,9 @@ template <class T> __device__ __forceinline__ void solve_begin(T h0, T divvi, T 
   S.xh = T(0.0); S.fl = T(0.0); S.dx = T(0.0); S.ezr = T(0.0); S.hsol = T(0.0);
   S.neval = 0; S.j = 0; S.phase = 0;
 }
-__device__ __forceinline__ void solve_init(const View &V, double hin, double divvi, SolveSt &S) { solve_begin<double>(hin - V.hfloor, divvi, step_dt(V), V.dxfrac, S); }
+// the guess without the floor.  (A guess that is not above the floor was not made with it, as in a start file written without one: it is taken as it is)
+__device__ __forceinline__ double no_floor(double h, double hfloor) { return h > hfloor ? h - hfloor : h; }
+__device__ __forceinline__ void solve_init(const View &V, double hin, double divvi, SolveSt &S) { solve_begin<double>(no_floor(hin, V.hfloor), divvi, step_dt(V), V.dxfrac, S); }
 
 // the start of an iteration of label 12 (the bisection when the Newton step leaves the bracket, the end of the solve when the step is small)
 template <class T> __device__ __forceinline__ void solve_l12(SolveT<T> &S, T hnr)
@@ -1185,6 +1187,7 @@ template <class T> __device__ __forceinline__ void solve_post(SolveT<T> &S, T f,
     }
     // label 10: the root is not yet bracketed, drift a little more
     S.xh = S.xl - S.dx;
+    if (S.xh < T(5.0e4) * S.xacc) { S.phase = 4; return; }      // (less than a tenth of the guess, whose tolerance is then too wide: the CPU takes the particle)
     S.h = S.xh;
     S.phase = 1;
     return;
@@ -1200,8 +1203,10 @@ template <class T> __device__ __forceinline__ void solve_post(SolveT<T> &S, T f,
     if (S.fl * f > T(0.0))
     {
       S.dx = copysign(S.dx, f);
+      if (S.dx >= S.xh) S.dx = T(0.5) * S.xh;      // (dxmax is made from the guess: a step down from a smaller h must not arrive at 0)
       S.xl = S.xh;
       S.xh = S.xl - S.dx;
+      if (S.xh < T(5.0e4) * S.xacc) { S.phase = 4; return; }      // (as above)
       S.h = S.xh;
       return;
     }
@@ -1564,7 +1569,7 @@ __device__ __forceinline__ void load_start(const View &V, int tl, int &i, D4 &r,
   {
     // the first search reaches past the guess by the margin, the later ones past the radius asked for
     divvi = V.divv[i - V.nlow];
-    const double hg = hin - V.hfloor;
+    const double hg = no_floor(hin, V.hfloor);
     const double hguess0 = hg * (1.0 + (divvi * step_dt(V)) / 3.0);
     const double hstart = hguess0 > 2.0e-6 * hg ? hguess0 : 2.0e-6 * hg;
     r2s = 4.0 * (hstart * hstart);
@@ -1899,7 +1904,7 @@ __global__ void __launch_bounds__(SGTHR, SG_BLK) k_solve_sg(View V)
       {
         // (as load_start)
         divvi = flt_rn(V.divv[i - V.nlow]);
-        hg = samet ? hs : flt_rn(hin - V.hfloor);
+        hg = samet ? hs : flt_rn(no_floor(hin, V.hfloor));
         const float hguess0 = hg * (1.0f + (divvi * dt) / 3.0f);
         hs = (hguess0 > 2.0e-6f * hg ? hguess0 : 2.0e-6f * hg) + hfl;
       }

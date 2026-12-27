@@ -867,6 +867,77 @@ def t_gpu_search(ctx):
         out.append('%s: %d dumps' % (name, len(res['0'][1])))
     return 'the GPU gives the bits of the CPUs where the particles are far from even: ' + '; '.join(out)
 
+def with_h(first, how):
+    """The snapshot whose bytes are first, with the smoothing lengths how(k, h) (k: the number of the particle, h: what it has)."""
+    b = bytearray(first)
+    pos0, size = struct.unpack_from('<i', b, 0)[0] + 12, struct.calcsize(PART_FMT) + 8
+    for k in range(struct.unpack_from('<i', b, 4)[0]):
+        struct.pack_into('<d', b, pos0 + k * size + 32, how(k, struct.unpack_from('<d', b, pos0 + k * size + 32)[0]))
+    return bytes(b)
+
+def t_h_search(ctx):
+    """The smoothing lengths are found also from guesses that are far from them.
+
+    The guess of h is that of the step before, or of the start file.  In the start file of a star the h of one particle in 50 is made 30 or 1e5 times larger ('large', 'huge'; 'all large': 30 times for all of them), 1e5 or 1e12 times smaller ('small', 'tiny'), or 30 and 12.3 times larger
+    and 1e5 and 33 times smaller for four in 50 ('both'), or the run has a floor of h, hfloor, that is larger than some of the smoothing lengths of the file or than all of them, as when the file was written without
+    it.  The first step must end (the search used to step down to an h of 0 and go on for ever), and its smoothing lengths and densities must be those found from the right guesses, to 1e-6: with the floor, the right
+    guesses are what the first run found.  The GPU (ngpusph=1) must give the bytes of the CPUs (0), and in single precision (ngpusph=7, ngpusphprec=2) the same h and rho to 1e-5.  Where there is nothing to find the
+    run must stop and say so: a guess of 0 (without gravity), and a star of 20 particles, fewer than nnopt.
+    """
+    out = []
+    base = dict(POLY, n=2000, nrelax=0, tf='0.02d0', timeout=120)
+    def step(tag, exe, **kw):
+        try:
+            return one_step(ctx, 'hs_' + tag, exe, **dict(base, **kw))
+        except subprocess.TimeoutExpired:
+            raise Fail('%s: the first step did not end' % tag)
+    def off(a, b):
+        return max(step_off(a[1], b[1])[:2])
+    def cut(b, n):
+        """the dump b with its first n particles only"""
+        head = struct.unpack_from('<i', b, 0)[0] + 8
+        return b[:4] + struct.pack('<i', n) + b[8:head + n * (struct.calcsize(PART_FMT) + 8)] + struct.pack('<3i', 4, n, 4)
+    def stops(tag, exe, b, **kw):
+        """there is nothing to find: the run must stop with the message that says so"""
+        d = ctx.dir('hs_' + tag)
+        open(os.path.join(d, 'restartrad.sph'), 'wb').write(b)
+        try:
+            p, _ = run(exe, d, np=1, **dict(base, tf='0.012d0', dtout=-1, **kw))
+        except subprocess.TimeoutExpired:
+            raise Fail('%s: the run did not stop' % tag)
+        if p.returncode == 0 or 'no smoothing length found for particle' not in p.stdout:
+            raise Fail('%s: the run did not stop with the message that says why (return code %d)\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-600:]))
+    for tag, exe in (('gpu', ctx.exe), ('cpu', ctx.cpu_exe)):
+        if not exe:
+            continue
+        device = not exe.endswith('_cpu_sph')
+        first = step(tag + '_first', exe)[0]
+        right, worst, single = None, 0.0, 0.0
+        for name, how, floor in (('right', {}, None), ('large', {0: 30.0}, None), ('huge', {0: 1e5}, None), ('all large', dict.fromkeys(range(50), 30.0), None), ('small', {0: 1e-5}, None), ('tiny', {0: 1e-12}, None),
+                                 ('both', {0: 30.0, 1: 1e-5, 2: 12.3, 3: 0.03}, None), ('floor of some', {}, '0.022d0'), ('floor of all', {}, '0.05d0')):
+            kw = dict(tf='0.012d0', files={'restartrad.sph': with_h(first, lambda k, h: h * how.get(k % 50, 1.0))}, **(dict(hfloor=floor) if floor else {}))
+            a = step('%s_%s' % (tag, name.replace(' ', '_')), exe, **kw)
+            if floor:
+                right = step('%s_%s_again' % (tag, name.replace(' ', '_')), exe, **dict(kw, files={'restartrad.sph': with_h(first, lambda k, h: a[1][k][4])}))
+            right = right or a
+            worst = max(worst, off(right, a))
+            if worst > 1e-6:
+                raise Fail('%s, %s: h or rho differs by %.1e from those found from the right guesses (limit 1e-6)' % (tag, name, worst))
+            if device:
+                if step('%s_%s_1' % (tag, name.replace(' ', '_')), exe, ngpusph=1, **kw)[0] != a[0]:
+                    raise Fail('%s: the GPU does not give the bytes of the CPUs' % name)
+                single = max(single, off(a, step('%s_%s_7' % (tag, name.replace(' ', '_')), exe, ngpusph=7, ngpusphprec=2, **kw)))
+                if single > 1e-5:
+                    raise Fail('%s, single precision: h or rho differs by %.1e (limit 1e-5)' % (name, single))
+        # (h of 0: without gravity, since the direct sum on the GPU, which starts before the search, stops at an h of 0 by itself)
+        for name, b, kw in (('h_of_0', with_h(first, lambda k, h: 0.0 if k == 7 else h), dict(ngr=0)), ('20_particles', cut(first, 20), {})):
+            stops('%s_%s' % (tag, name), exe, b, **kw)
+            if device:
+                stops('%s_%s_1' % (tag, name), exe, b, ngpusph=1, **kw)
+                stops('%s_%s_7' % (tag, name), exe, b, ngpusph=7, ngpusphprec=2, **kw)
+        out.append('%s: h and rho within %.1e of those found from the right guesses' % (tag, worst) + (', the GPU gives the bytes of the CPUs, single precision within %.1e' % single if device else ''))
+    return 'the first step ends whatever the guesses; ' + '; '.join(out) + '; with nothing to find the run stops and says so'
+
 def t_gpu_many(ctx):
     """The particles with more than 128 candidates are solved on the GPU by 32 threads together, with the bits that the CPUs give.
 
@@ -3072,6 +3143,7 @@ TESTS = {
     'gpu_tree':         t_gpu_tree,
     'gravity_auto':     t_gravity_auto,
     'gpu_sph':          t_gpu_sph,
+    'h_search':         t_h_search,
     'gpu_search':       t_gpu_search,
     'gpu_many':         t_gpu_many,
     'gpu_forces':       t_gpu_forces,
