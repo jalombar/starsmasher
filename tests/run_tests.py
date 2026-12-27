@@ -933,7 +933,7 @@ def t_gpu_many(ctx):
                     raise Fail('%s, single precision, room for %s neighbours at the start: it grew %d times, the dumps are %s, %s particles with many candidates and left to the CPUs (%s)'
                                % (name, room, b[3], 'the same' if a[1] == b[1] else 'others', b[2], a[2]))
         crowd = dict(ngpusph=7, ngpusphprec=2, ngravtree=2, nnopt=100, nkernel=2, n=4000, tf='0.3d0', dtout='0.05d0')
-        for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1))):
+        for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1, ngravbal=1))):
             tag, a = name.replace(' ', '_'), None
             for sub, threads, env, more in (('', 4, {}, 0), ('one thread', 1, {}, 0), ('small room', 4, {'SPHGPU_MANYROOM': '40'}, 0), ('no room in the 9th solve', 4, {'SPHGPU_NOROOM': '9'}, 1), ('copied', 4, {'SPHGPU_NOKEEP': '1'}, 0)):
                 b = go('%s_%s' % (tag, sub.replace(' ', '_')), None, env, threads, **dict(crowd, **kw))
@@ -2259,6 +2259,124 @@ def t_gpu_devtree(ctx):
                 os.environ[k] = v
     return '; '.join(out)
 
+def t_gravity_balance(ctx):
+    """ngravbal=1 takes the net force and the net torque that the gravity of a tree leaves away from it: the centre of mass and the angular momentum stay where they are.
+
+    An unrelaxed polytrope that turns and moves is followed for some time with the tree at a wide angle.  The momentum and the angular momentum of the last dump must have changed by less than a
+    twentieth of what they change without the option, and the energy must be kept as well.  Each step corrects the gravity with sums over the particles, made on the CPUs (gravbal.f90) or on the
+    device (k_gbal) with the same bits: the bytes must not depend on the number of threads nor on who integrates (SPHGPU_NOINT, _NODIRECT, _NOSTATE, _NOKEEP, _GRAVFIRST, _INTCHECK), with
+    the tree of the CPUs and with that of the device, in double and in single precision, with a predicted gravity (ngravevery), an order that is held (ngravrebuild), in a relaxation, with
+    particles left to the CPU and with a point particle.  A run started from the checkpoint gives the last dump of the one that went on.  ngravbal=0 is the default; the direct sum, block steps and
+    several ranks turn it off and say so, and other values are refused.
+    """
+    exe = ctx.exe or ctx.cpu_exe
+    if not exe:
+        raise Fail('no executable')
+    gpu = not exe.endswith('_cpu_sph')
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2 if gpu else 1, treeacc=0.8, nleafgrav=16, ngpusph=7 if gpu else 0)
+    names_env = ('SPHGPU_NOINT', 'SPHGPU_NODIRECT', 'SPHGPU_NOSTATE', 'SPHGPU_NOKEEP', 'SPHGPU_GRAVFIRST', 'SPHGPU_INTCHECK', 'SPHGPU_FLAGMOD')
+    saved = {k: os.environ.get(k) for k in names_env}
+    out, star = [], []
+    def go(tag, env={}, th=None, start=None, init=None, np=1, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('gb_%s' % tag)
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
+        if init:
+            open(os.path.join(d, 'star.sph'), 'wb').write(star[0])
+            kw['init'] = init
+        p, e = run(exe, d, np=np, threads=th, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], d
+    def log(r):
+        return open(os.path.join(r[2], 'log0.sph'), errors='replace').read()
+    def moved(r):
+        """how much the momentum and the angular momentum have changed from the first dump to the last"""
+        v = []
+        for f in (r[1][0][0], r[1][-1][0]):
+            q = read_dump(os.path.join(r[2], f), full=True)[1]
+            v.append([math.fsum(a[3] * a[6 + c] for a in q) for c in range(3)] +
+                     [math.fsum(a[3] * (a[(c + 1) % 3] * a[6 + (c + 2) % 3] - a[(c + 2) % 3] * a[6 + (c + 1) % 3]) for a in q) for c in range(3)])
+        w = [b - a for a, b in zip(*v)]
+        return math.sqrt(sum(x * x for x in w[:3])), math.sqrt(sum(x * x for x in w[3:]))
+    try:
+        # the star of the snapshot turns about the z axis and moves
+        a, b = go('off'), go('off0', ngravbal=0)
+        if a[:2] != b[:2]:
+            raise Fail('ngravbal=0 changes the energies or a dump of the default')
+        star.append(a[1][-1][1])
+        snap = bytearray(a[1][0][1])
+        pos = struct.unpack_from('<i', snap, 0)[0] + 8
+        for i in range(struct.unpack_from('<i', snap, 4)[0]):
+            q = struct.unpack_from('<9d', snap, pos + 4)
+            struct.pack_into('<3d', snap, pos + 4 + 48, q[6] - 0.5 * q[1] + 0.02, q[7] + 0.5 * q[0] - 0.01, q[8] + 0.01)
+            pos += struct.calcsize(PART_FMT) + 8
+        turn = dict(start=bytes(snap), tf=3, dtout='0.5d0')
+        a, b = go('turn0', **turn), go('turn1', ngravbal=1, **turn)
+        (p0, j0), (p1, j1) = moved(a), moved(b)
+        if p1 > 0.05 * p0 or j1 > 0.05 * j0:
+            raise Fail('the momentum changes by %.2e and the angular momentum by %.2e, without the option by %.2e and %.2e' % (p1, j1, p0, j0))
+        d0, d1 = [max(abs(x[4] - r[0][0][4]) for x in r[0]) / abs(r[0][0][4]) for r in (a, b)]
+        if d1 > 2 * d0 + 1e-4:
+            raise Fail('the energy moves by %.2e of the total, without the option by %.2e' % (d1, d0))
+        if 'net torque are taken away' not in log(b):
+            raise Fail('log0.sph does not say that the option is on')
+        out.append('the momentum changes by %.1e (%.1e without) and the angular momentum by %.1e (%.1e), the energy moves by %.1e (%.1e)' % (p1, p0, j1, j0, d1, d0))
+        dev = dict(ngravdevtree=1)
+        fast = dict(dev, ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
+        hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
+        no = lambda *k: dict(('SPHGPU_' + x, '1') for x in k)
+        ways = [('t1', {}, 1), ('t3', {}, 3)]
+        host = [('noint', no('NOINT'), None), ('nodirect', no('NODIRECT'), None), ('nostate', no('NOSTATE'), None)]
+        # (name, environment, settings, the runs that must have its bytes)
+        groups = [('cputree', {}, dict(ngravtree=1), ways)]
+        if gpu:
+            groups += [('double', {}, {}, ways + host + [('check', no('INTCHECK'), None), ('first', no('GRAVFIRST'), None)]),
+                       ('devtree', {}, dev, ways + host),
+                       ('fast', {}, fast, ways + host + [('nokeep', no('NOKEEP'), None), ('first', no('GRAVFIRST'), None)]),
+                       ('every', {}, dict(ngravevery=4), host),
+                       ('fastevery', {}, dict(fast, ngravevery=4, ngravrebuild=3), host + [('nokeep', no('NOKEEP'), None)]),
+                       ('relax', {}, dict(nrelax=1, trelax=1.0), host[:1]),
+                       ('left', dict(SPHGPU_FLAGMOD='7'), fast, [('noint', dict(no('NOINT'), SPHGPU_FLAGMOD='7'), None)]),
+                       ('point', {}, hole, host[:1]), ('pointfast', {}, dict(fast, **hole), host[:1])]
+        for name, env, kw, others in groups:
+            r = go(name, env, ngravbal=1, **kw)
+            for tag, env2, th in others:
+                q = go(name + '_' + tag, env2, th, ngravbal=1, **kw)
+                if q[:2] != r[:2]:
+                    raise Fail('%s, %s: the energies or a dump are not those of the run without' % (name, tag))
+            out.append('%s: the same bytes with %s' % (name, ', '.join(o[0] for o in others)))
+        long = dict(fast if gpu else {}, n=1000, tf=14, dtout='1.d30', ngravbal=1)
+        a = go('long', **long)
+        ck = os.path.join(a[2], 'restartrad.sph')
+        if not os.path.exists(ck):
+            raise Fail('the run of %d rows wrote no checkpoint' % len(a[0]))
+        b = go('restart', start=open(ck, 'rb').read(), **long)
+        x, y = a[1][-1][1], b[1][-1][1]
+        # (bytes 88..95 of the header are tjumpahead, which nothing reads back: see t_gpu_rebuild)
+        if len(x) != len(y) or x[:88] != y[:88] or x[96:] != y[96:]:
+            raise Fail('the last dump of the run started from the checkpoint is not that of the run that went on')
+        out.append('a run started from the checkpoint gives the last dump of the one that went on')
+        for name, kw in (('direct', dict(ngravtree=0)), ('block', dict(nblock=1)), ('ranks', dict(np=2))):
+            a, b = go(name + '0', tf=0.2, dtout=0.1, **kw), go(name + '1', tf=0.2, dtout=0.1, ngravbal=1, **kw)
+            if a[:2] != b[:2] or 'ngravbal=1 is not used with' not in log(b):
+                raise Fail('%s: the bytes are not those of ngravbal=0, or log0.sph does not say that the option is off' % name)
+        out.append('off, with a line in log0.sph, with the direct sum, block steps and two ranks')
+        p, e = run(exe, ctx.dir('gb_bad'), np=1, **dict(base, ngravbal=2))
+        if (os.path.exists(e) and os.path.getsize(e) > 0) or 'ngravbal must be 0 or 1' not in p.stdout + p.stderr:
+            raise Fail('ngravbal=2 was not refused with its message\n%s' % (p.stdout + p.stderr)[-500:])
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return '; '.join(out)
+
 def t_gpu_keep(ctx):
     """The particles stay on the device from one step to the next, and the CPU gets from it only the sums that it writes.
 
@@ -2926,6 +3044,7 @@ TESTS = {
     'gpu_keep':         t_gpu_keep,
     'gpu_error':        t_gpu_error,
     'gravity_every':    t_gravity_every,
+    'gravity_balance':  t_gravity_balance,
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,
     'hnewton':          t_hnewton,

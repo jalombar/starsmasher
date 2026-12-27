@@ -2,6 +2,7 @@
       use riemann_data
       use gpusph_mod
       use gravrate_mod, only: gr_pred,gr_instep,gr_predict,gr_keep
+      use gravbal_mod, only: gb_apply
 c     evaluate right-hand sides of equations of motion:
 c=======================================================================
 c  balvdots creates arrays of the accelerations of each particle, using
@@ -352,6 +353,8 @@ c     90% are active, when the symmetric pair loop over all pairs is cheaper
             endif
             call gr_keep(ntot,1,ntot,t,gx,gy,gz,grpot)
          endif   
+c     (ngravbal=1: the gravity gives the system no force and no torque, gravbal.f90; what the gpu integrates has it already)
+         if(ngravbal.eq.1 .and. .not.gs_direct) call gb_apply(n,am,x,y,z,gx,gy,gz)
          if(myrank.eq.ngravprocs-1) call wall_time(time1)
 c     (with block steps the potential is needed only when every particle is active, for the energies)
          if(ngravprocs.gt.1 .and. (nblock.ne.1 .or. count(actblk(1:ntot)).eq.ntot)) then

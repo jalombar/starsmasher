@@ -194,6 +194,9 @@ something changed.  These tell you whether the answer is right.
        ``ngravevery = 4``, with particles left to the CPU, with heavy leaves and in a relaxation, and
        ``log0.sph`` counts the visits made so; with a point particle, block steps or two devices
        there are none, and the bytes are the same.
+   * - ``gravity_balance``
+     - ``ngravbal = 1``: a star that turns and moves keeps its momentum and its angular momentum much better than without the option, with the same energy; the bytes do not depend on the threads nor on who integrates (the CPUs or
+       the GPU), with the trees of the CPUs and of the GPU, in double and single precision; a restart; where the option is off, the log says so
    * - ``gravity_every``
      - ``ngravevery = k`` finds the gravity in one step of every ``k`` at most and predicts it in
        the others: ``k = 1`` gives the bytes of the default; with ``k = 4`` the energy is kept to

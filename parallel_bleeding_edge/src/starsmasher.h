@@ -80,6 +80,9 @@
 !     ngravevery: the gravity is found in one step of every ngravevery and predicted in the others (gravrate.f90); 1 = every step
       integer ngravevery
       common/graveverypar/ngravevery
+!     ngravbal=1: the net force and the net torque of the gravity, which are errors of the tree, are taken away from it (gravbal.f90); 0: they stay
+      integer ngravbal
+      common/gravbalpar/ngravbal
 !     gravevtol: how large the error of the predicted gravity may become (gravrate.f90)
       real*8 gravevtol
       common/gravevtolpar/gravevtol

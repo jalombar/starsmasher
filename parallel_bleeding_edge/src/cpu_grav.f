@@ -807,6 +807,9 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       integer on
       real*8 ospin,tdrag
       end
+      subroutine gpu_sph_int_bal(on)
+      integer on
+      end
       subroutine gpu_sph_int_vpred(np,kept,dt2,vpax,vpay,vpaz,
      $     vqax,vqay,vqaz,nit)
       integer np,kept,nit

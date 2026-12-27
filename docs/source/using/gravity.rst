@@ -33,7 +33,8 @@ The result does not depend on the number of threads (the same bits for any
 ``OMP_NUM_THREADS``), as in the rest of the code.  The tree, unlike the direct
 sum, is not antisymmetric in the forces it gives: the total momentum and angular
 momentum of the particles drift slowly, while the total energy is conserved as
-well as with the direct sum.  Use the direct sum where they must stay exact.
+well as with the direct sum.  ``ngravbal = 1`` takes this drift away (see "The momentum
+and the angular momentum" below).
 
 The force on a point particle (``u = 0``: a black hole, a compact object, the core
 of a giant) and its potential are always a direct sum over all the particles, with
@@ -170,9 +171,9 @@ With one GPU that has the SPH too, the particles that the visit reads (positions
 and the nodes.  The bits are the same (``SPHGPU_NOTREESRC=1`` gives back the way through the CPUs, for comparisons).
 
 As the tree on the CPUs, the tree on the GPUs does not conserve the momentum and the
-angular momentum exactly, and conserves the energy as well as the direct sum does.  Use
-one process with the OpenMP build: every process builds the whole tree, so one process
-for each GPU repeats the work.
+angular momentum exactly unless ``ngravbal = 1``, and conserves the energy as well as the
+direct sum does.  Use one process with the OpenMP build: every process builds the whole
+tree, so one process for each GPU repeats the work.
 
 The opening angle against time and accuracy
 -------------------------------------------
@@ -327,7 +328,7 @@ With ``ngravrebuild = k`` the order of the curve, and with it the nodes of this 
 neighbours, the sizes and the moments of the nodes are always those of now.  Here it saves the time of the GPU that goes in sorting the particles, so it does not matter how many threads there are, and ``ngravrebuild = -1`` is
 16 whatever their number.  As with the other tree the order is made again after each checkpoint, so that a run that goes on and one that starts from the file give the same bits.  On an L40S the step of the collision is
 shorter by 5 to 6%; ``k = 8`` and 16 are the same within the noise.
-The errors of the tree have the same sign as long as the order is held, and what they leave of the angular momentum adds up: its drift grows with the square root of ``k``.
+The errors of the tree have the same sign as long as the order is held, and what they leave of the angular momentum adds up: its drift grows with the square root of ``k``.  Write ``ngravbal = 1`` too, which takes it away (below).
 
 ``log0.sph`` counts, at the end of a run, the visits of trees made by the GPU, and the steps that made or kept the order.
 
@@ -370,6 +371,34 @@ The gain is that of the steps without a tree and without its visit on the GPU.  
   checkpoint give the same bits.
 * It is not used with block steps (``nblock = 1``), in a corotating relaxation (``nrelax`` 2 or more) and without gravity: the value is 1 there, and the log says so.
 * At the end ``log0.sph`` counts the steps of each kind and gives the largest error measured.
+
+The momentum and the angular momentum
+-------------------------------------
+
+The particles attract each other with forces that are equal, opposite and along the line between the two.  All together they give the system neither a force nor a torque, and its momentum and angular momentum stay the
+same.  With a tree a node acts on a leaf in another way than the leaf on the node, and a small net force and torque are left (1e-5 to 1e-4 of the sum of the absolute values).  They move the centre of mass, and in a long run
+the angular momentum drifts.
+
+``ngravbal = 1`` (0, the default, leaves it off) takes the two away in every step.  Of all the corrections of the accelerations that do it, the code uses the smallest one, in the sum of the squares weighted with the masses: the
+acceleration of a rigid body, :math:`\delta\mathbf{g} = \mathbf{c} + \mathbf{w}\times\mathbf{r}`, with the same :math:`\mathbf{c}` and :math:`\mathbf{w}` for all the particles.  It moves and turns the whole system together, so it does not
+press, stretch or shear a star, and the error of the accelerations can only become smaller, because the exact gravity is one of the fields without a net force and torque.  The potential is not changed.
+When all the particles are almost on a line (nothing but two stars some hundreds of radii from each other) no such field takes the torque about that line away, and only the net force is.
+
+Largest relative change of the total angular momentum over the whole run, without and with the option, with the defaults and the tree of the gravity on the GPU:
+
+============================== ============== ==============
+run                            defaults       with ngravbal
+============================== ============== ==============
+parabolic, to t = 30           8.1e-5         5.9e-6
+nearly head on, to t = 45      2.0e-4         2.8e-5
+hyperbolic, to t = 40          1.1e-4         3.5e-6
+three Suns, to t = 30          4.1e-3         5.4e-6
+two stars of 19938, to t = 30  7.5e-5         3.7e-5
+============================== ============== ==============
+
+The energy is conserved as without the option, and the sums over the particles take 1% of a step at most.  The result does not depend on the number of threads, nor on where the step is integrated.  The option needs a tree
+(``ngravtree`` 1 or 2; the direct sum has nothing to take away), one process and shared steps, and it is not used in the relaxation of a star with a core particle that is held in its place (``nrelax = 1``); there the code turns it off
+and ``log0.sph`` says so.
 
 Letting the code choose
 -----------------------

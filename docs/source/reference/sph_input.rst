@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **123** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **124** settings.
 
 
 .. _sph-input-time-and-output:
@@ -474,6 +474,10 @@ Parallelism and GPUs
      - ``1.d-3``
      - every run
      - ngravevery>1 only: the relative error of the predicted gravity (root mean square) at which it is found again before ngravevery steps have passed.  0: no such limit
+   * - ``ngravbal``
+     - ``0``
+     - every run
+     - 1: the net force and the net torque that the gravity of a tree (ngravtree=1 or 2) gives the whole system, which are errors, are taken away from it in every step by the smallest possible correction, the acceleration of a rigid body, which does not deform a star.  The centre of mass stays where it is and the angular momentum is conserved much better.  It needs one process and shared steps (nblock=0).  0: the default, the bits of the version without the option
    * - ``ngravtree``
      - ``0``
      - every run

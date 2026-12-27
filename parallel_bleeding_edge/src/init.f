@@ -642,7 +642,7 @@ c      end
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
      $     ngravtree,ngravtreeauto,treeacc,nleafgrav,ngravoverlap,ngravrebuild,ngravorder,ngravdevtree,
-     $     ngravevery,gravevtol,
+     $     ngravevery,gravevtol,ngravbal,
      $     internal_energy_fraction,
      $     startfile3,binaryfile,triplefile,bpbhfile,
      $     imagefile,advectedfile,
@@ -758,6 +758,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       ngravdevtree=0 ! ngravtree=2 only.  1: the tree too is made on the gpu, not by the cpus, in the steps in which the SPH of the gpu holds all the particles (ngpusph with bit 1, one gpu, one rank, shared steps); the cpus make it otherwise.  The gpu does not wait for the cpus, whose number no longer matters for the gravity.  Another tree (its nodes are the cells of a space-filling curve) with other last digits: the forces are as accurate as those of a tree of the cpus with a treeacc 10% larger.  Its structure is the order of the particles along the curve, in which the gpu searches the neighbours too: with ngravrebuild=k that order is made every k steps, whatever the number of threads
       gravevtol=1.d-3 ! ngravevery>1 only: the relative error of the predicted gravity (root mean square) at which it is found again before ngravevery steps have passed.  0: no such limit
       ngravevery=1 ! how often the gravity is found, in steps.  1: every step, the default: the option is off unless written.  k (2 to 16): in one step of every k, and in the others each particle takes the straight line in time through its last two values (any gravity, shared steps, nrelax 0 or 1).  ngravevery*cn1 is at most 0.6, 2 steps with cn1=0.3: a larger value is made smaller, because a star gains energy when the lines are followed for longer.  Changes the result at the level of the error of the tree
+      ngravbal=0 ! 1: the net force and the net torque that the gravity of a tree (ngravtree=1 or 2) gives the whole system, which are errors, are taken away from it in every step by the smallest possible correction, the acceleration of a rigid body, which does not deform a star.  The centre of mass stays where it is and the angular momentum is conserved much better.  It needs one process and shared steps (nblock=0).  0: the default, the bits of the version without the option
       teq=100d0 ! background temperature the cooling relaxes towards, in K.  Only used when ncooling>0
       tjumpahead=1d30 ! time after which a wide orbit is skipped rather than integrated, by advancing it analytically around the Kepler two-body solution.  The default never fires; any other value is honoured
       ndtoutafter=100 ! once a jump-ahead run (automatic jumping on) has lost its star, leaving a point mass as the only body, run on for this many dtout and stop, unless tf comes first
@@ -880,6 +881,7 @@ c     own range of particles
       call gt_order(ngravorder,treeacc,max(nleafgrav,1),max(nnopt,1))
       if(ngravdevtree.ne.0 .and. ngravdevtree.ne.1) stop 'init: ngravdevtree must be 0 or 1'
       if(ngravevery.lt.1 .or. ngravevery.gt.16) stop 'init: ngravevery must be from 1 to 16'
+      if(ngravbal.lt.0 .or. ngravbal.gt.1) stop 'init: ngravbal must be 0 or 1'
       if(gravevtol.lt.0.d0) stop 'init: gravevtol must not be negative'
       if(nvpred.lt.1 .or. nvpred.gt.3) stop 'init: nvpred must be 1, 2 or 3'
       if(hnewton.lt.0.d0 .or. hnewton.gt.1.d-3) stop 'init: hnewton must be from 0 to 1.d-3'

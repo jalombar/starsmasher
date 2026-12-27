@@ -325,6 +325,19 @@ c     the force of the viscosity depends on the velocity and is predicted too: w
          write(6,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
       endif
 
+c     ngravbal=1: no net force and no net torque from the gravity (gravbal.f90).  The sums are over all the particles, in one process; the direct sum has nothing to take away, and
+c     the core of a star that is relaxed (nrelax=1) is held where it is, so that the force on the gas is not zero (ntot is n+1 then)
+      if(ngravbal.eq.1 .and. (nblock.eq.1 .or. nprocs.gt.1 .or. ngr.eq.0 .or. ngravtree.eq.0 .or. ntot.ne.n)) then
+         ngravbal=0
+         if(myrank.eq.0) then
+            write(69,'(2a)') 'gravity: ngravbal=1 is not used with several processes, block steps, ',
+     $           'the direct sum, no gravity or a core that is held: ngravbal=0'
+            write(6,'(2a)') 'gravity: ngravbal=1 is not used with several processes, block steps, ',
+     $           'the direct sum, no gravity or a core that is held: ngravbal=0'
+         endif
+      endif
+      if(ngravbal.eq.1 .and. myrank.eq.0) write(69,'(a)')
+     $     'gravity: ngravbal=1: its net force and its net torque are taken away in every step'
 c     ngravevery>1: the gravity is found every ngravevery steps and predicted in between (gravrate.f90).  With block steps the steps have no common clock, and a
 c     corotating relaxation moves the stars by hand in every step (cmadj): the value is 1 there, and the log says so
       if(ngravevery.gt.1 .and. (nblock.eq.1 .or. nrelax.ge.2 .or. ngr.eq.0)) then
