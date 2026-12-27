@@ -35,12 +35,15 @@ of two stars the few threads that make more than 8 evaluations (one in 200) took
 evaluations by itself, and when at most three threads of its warp are not done the 32 threads of the warp make the evaluations of each of them together: every thread has some of the candidates,
 the terms of the sum are made at once and added in the order of the index, so the sums and the results are the same bits.  On an L40S the kernel takes 28 to 65% less time on dumps of the code (29% at the 500000-particle star, 55% at the pericentre of the collision), on an H100 9 to 49% less (33% at the pericentre).
 
-A particle with more than 128 candidates is left to the CPU, which solves it with the code that always did
+A particle with more than 128 candidates (one heated by the shock, with a large smoothing length, beside a dense region: some tens of them in a step while two stars collide) has 32 threads for itself: they make the terms of
+its sums at once and add them in the order of the index, so the bits are those of the CPU.  There is room for 2048 candidates.
+
+A particle that needs more than that is left to the CPU, which solves it with the code that always did
 it; the CPU tree is then made, for those particles only.  With one rank the CPUs make that tree while the GPU solves the other
 particles, if the step before left some to them (the tree is the one they would make afterwards from the same positions).  When those particles are at most 128 (one rank, shared steps, no periodic box,
 ``hgroup`` above 0) no tree is made: their candidates are found by reading the positions of all the particles, for the particles of the step before while the GPU solves, since they are nearly the same ones, and
-for the others after it.  They come in the order of the index, as from the groups of the CPU solve, so the sums have the same bits.  Near the pericentre of the collision of two Suns the GPU leaves
-some 30 particles of 199908 in each step: the step goes from 18.6 to 15.5 ms (-17%) on an L40S with 8 threads and from 11.26 to 9.42 ms (-16%) on an H100 with 27.  With several devices for the rank (``ngpuperrank``) the
+for the others after it.  They come in the order of the index, as from the groups of the CPU solve, so the sums have the same bits.  This made the step 16 to 17% shorter near the pericentre of the collision of two Suns when
+every particle with more than 128 candidates was left to the CPUs; now none is left there.  With several devices for the rank (``ngpuperrank``) the
 neighbour lists stay on the devices in such a step too: the forces take the smoothing length, the sums and the list that the CPU made of
 each of those particles to the device that owns it, so that the pair sums of a step with such particles are divided among the devices and added
 in the same way as in a step without them.  A run with several devices therefore gives the same bits whichever steps have such particles
@@ -326,3 +329,4 @@ Checking and measuring
   of K GPUs.
 * ``SPHGPU_FLAGMOD=K`` (a test of the code, not for a run): every Kth particle is left to the CPU as if it had too many candidates, to
   check that the particles solved by the CPU and by the GPU in the same step give the same bits as the CPU alone.
+* ``SPHGPU_NOMANY=1`` leaves the particles with more than 128 candidates to the CPUs, as before; ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of them.  The bits must stay the same.

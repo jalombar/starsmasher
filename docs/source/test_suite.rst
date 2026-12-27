@@ -148,6 +148,11 @@ something changed.  These tell you whether the answer is right.
        same with 4 threads and with ``ngravoverlap`` 0 and 1, ``log0.sph`` counts the steps that
        kept the structure, a run that starts from the checkpoint of step 1000 gives the last dump
        of the run that went on (``k`` 1 and 3), ``-1`` gives the bytes of 16 and says so in ``log0.sph``, and 0 and 17 are refused.
+   * - ``gpu_many``
+     - The particles with more than 128 candidates, which 32 threads of the GPU solve together: two snapshots with many of them (particles far from a star, whose
+       spheres reach a good part of it, and three regions drawn together) run a few tens of steps with ``ngpusph`` 1, 3 and 7, with block steps, with two devices
+       (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
+       particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make

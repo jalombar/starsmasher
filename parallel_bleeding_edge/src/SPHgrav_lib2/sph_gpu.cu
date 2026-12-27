@@ -15,7 +15,8 @@
 //      with a test of the boxes and of the points in single precision with a margin (it can only let too many through, never drop
 //      one).  The places that pass are put in the order of the index (a merge sort in the thread) and then tested, in that order,
 //      with the exact double precision arithmetic.  A search that has to be made again is of the thread alone.
-// A particle with more than CAP candidates is left to the CPU (flag), by a rule that depends on the particles only.
+// A particle with more than CAP candidates is left to a kernel of its own (k_many), which makes the same bits, and to the CPU (flag) if it has too many for that one too: a rule that depends on the
+// particles only.
 //
 // The particles are done in chunks (SPHGPU_CHUNK, 131072 by default): while the kernel of a chunk runs, the results of the chunk before
 // are copied to the CPU, the lists one after the other into list(), and spread over the arrays of the CPU.  With one device that keeps the lists
@@ -213,6 +214,10 @@ struct View
   SphOut *out;
   int *list;                      // where the lists of the chunk go (the places are relative to it)
   int *ltot;                      // the entries written
+  // the particles with more than CAP candidates: k_solve puts their places in the chunk in manyq (0: they are left to the CPU) and k_many takes them from there; nmany[0]: how many, nmany[256]: how many
+  // have been taken; lroom: the entries that the lists of the chunk have room for
+  int *manyq, *nmany;
+  int lroom;
 };
 
 // ---------------------------------------------------------------------------------------------------- the box of the particles
@@ -685,7 +690,7 @@ __device__ int collect(const View &V, double xi, double yi, double zi, double Rc
         const float dx = f.x - qx, dy = f.y - qy, dz = f.z - qz;
         if ((dx * dx + dy * dy) + dz * dz <= Rf2)
         {
-          if (np == CAP) return collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, st);
+          if (np == CAP) return V.manyq ? -1 : collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, st);      // (manyq: k_many solves it)
           ent_st(cd, np * st, ((u64)__float_as_uint(f.w) << 32) | (unsigned)p);
           np++;
         }
@@ -776,7 +781,7 @@ __device__ __forceinline__ int collect_warp(const View &V, bool want, double xi,
   }
   if (!want) return 0;
   if (!on) return -1;
-  if (np > CAP) return collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, 1);
+  if (np > CAP) return V.manyq ? -1 : collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, 1);
   return sort_and_test(V, xi, yi, zi, Rc2, ck, cd, np, 1);
 }
 
@@ -1333,16 +1338,35 @@ __device__ __forceinline__ void rescue_solve(const View &V, int lane, bool want,
   }
 }
 
+// what the solve of the particle at place tl of the chunk starts from: the particle, whether it is gas, its smoothing length and div v, and the squared radius of the first search
+__device__ __forceinline__ void load_start(const View &V, int tl, int &i, D4 &r, bool &gas, double &hin, double &divvi, double &r2s)
+{
+  const int t0 = (int)(((long long)(*V.ntgt) * V.dev) / V.ndev);
+  const int k = V.tgt[t0 + V.tbase + tl];
+  i = V.perm[k];
+  r = V.rec[k];
+  gas = (__float_as_uint(V.frec[k].w) & 1u) != 0u;
+  hin = V.hp[i - V.nlow];
+  if (!gas)
+    r2s = 4.0 * (hin * hin);       // the list at the smoothing length it has
+  else
+  {
+    // the first search reaches past the guess by the margin, the later ones past the radius asked for
+    divvi = V.divv[i - V.nlow];
+    const double hg = hin - V.hfloor;
+    const double hguess0 = hg * (1.0 + (divvi * step_dt(V)) / 3.0);
+    const double hstart = hguess0 > 2.0e-6 * hg ? hguess0 : 2.0e-6 * hg;
+    r2s = 4.0 * (hstart * hstart);
+  }
+}
+
 // The smoothing length of every particle of the rank, its density and the other sums over the neighbours (bonetsumwithphi), and its
 // neighbour list, as solve_particle makes them.  A point particle (u=0, dynhco=0) keeps its smoothing
 // length and gets the list and the density.
 __global__ void __launch_bounds__(NTHR, NBLK) k_solve(View V)
 {
   __shared__ typename WarpScanI::TempStorage ws[NTHR / 32];
-  const int nt = *V.ntgt;
-  const int t0 = (int)(((long long)nt * V.dev) / V.ndev);
   const int tl = blockIdx.x * NTHR + threadIdx.x;      // the particle in the chunk
-  const int tid = t0 + V.tbase + tl;
   const bool valid = tl < V.cn;
   const int lane = threadIdx.x & 31;
   int i = -1;
@@ -1354,29 +1378,15 @@ __global__ void __launch_bounds__(NTHR, NBLK) k_solve(View V)
   SolveSt S;
   S.phase = 3; S.hsol = 0.0;
   D4 r = make_d4(0.0, 0.0, 0.0, 0.0);
-  bool gas = false, ok = true;
+  bool gas = false, ok = true, left = false;      // (left: SPHGPU_FLAGMOD leaves it to the CPU)
   double hin = 0.0;
   double r2s = 0.0, divvi = 0.0;     // the squared radius of the first search, and div v
   if (valid)
   {
-    const int k = V.tgt[tid];
-    i = V.perm[k];
-    r = V.rec[k];
-    gas = (__float_as_uint(V.frec[k].w) & 1u) != 0u;
-    hin = V.hp[i - V.nlow];
+    load_start(V, tl, i, r, gas, hin, divvi, r2s);
     vl_setup(V, i - V.nlow, C);
-    ok = !(V.flagmod > 0 && (i + 1) % V.flagmod == 0);
-    if (!gas)
-      r2s = 4.0 * (hin * hin);       // the list at the smoothing length it has
-    else
-    {
-      // the first search reaches past the guess by the margin, the later ones past the radius asked for
-      divvi = V.divv[i - V.nlow];
-      const double hg = hin - V.hfloor;
-      const double hguess0 = hg * (1.0 + (divvi * step_dt(V)) / 3.0);
-      const double hstart = hguess0 > 2.0e-6 * hg ? hguess0 : 2.0e-6 * hg;
-      r2s = 4.0 * (hstart * hstart);
-    }
+    left = V.flagmod > 0 && (i + 1) % V.flagmod == 0;
+    ok = !left;
   }
   {
     const bool got = first_search(V, i - V.nlow, valid && ok, r.x, r.y, r.z, r2s, C);
@@ -1394,6 +1404,323 @@ __global__ void __launch_bounds__(NTHR, NBLK) k_solve(View V)
   F.hfin = hin; F.r2f = 0.0; F.rho = 0.0; F.omg = 0.0; F.om0 = 0.0; F.psi = 0.0; F.wn = 0.0; F.nn = 0; F.flag = 0;
   if (valid) finish_particle(V, C, ok, gas, hin, S.hsol, r, F);
   emit_particle(V, ws[threadIdx.x >> 5], valid, F, C, i, V.tbase + tl);
+  if (valid && F.flag && !left && V.manyq) V.manyq[atomicAdd(V.nmany, 1)] = tl;      // (k_many makes its record again)
+}
+
+// ---------------------------------------------------------------------------------------------------- the particles with many candidates
+// A particle with more than CAP candidates (a heated one with a large smoothing length beside a dense region: some tens of them in a step while two stars collide) was left to the CPU, and the whole
+// step waited for it.  Here a block of 32 threads solves it, with the operations of k_solve in the same order: the threads make the terms of the sums at once, each for one candidate out of 32, and then
+// one thread for each sum adds its terms in the order of the index.  So the results are the bits that the CPU gives.  The blocks take the particles that k_solve put in manyq until there are no more.
+// What a block cannot do (more than MCAP candidates, no room left for the list, a solve that does not end) stays as k_solve left it, with flag=1 for the CPU.
+constexpr int MCAP = 2048;      // the most candidates of a particle, and the most nodes of a level of the tree that its search opens
+constexpr int MTERM = 256;      // the terms of this many candidates are made, and then added
+constexpr int MBLK = 256;       // the blocks for each chunk of particles
+struct ManySh
+{
+  double cd[MCAP];              // the squared distances of the candidates, in the order of the index
+  unsigned ck[MCAP];            // 2*index+1 if the candidate is gas, 2*index if not
+  double w[8 * MTERM];          // the terms of the sums (the k-th sum from k*MTERM); in a search the points that it finds (ck and the place of the record in a word), to put them in order
+};
+static_assert(2 * MCAP * sizeof(int) <= MCAP * sizeof(double) && MCAP * sizeof(unsigned long long) <= 8 * MTERM * sizeof(double) && (MCAP & (MCAP - 1)) == 0, "the room for a search");
+
+// every particle at a squared distance up to Rc2, in S.cd and S.ck; returns their number, or -1 if there is no room for them
+__device__ int many_search(const View &V, ManySh &S, int lane, double xi, double yi, double zi, double Rc2)
+{
+  const unsigned full = 0xffffffffu, below = (1u << lane) - 1u;
+  if (!(Rc2 < 1e300)) return -1;
+  // (the margin of the tests in single precision: see collect)
+  const float Rf = (float)(sqrt(Rc2) * (1.0 + 2.0e-4) + 1.0e-6 * V.bb[6]);
+  const float Rf2 = Rf * Rf;
+  const float qx = (float)(xi - V.bb[0]), qy = (float)(yi - V.bb[1]), qz = (float)(zi - V.bb[2]);
+  // the nodes that the sphere touches, a level after the other, from the lowest level with few nodes, which are all tested
+  __syncthreads();
+  int *at = (int *)S.cd, *next = at + MCAP;
+  int l = V.nlev - 1;
+  while (l > 0 && V.lcnt[l - 1] <= MCAP / 4) l--;
+  int nt = V.lcnt[l], na = 0;
+  for (bool all = true;; all = false)
+  {
+    na = 0;
+    for (int q = lane; q < (nt + 31) / 32 * 32; q += 32)
+    {
+      int node = 0;
+      bool hit = false;
+      if (q < nt)
+      {
+        node = all ? q : BR * at[q / BR] + q % BR;
+        if (node < V.lcnt[l])
+        {
+          const int nd = V.loff[l] + node;
+          const float4 lo = V.box[2 * nd], hi = V.box[2 * nd + 1];
+          const float gx = fmaxf(fmaxf(lo.x - qx, qx - hi.x), 0.0f);
+          const float gy = fmaxf(fmaxf(lo.y - qy, qy - hi.y), 0.0f);
+          const float gz = fmaxf(fmaxf(lo.z - qz, qz - hi.z), 0.0f);
+          hit = (gx * gx + gy * gy) + gz * gz <= Rf2;
+        }
+      }
+      const unsigned hm = __ballot_sync(full, hit);
+      if (na + __popc(hm) > MCAP) return -1;
+      if (hit) next[na + __popc(hm & below)] = node;
+      na += __popc(hm);
+    }
+    __syncthreads();
+    int *t = at; at = next; next = t;
+    if (l == 0) break;
+    l--;
+    nt = BR * na;
+  }
+  // the points of the leaves
+  unsigned long long *pq = (unsigned long long *)S.w;
+  int m = 0;
+  nt = LEAF * na;
+  for (int q = lane; q < (nt + 31) / 32 * 32; q += 32)
+  {
+    unsigned k = 0;
+    bool hit = false;
+    const int p = q < nt ? LEAF * at[q / LEAF] + q % LEAF : V.n;
+    if (p < V.n)
+    {
+      const float4 f = V.frec[p];
+      const float dx = f.x - qx, dy = f.y - qy, dz = f.z - qz;
+      if ((dx * dx + dy * dy) + dz * dz <= Rf2)
+      {
+        const D4 r = V.rec[p];
+        const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
+        k = __float_as_uint(f.w);
+        hit = dle((ex * ex + ey * ey) + ez * ez, Rc2);
+      }
+    }
+    const unsigned hm = __ballot_sync(full, hit);
+    if (m + __popc(hm) > MCAP) return -1;
+    if (hit) pq[m + __popc(hm & below)] = ((unsigned long long)k << 32) | (unsigned)p;
+    m += __popc(hm);
+  }
+  // in the order of the index: a bitonic sort, the places up to the power of two filled with words larger than any
+  int np = 32;
+  while (np < m) np *= 2;
+  for (int a = lane; a < np; a += 32)
+    if (a >= m) pq[a] = ~0ULL;
+  for (int s = 2; s <= np; s *= 2)
+    for (int j = s / 2; j > 0; j /= 2)
+    {
+      __syncthreads();
+      for (int t = lane; t < np / 2; t += 32)
+      {
+        const int a = 2 * (t & ~(j - 1)) + (t & (j - 1)), b = j == s / 2 ? a ^ (s - 1) : a + j;
+        const unsigned long long u = pq[a], v = pq[b];
+        if (v < u) { pq[a] = v; pq[b] = u; }
+      }
+    }
+  __syncthreads();
+  for (int a = lane; a < m; a += 32)
+  {
+    const D4 r = V.rec[(int)(pq[a] & 0xffffffffULL)];
+    const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
+    S.ck[a] = (unsigned)(pq[a] >> 32);
+    S.cd[a] = (ex * ex + ey * ey) + ez * ez;
+  }
+  __syncthreads();
+  return m;
+}
+
+// bfun, by the block (m candidates in S, which are every particle at a squared distance up to Rc2)
+__device__ bool many_fun(const View &V, ManySh &S, int lane, double xi, double yi, double zi, int &m, double &Rc2, double h, double &f, double &df)
+{
+  const double h2 = h * h, r2 = 4.0 * h2;
+  if (r2 > Rc2)
+  {
+    Rc2 = r2 * (GROW * GROW);
+    m = many_search(V, S, lane, xi, yi, zi, Rc2);
+    if (m < 0) return false;
+  }
+  const double ctoh2 = V.ctab / h2;
+  const unsigned full = 0xffffffffu, below = (1u << lane) - 1u;
+  double su = 0.0;      // (thread 0: wn; thread 1: 0mega)
+  int c = 0;            // the terms that wait to be added, in the order of the index
+  __syncthreads();
+  for (int q = lane, q1 = (m + 31) / 32 * 32; q < q1; q += 32)
+  {
+    double a = 0.0, b = 0.0;
+    const double d2 = q < m ? S.cd[q] : r2;
+    const bool in = dlt(d2, r2) && (S.ck[q] & 1u);
+    if (in)
+    {
+      double xq = ctoh2 * d2;
+      xq = dlt(xq, V.c4) ? xq : V.c4;
+      double fq;
+      const int it = tab_place(xq, fq);
+      const D4 g = V.gd[it];
+      a = g.x + fq * g.y;
+      b = g.z + fq * g.w;
+    }
+    const unsigned im = __ballot_sync(full, in);
+    if (in) { const int k = c + __popc(im & below); S.w[k] = a; S.w[MTERM + k] = -b; }
+    c += __popc(im);
+    if (c > MTERM - 32 || q + 32 >= q1)
+    {
+      __syncthreads();
+      if (lane < 2) for (int k = 0; k < c; k++) su = su + S.w[lane * MTERM + k];
+      __syncthreads();
+      c = 0;
+    }
+  }
+  const double wn = __shfl_sync(0xffffffffu, su, 0), om0 = __shfl_sync(0xffffffffu, su, 1) / h;
+  f = wn - V.nnopt;
+  df = om0;
+  return true;
+}
+
+// the particle at place tl of the chunk: its record and its list, as k_solve makes them, if it can be done
+__device__ __forceinline__ void many_particle(const View &V, ManySh &S, int lane, int tl)
+{
+  const unsigned full = 0xffffffffu, below = (1u << lane) - 1u;
+  int i;
+  D4 r;
+  bool gas;
+  double hin, divvi = 0.0, Rc2;
+  load_start(V, tl, i, r, gas, hin, divvi, Rc2);
+  Rc2 = Rc2 * (GROW * GROW);
+  int m = many_search(V, S, lane, r.x, r.y, r.z, Rc2);
+  if (m < 0) return;
+  double hpi = hin;
+  if (gas)
+  {
+    SolveSt T;
+    solve_init(V, hin, divvi, T);
+    while (T.phase < 3)
+    {
+      double f, df;
+      if (!many_fun(V, S, lane, r.x, r.y, r.z, m, Rc2, T.h, f, df)) return;
+      solve_post(T, f, df, V.hnr);
+    }
+    if (T.phase != 3) return;
+    hpi = T.hsol + V.hfloor;
+  }
+  const double r2f = 4.0 * (hpi * hpi);
+  if (r2f > Rc2)
+  {
+    Rc2 = r2f * (GROW * GROW);
+    m = many_search(V, S, lane, r.x, r.y, r.z, Rc2);
+    if (m < 0) return;
+  }
+  // the sums of finish_particle: rho, omega, psi, wn and 0mega, a thread for each
+  const double h2 = hpi * hpi, ctoh2 = V.ctab / h2;
+  const double hpt = hpi - V.hfloor, h2t = hpt * hpt, ctoh2t = V.ctab / h2t;
+  const bool samet = V.hfloor == 0.0;
+  double su = 0.0;
+  int nn = 0, nt = 0;
+  __syncthreads();
+  for (int q = lane, q1 = (m + 31) / 32 * 32; q < q1; q += 32)
+  {
+    double tr = 0.0, tg = 0.0, tp = 0.0, tw = 0.0, to = 0.0;
+    const double r2p = q < m ? S.cd[q] : r2f;
+    const unsigned w = q < m ? S.ck[q] : 0u;
+    const bool gj = (w & 1u) != 0u, in = dlt(r2p, r2f) && (gas || gj);
+    if (dlt(r2p, r2f))
+    {
+      nn++;
+      if (in)
+      {
+        const double amj = V.am[w >> 1];
+        const double xqr = ctoh2 * r2p;
+        const double xq = dlt(xqr, V.c4) ? xqr : V.c4;
+        double fq;
+        const int it = tab_place(xq, fq);
+        if (gj)
+        {
+          const D4 v = V.wd[it];
+          tr = amj * (v.x + fq * v.y);
+          tg = amj * (v.z + fq * v.w);
+        }
+        if (gas && (V.nselfg == 1 || !gj))
+        {
+          const double2 p = V.pd[it];
+          tp = amj * (p.x + fq * p.y);
+        }
+        if (gas && gj && dlt(r2p, 4.0 * h2t))
+        {
+          int itt = it;
+          double fqt = fq;
+          if (!(samet && dle(xqr, V.c4)))
+          {
+            const double xqt = ctoh2t * r2p;
+            itt = tab_place(xqt, fqt);
+          }
+          const D4 g = V.gd[itt];
+          tw = g.x + fqt * g.y;
+          to = g.z + fqt * g.w;
+        }
+      }
+    }
+    const unsigned im = __ballot_sync(full, in);
+    if (in)
+    {
+      const int k = nt + __popc(im & below);
+      S.w[k] = tr;
+      S.w[MTERM + k] = tg;
+      S.w[2 * MTERM + k] = tp;
+      S.w[3 * MTERM + k] = tw;
+      S.w[4 * MTERM + k] = -to;
+    }
+    nt += __popc(im);
+    if (nt > MTERM - 32 || q + 32 >= q1)
+    {
+      __syncthreads();
+      if (lane < 5) for (int k = 0; k < nt; k++) su = su + S.w[lane * MTERM + k];
+      __syncthreads();
+      nt = 0;
+    }
+  }
+  double rho = __shfl_sync(full, su, 0), omg = __shfl_sync(full, su, 1), psi = __shfl_sync(full, su, 2), om0 = __shfl_sync(full, su, 4);
+  const double wn = __shfl_sync(full, su, 3);
+  if (gas)
+  {
+    const double h3 = hpi * h2, h4 = h2 * h2;
+    rho = rho / h3;
+    omg = omg / h4;
+    psi = psi / h2;
+    om0 = om0 / hpt;
+    if (om0 == 0.0) { om0 = 1.0e-4; omg = 0.0; psi = 0.0; }
+  }
+  else
+  {
+    rho = rho / ((hpi * hpi) * hpi);
+    omg = 0.0;
+    psi = 0.0;
+    om0 = 1.0e30;
+  }
+  for (int o = 16; o > 0; o >>= 1) nn += __shfl_xor_sync(full, nn, o);
+  int base = lane == 0 ? atomicAdd(V.ltot, nn) : 0;
+  base = __shfl_sync(full, base, 0);
+  if (base + nn > V.lroom) return;
+  int c = 0;
+  for (int q = lane; q < (m + 31) / 32 * 32; q += 32)
+  {
+    const bool in = q < m && dlt(S.cd[q], r2f);
+    const unsigned im = __ballot_sync(full, in);
+    if (in) V.list[base + c + __popc(im & below)] = (int)(S.ck[q] >> 1) + 1;
+    c += __popc(im);
+  }
+  if (lane == 0)
+  {
+    SphOut o;
+    o.hp = hpi; o.rho = rho; o.omega = omg; o.om0 = om0; o.psi = psi; o.wn = wn;
+    o.idx = i; o.nn = nn; o.first = base; o.flag = 0;
+    V.out[V.tbase + tl] = o;
+  }
+}
+
+__global__ void k_many(View V)
+{
+  __shared__ ManySh S;
+  const int lane = threadIdx.x;
+  for (;;)
+  {
+    int q = lane == 0 ? atomicAdd(V.nmany + 256, 1) : 0;
+    q = __shfl_sync(0xffffffffu, q, 0);
+    if (q >= V.nmany[0]) return;
+    many_particle(V, S, lane, V.manyq[q]);
+  }
 }
 
 
@@ -1445,12 +1772,13 @@ struct Dev
   int *oflag = 0, *oscan = 0;
   int *tgt = 0, *cnt = 0;      // cnt[0]: number of particles of the rank
   SphOut *out = 0;
-  int *list = 0, *ccnt = 0;    // the lists of chunk c start at c*chunk*CAP, ccnt[c] entries
+  int *list = 0, *ccnt = 0;    // the lists of chunk c start at c*chunk*CAP, ccnt[c] entries; ccnt[256+c]: the particles of chunk c in manyq, ccnt[512+c]: those taken (see View)
+  int *manyq = 0;              // the places of the particles of chunk c with many candidates start at c*chunk
   void *tmp = 0;
   size_t tmpbytes = 0;
   int nlev = 0, loff[MAXLEV], lcnt[MAXLEV], nbox = 0;
   SphOut *hout = 0;            // pinned
-  int *hcc = 0;                // pinned: the entries of the lists of each chunk
+  int *hcc = 0;                // pinned: the entries of the lists of each chunk; from 256 on, its particles with many candidates
   int houtcap = 0;
   HRec *hrecd = 0, *hrech = 0; // the results the CPU needs, in the order of the particles: on the device, and pinned
   int *fcntd = 0, *fcnth = 0;  // how many records the kernel left to the CPU: on the device, and pinned
@@ -1484,6 +1812,9 @@ struct BState
 };
 BState g_bs = {false, 0, 0, 0, 0, 0, std::vector<std::vector<int> >()};
 
+// the particles with more than CAP candidates that k_many was given in the calls whose results were used, and the particles left to the CPU (for log0.sph)
+long long g_nmany = 0, g_nleft = 0;
+
 // where the lists made by the last call are on the devices and where they go in list() of the caller, for gpu_sph_getlists_
 struct LState
 {
@@ -1500,7 +1831,7 @@ void freedev(Dev &d)
   cudaSetDevice(d.id);
   dfree(d.x); dfree(d.y); dfree(d.z); dfree(d.am); dfree(d.u); dfree(d.hp); dfree(d.divv); dfree(d.bbpart); dfree(d.bb);
   dfree(d.keya); dfree(d.keyb); dfree(d.ida); dfree(d.idb); dfree(d.rec); dfree(d.frec); dfree(d.box);
-  dfree(d.oflag); dfree(d.oscan); dfree(d.tgt); dfree(d.cnt); dfree(d.out); dfree(d.list); dfree(d.ccnt); dfree(d.tmp);
+  dfree(d.oflag); dfree(d.oscan); dfree(d.tgt); dfree(d.cnt); dfree(d.out); dfree(d.list); dfree(d.ccnt); dfree(d.manyq); dfree(d.tmp);
   if (d.hout) { cudaFreeHost(d.hout); d.hout = 0; }
   if (d.hcc) { cudaFreeHost(d.hcc); d.hcc = 0; }
   dfree(d.hrecd); dfree(d.fcntd); dfree(d.flod);
@@ -1556,14 +1887,15 @@ void reserve(Dev &d, int n, int nown, int ch)
     dmalloc(d.out, ocap);
     dmalloc(d.hrecd, ocap); dmalloc(d.fcntd, 4); dmalloc(d.flod, FLCAP);
     dmalloc(d.list, ((size_t)ocap + chcap) * CAP);
-    dmalloc(d.ccnt, 256);
+    dmalloc(d.ccnt, 3 * 256);
+    dmalloc(d.manyq, ocap);
     size_t b1 = 0, b2 = 0;
     CK(cub::DeviceRadixSort::SortPairs(NULL, b1, (unsigned long long *)0, (unsigned long long *)0, (int *)0, (int *)0, ncap, 0, 63));
     CK(cub::DeviceScan::ExclusiveSum(NULL, b2, (int *)0, (int *)0, ncap));
     d.tmpbytes = std::max(b1, b2) + 256;
     CK(cudaMalloc(&d.tmp, d.tmpbytes));
     CK(cudaMallocHost((void **)&d.hout, (size_t)ocap * sizeof(SphOut)));
-    CK(cudaMallocHost((void **)&d.hcc, 256 * sizeof(int)));
+    CK(cudaMallocHost((void **)&d.hcc, 2 * 256 * sizeof(int)));
     CK(cudaMallocHost((void **)&d.hrech, (size_t)ocap * sizeof(HRec)));
     CK(cudaMallocHost((void **)&d.fcnth, 4 * sizeof(int)));
     CK(cudaMallocHost((void **)&d.floh, FLCAP * sizeof(int2)));
@@ -1647,6 +1979,21 @@ void pin_all(const std::vector<std::pair<const void *, size_t> > &arrays)
 }
 
 inline int nblocks(int n, int t) { return (n + t - 1) / t; }
+
+// SPHGPU_NOMANY=1 leaves the particles with more than CAP candidates to the CPU (the same bits)
+bool many_enabled()
+{
+  static const bool e = getenv("SPHGPU_NOMANY") == NULL;
+  return e;
+}
+// the entries that the lists of a chunk of cn particles have room for: CAP for each, and most need less than half of it, so the long lists of k_many have room too.  What does not fit goes to the CPU
+// (SPHGPU_MANYROOM, a test: k_many finds this much for each particle)
+inline int list_room(int cn) { return cn * CAP; }
+int many_room(int cn)
+{
+  static const int r = getenv("SPHGPU_MANYROOM") ? std::min(CAP, std::max(0, atoi(getenv("SPHGPU_MANYROOM")))) : CAP;
+  return cn * r;
+}
 
 // Copies the particles to the device and builds the tree of boxes there, up to the places of the rank's particles in the
 // order of the curve (d.tgt, d.cnt[0]): asynchronous.  hp: the smoothing lengths of the rank's particles (nown of them).
@@ -1757,7 +2104,7 @@ void launch_chunks(Dev &d, const View &V0, int slice, int ch, std::vector<cudaEv
   CK(cudaSetDevice(d.id));
   const int nch = (slice + ch - 1) / ch;
   if (nch > 250) throw SphError(3, "too many chunks");
-  CK(cudaMemsetAsync(d.ccnt, 0, 256 * sizeof(int), d.st));
+  CK(cudaMemsetAsync(d.ccnt, 0, 3 * 256 * sizeof(int), d.st));
   CK(cudaEventRecord(d.evB, d.st));
   for (int c = 0; c < nch; c++)
   {
@@ -1768,12 +2115,16 @@ void launch_chunks(Dev &d, const View &V0, int slice, int ch, std::vector<cudaEv
     V.cn = std::min(ch, slice - c * ch);
     V.list = d.list + (size_t)c * ch * CAP;
     V.ltot = d.ccnt + c;
+    V.manyq = many_enabled() ? d.manyq + (size_t)c * ch : 0;
+    V.nmany = d.ccnt + 256 + c;
+    V.lroom = many_room(V.cn);
     if (ev)
     {
       cudaEvent_t e;
       cudaEventCreate(&e); cudaEventRecord(e, sc); ev->push_back(e);
     }
     k_solve<<<nblocks(V.cn, NTHR), NTHR, 0, sc>>>(V);
+    if (V.manyq) k_many<<<std::min(MBLK, nblocks(V.cn, 32)), 32, 0, sc>>>(V);
     CK(cudaGetLastError());
     if (ev)
     {
@@ -1957,9 +2308,10 @@ void drain(int nown, int nlow, int ch, const Host &H, int *ltot, int *ierr, long
       CK(cudaSetDevice(d.id));
       CK(cudaEventSynchronize(d.evS[c]));
       CK(cudaMemcpyAsync(&d.hcc[c], d.ccnt + c, sizeof(int), cudaMemcpyDeviceToHost, d.st2));
+      if (many_enabled()) CK(cudaMemcpyAsync(&d.hcc[256 + c], d.ccnt + 256 + c, sizeof(int), cudaMemcpyDeviceToHost, d.st2));
       CK(cudaStreamSynchronize(d.st2));
-      const int tot = d.hcc[c];
       const int o0 = c * ch, o1 = std::min(slice[k], (c + 1) * ch);
+      const int tot = std::min(d.hcc[c], list_room(o1 - o0));      // (more: what was asked for by k_many and did not fit)
       base[k][c] = hb;
       if ((size_t)(hb + tot) > H.listcap) full = true;
       if (!full)
@@ -1985,6 +2337,9 @@ void drain(int nown, int nlow, int ch, const Host &H, int *ltot, int *ierr, long
   if (nchmax > 0) spread(nchmax - 1);
   *ltot = (int)hb;
   if (nflagged) *nflagged = nfl;
+  g_nleft += nfl;
+  for (int k = 0; k < ndev && many_enabled(); k++)
+    for (int c = 0; c < nch[k]; c++) g_nmany += g_dev[k].hcc[256 + c];
 }
 
 
@@ -2013,7 +2368,7 @@ void queue_results(Dev &d, int nown, int nlow, int nch)
 {
   CK(cudaSetDevice(d.id));
   for (int c = 0; c < nch; c++) CK(cudaStreamWaitEvent(d.st2, d.evS[c], 0));
-  CK(cudaMemcpyAsync(d.hcc, d.ccnt, (size_t)nch * sizeof(int), cudaMemcpyDeviceToHost, d.st2));
+  CK(cudaMemcpyAsync(d.hcc, d.ccnt, (size_t)(256 + nch) * sizeof(int), cudaMemcpyDeviceToHost, d.st2));
   CK(cudaMemsetAsync(d.fcntd, 0, sizeof(int), d.st2));
   dev_unperm<<<nblocks(nown, 256), 256, 0, d.st2>>>(nown, nlow, d.out, d.hrecd, d.fcntd, d.flod);
   CK(cudaGetLastError());
@@ -2033,7 +2388,7 @@ void drain_fast(Dev &d, int nown, int nlow, int ch, int nch, const Host &H, int 
   bool full = false;
   for (int c = 0; c < nch; c++)
   {
-    const long long tot = d.hcc[c];
+    const long long tot = std::min(d.hcc[c], list_room(std::min(ch, nown - c * ch)));
     base[0][c] = hb;
     if ((size_t)(hb + tot) > H.listcap) full = true;
     tots[0][c] = tot;
@@ -2080,6 +2435,8 @@ void drain_fast(Dev &d, int nown, int nlow, int ch, int nch, const Host &H, int 
   }
   *ltot = (int)hb;
   if (nflagged) *nflagged = nfl;
+  g_nleft += nfl;
+  for (int c = 0; c < nch; c++) g_nmany += d.hcc[256 + c];
   g_lazy.pending = true; g_lazy.H = H; g_lazy.nown = nown; g_lazy.nlow = nlow; g_lazy.ch = ch; g_lazy.base = base[0];
 }
 
@@ -2205,22 +2562,25 @@ struct FView
   int q0, q1;                      // k_fscat: the particles q0..q1-1 of this launch
   double *acc;                     // 6 arrays of n: the gather sums, then the sums with the scatter parts
   FOut *out;
-  int *nlarge;
+  int *nlarge;                     // [0]: the terms with a large viscosity; [1]: the longest list; [2]: 1 if some particle is not gas; [3]: the places in longq; [4]: those that k_fpair_long has taken
+  int *longq;                      // the places whose lists have more than CAP entries: k_fpair leaves them to k_fpair_long (0: it does not)
   int ahead;                       // 1: the kernels were queued before the smoothing lengths were solved (see FAhead): the lists must fit in the room there is, and some places are left for later
   int nw;                          // (ahead) the warps of places
   int res;                         // (ahead) the entries set aside for a particle that the CPU solves
   long long ecap, ccap;            // (ahead) the room of the arrays of the entries, and of c
 };
 
-// (ahead) The entries set aside for a particle that the CPU solves (FView::res): at least FLRES, more than the lists of the device can have (CAP), so a place with this many is one of those.  They are
-// more when a particle that the CPU solved in the step before had nearly as many neighbours (see ahead_usable).
+// (ahead) The entries set aside for a particle that the CPU solves (FView::res): at least FLRES, and more than the longest list of the step before (see ahead_usable), so a place with this many is one of
+// those.  If a list of the device turns out to be as long, nothing that was queued is used.
 constexpr int FLRES = 255;
 constexpr long long PORLATER = 0x7ff80a11ead00001LL;     // (ahead) in por2: the CPU makes the pressure of this particle (the bits of a NaN that no operation gives)
 static_assert(FLRES > CAP, "the entries set aside for a particle that the CPU solves");
+constexpr int NFLARGE = 5;
+constexpr int FLBLK = 256;                               // the blocks of k_fpair_long
 // (ahead) false if the lists did not fit: the host finds the same and makes the forces again from the start
 __device__ __forceinline__ bool ahead_fits(const FView &V)
 {
-  return V.eoff[V.nts] <= V.ecap && (!V.cil || (V.wbase[V.nw] >= 0 && V.wbase[V.nw] <= V.ccap));
+  return V.nlarge[1] < V.res && V.eoff[V.nts] <= V.ecap && (!V.cil || (V.wbase[V.nw] >= 0 && V.wbase[V.nw] <= V.ccap));
 }
 // (ahead) true if the place tl is left for k_fpair_some: its particle is solved by the CPU, or the CPU has to make its pressure
 __device__ __forceinline__ bool ahead_later(const FView &V, int tl, double por2)
@@ -2244,8 +2604,8 @@ __device__ __forceinline__ bool load_place(const FView &V, int tl, TPar &q)
   return true;
 }
 
-// the term of the pairs of the particle p at place tl of the work (por2v: where its pressure is, 0 for por2): div v and curl v of p, then csij and csijgc of each entry of its list
-__device__ __forceinline__ void pair_terms(const FView &V, int tl, const double *por2v)
+// the term of the pairs of the particle p at place tl of the work: div v and curl v of p, then csij and csijgc of each entry of its list
+__device__ __forceinline__ void pair_terms(const FView &V, int tl)
 {
   const int t = V.t0 + tl;
   TPar tq;
@@ -2262,7 +2622,7 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
   const int e0 = V.eoff[tl];
   const int cb = V.cil ? V.wbase[tl >> 5] + (tl & 31) : e0, cs = V.cil ? 32 : 1;      // where the terms of this thread go in c, and the distance between two of them
   const D4 pp = V.pos[p], pv = V.vel[p];
-  const double hpi = tq.hp, rhoi = tq.rho, por2i = por2v ? *por2v : V.por2[p], omi = tq.om, om0i = tq.om0, psii = tq.psi;
+  const double hpi = tq.hp, rhoi = tq.rho, por2i = V.por2[p], omi = tq.om, om0i = tq.om0, psii = tq.psi;
   const bool actp = P.blocks ? (V.act[p] != 0) : true;
   const double h2 = hpi * hpi;
   const double h5 = hpi * (h2 * h2);
@@ -2427,15 +2787,237 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair(FView V)
   const int tl = blockIdx.x * FTHR + threadIdx.x;
   if (tl >= V.nts) return;
   if (V.ahead && (!ahead_fits(V) || ahead_later(V, tl, V.por2[tl]))) return;
-  pair_terms(V, tl, 0);
+  if (V.longq && V.eoff[tl + 1] - V.eoff[tl] > CAP) return;      // (k_fpair_long)
+  pair_terms(V, tl);
+}
+
+// The same made by the 32 threads of a block together, for the places that one thread takes too long for (a list of some hundreds of entries): thread l makes the terms of the entries l, l+32, ... and,
+// after each round, thread a adds the terms of the a-th sum in the order of the list.  The operations are those of pair_terms, in the same order for each sum: the same bits.
+// (por2v: where the pressure of the particle is, 0 for por2)
+struct PairSh
+{
+  double t[32][8];      // the terms of the sums of the round, for each of its entries
+  double s[8];
+  int on[32];
+};
+__device__ void pair_terms_block(const FView &V, PairSh &S, int l, int tl, const double *por2v)
+{
+  const int t = V.t0 + tl;
+  TPar tq;
+  if (!load_place(V, tl, tq))
+  {
+    if (l == 0)
+    {
+      FOut o;
+      o.udot = 0.0; o.uij = 0.0; o.divv = 0.0; o.p = -1; o.pad = 0;
+      V.out[tl] = o;
+    }
+    return;
+  }
+  const int p = tq.p;
+  const FPar &P = V.P;
+  const int nn = tq.nn, fo = tq.off;
+  const int e0 = V.eoff[tl];
+  const int cb = V.cil ? V.wbase[tl >> 5] + (tl & 31) : e0, cs = V.cil ? 32 : 1;
+  const D4 pp = V.pos[p], pv = V.vel[p];
+  const double hpi = tq.hp, rhoi = tq.rho, por2i = por2v ? *por2v : V.por2[p], omi = tq.om, om0i = tq.om0, psii = tq.psi;
+  const bool actp = P.blocks ? (V.act[p] != 0) : true;
+  const double h2 = hpi * hpi;
+  const double h5 = hpi * (h2 * h2);
+  // getderivs.f
+  double su = 0.0;
+  if (rhoi > 0.0)
+  {
+    const double ctoh2 = P.ctab / h2;
+    for (int k0 = 0; k0 < nn; k0 += 32)
+    {
+      __syncthreads();
+      S.on[l] = 0;
+      if (k0 + l < nn)
+      {
+        const int j = V.list[fo + k0 + l] - 1;
+        const D4 vj = V.vel[j];
+        if (dnonzero(vj.w))
+        {
+          const D4 pj = V.pos[j];
+          const double dx = pp.x - pj.x, dy = pp.y - pj.y, dz = pp.z - pj.z;
+          const double r2 = (dx * dx + dy * dy) + dz * dz;
+          double xq = ctoh2 * r2;
+          xq = dlt(xq, P.c4) ? xq : P.c4;
+          double fq;
+          const int it = tab_place(xq, fq);
+          const double2 w = V.dw[it];
+          const double dwi = w.x + fq * w.y;
+          const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
+          const double cxi = dz * dvy - dy * dvz;
+          const double cyi = dx * dvz - dz * dvx;
+          const double czi = dy * dvx - dx * dvy;
+          const double divin = (dx * dvx + dy * dvy) + dz * dvz;
+          const double tij = dwi * divin;
+          S.t[l][0] = (pj.w * dwi) * cxi;
+          S.t[l][1] = (pj.w * dwi) * cyi;
+          S.t[l][2] = (pj.w * dwi) * czi;
+          S.t[l][3] = -(pj.w * tij);
+          S.on[l] = 1;
+        }
+      }
+      __syncthreads();
+      if (l < 4) for (int q = 0; q < 32; q++) if (S.on[q]) su = su + S.t[q][l];
+    }
+    if (l < 4) su = su / (rhoi * h5);
+  }
+  const double cx = __shfl_sync(0xffffffffu, su, 0), cy = __shfl_sync(0xffffffffu, su, 1), cz = __shfl_sync(0xffffffffu, su, 2), dvv = __shfl_sync(0xffffffffu, su, 3);
+  const double abscurl = sqrt((cx * cx + cy * cy) + cz * cz);
+  const double ci2 = (P.gam * por2i) * rhoi;
+  const double ci = sqrt(ci2);
+  // uvchunk
+  const double hpt = hpi - P.hfloor;
+  const double h2t = hpt * hpt, h2t4 = 4.0 * h2t;
+  const double invh = 1.0 / hpi, invh2 = 1.0 / h2, invh2t = 1.0 / h2t, invh5 = 1.0 / h5;
+  const bool gasp = pv.w != 0.0;
+  const double fi = fabs(dvv) / ((fabs(dvv) + abscurl) + (0.00001 * ci) * invh);
+  double pmax = 0.0;        // (of the entries of this thread)
+  bool some = false;
+  su = 0.0;
+  for (int k0 = 0; k0 < nn; k0 += 32)
+  {
+    const int k = k0 + l;
+    __syncthreads();
+    S.on[l] = 0;
+    if (k < nn)
+    {
+      const int j = V.list[fo + k] - 1;
+      const D4 vj = V.vel[j];
+      int keyv = j;
+      double csij = 0.0, csijgc = 0.0;
+      bool term = gasp && dnonzero(vj.w);
+      if (P.blocks)
+      {
+        const bool actj = V.act[j] != 0;
+        if (!(actp || actj)) term = false;
+        if (!actj) keyv = V.n;
+      }
+      if (term)
+      {
+        const D4 pj = V.pos[j];
+        const double dx = pp.x - pj.x, dy = pp.y - pj.y, dz = pp.z - pj.z;
+        const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
+        const double r2 = (dx * dx + dy * dy) + dz * dz;
+        const double q4 = r2 * invh2;
+        const double xq = P.ctab * (dlt(q4, 4.0) ? q4 : 4.0);
+        double fq;
+        const int it = tab_place(xq, fq);
+        double diwkin = 0.0;
+        if (dlt(r2, h2t4))
+        {
+          const double xqt = (P.ctab * r2) * invh2t;
+          double fqt;
+          const int itt = tab_place(xqt, fqt);
+          const double2 g = V.dg[itt];
+          diwkin = (g.x + fqt * g.y) * invh2t;
+        }
+        const double2 w = V.dw[it];
+        const double dwijin = (w.x + fq * w.y) * invh5;
+        const double divin = (dx * dvx + dy * dvy) + dz * dvz;
+        double pijin = 0.0;
+        if (dnegative(divin))
+        {
+          double udbij = 0.0;
+          if (dnonzero(r2))
+          {
+            if (P.nav3) udbij = divin / (ci * sqrt(r2)) * fi;
+            else udbij = (hpi * divin) / (ci * r2) * fi;
+          }
+          if (dlt(1.0e8, fabs(udbij))) atomicAdd(V.nlarge, 1);
+          pijin = (por2i * (P.alpha1 + P.beta1 * udbij)) * udbij;
+        }
+        const double invbonnet = 1.0 / (om0i * pj.w);
+        csij = por2i * (-(omi * invbonnet * diwkin) + dwijin);
+        csijgc = (0.5 * pijin) * dwijin;
+        const double csiju = P.relaxnoheat ? csij : csij + csijgc;
+        // (without a term of du/dt a zero is added, which changes nothing: the sum starts from +0)
+        S.t[l][6] = P.nintvar2 ? (pj.w * csiju) * divin : P.udotother ? ((pj.w * pijin) * dwijin) * divin : 0.0;
+        if (actp)
+        {
+          if (!some || dorder(pijin) > dorder(pmax)) pmax = pijin;
+          some = true;
+        }
+        if (P.ngr) csijgc = csijgc - ((0.5 * diwkin) * psii) * invbonnet;
+        S.t[l][0] = -(pj.w * (csij * dx));
+        S.t[l][1] = -(pj.w * (csij * dy));
+        S.t[l][2] = -(pj.w * (csij * dz));
+        S.t[l][3] = -(pj.w * (csijgc * dx));
+        S.t[l][4] = -(pj.w * (csijgc * dy));
+        S.t[l][5] = -(pj.w * (csijgc * dz));
+        S.on[l] = 1;
+      }
+      else keyv = V.n;
+      V.c[cb + k * cs] = make_double2(csij, csijgc);
+      if (V.wkeys)
+      {
+        V.key[e0 + k] = keyv;
+        if (V.vpack) V.val[e0 + k] = (t << V.kshift) | k;
+        else
+        {
+          V.et[e0 + k] = t;
+          V.val[e0 + k] = e0 + k;
+        }
+      }
+    }
+    __syncthreads();
+    if (l < 7) for (int q = 0; q < 32; q++) if (S.on[q]) su = su + S.t[q][l];
+  }
+  if (l < 6) V.acc[(size_t)l * V.n + p] = su;
+  const double ud = __shfl_sync(0xffffffffu, su, 6);
+  __syncthreads();
+  S.t[l][7] = pmax;
+  S.on[l] = some ? 1 : 0;
+  __syncthreads();
+  if (l == 0)
+  {
+    for (int q = 1; q < 32; q++)
+      if (S.on[q])
+      {
+        if (!some || dorder(S.t[q][7]) > dorder(pmax)) pmax = S.t[q][7];
+        some = true;
+      }
+    double um = 0.0;
+    if (some)
+    {
+      const double uv = (por2i + 0.5 * pmax) * rhoi;
+      um = um > uv ? um : uv;
+      um = um * steep2(P, hpi, omi, rhoi);
+    }
+    FOut o;
+    o.udot = ud; o.uij = um; o.divv = dvv; o.p = p; o.pad = 0;
+    V.out[tl] = o;
+  }
+}
+
+// the places with a long list: a block takes one after the other from longq, where k_fcount put them, until there are no more
+__global__ void k_fpair_long(FView V)
+{
+  __shared__ PairSh S;
+  if (V.ahead && !ahead_fits(V)) return;
+  for (;;)
+  {
+    int q = threadIdx.x == 0 ? atomicAdd(V.nlarge + 4, 1) : 0;
+    q = __shfl_sync(0xffffffffu, q, 0);
+    if (q >= V.nlarge[3]) return;
+    const int tl = V.longq[q];
+    if (V.ahead && ahead_later(V, tl, V.por2[tl])) continue;
+    pair_terms_block(V, S, threadIdx.x, tl, 0);
+  }
 }
 
 // (ahead) the places that k_fpair left, once the CPU has given what they waited for (idx: their particles)
 // It runs beside k_fpair, which may not have come to these places yet: so the pressures come from the list of the CPU (val) and not from por2, where k_fpair must go on finding PORLATER.
-__global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair_some(FView V, int m, const int *idx, const double *val)
+// A block for each place: the lists of the particles that the CPU solved are long.
+__global__ void k_fpair_some(FView V, int m, const int *idx, const double *val)
 {
-  const int j = blockIdx.x * FTHR + threadIdx.x;
-  if (j < m) pair_terms(V, idx[j], val + j);
+  __shared__ PairSh S;
+  const int j = blockIdx.x;
+  if (j < m) pair_terms_block(V, S, threadIdx.x, idx[j], val + j);
 }
 
 // The same as k_fpair with the terms of the pairs in single precision (ngpusphprec=1): div v and curl v stay in double precision
@@ -2831,20 +3413,26 @@ __global__ void k_fcontig(int nt, int p0, int *tp, int *tiw)
 __global__ void k_fcount(FView V, int *cnt, int *maxnn, int *wsz)
 {
   const int tl = blockIdx.x * blockDim.x + threadIdx.x;
-  int nn = 0;
+  int nn = 0, nl = 0;      // the entries of the place; the length of its list (0 if the CPU has still to make it)
   if (tl <= V.nts)
   {
     TPar q;
     nn = (tl < V.nts && load_place(V, tl, q)) ? q.nn : 0;
-    if (V.ahead && tl < V.nts && V.sout[V.inv[tl]].flag) nn = V.res;
+    nl = nn;
+    if (V.ahead && tl < V.nts && V.sout[V.inv[tl]].flag) { nn = V.res; nl = 0; }
     cnt[tl] = nn;
+    if (V.longq && nl > CAP) V.longq[atomicAdd(V.nlarge + 3, 1)] = tl;
   }
   // the longest list: the maximum of the warp, then one atomic operation for the warp
-  for (int o = 16; o > 0; o >>= 1) nn = max(nn, __shfl_down_sync(0xffffffffu, nn, o));
+  for (int o = 16; o > 0; o >>= 1)
+  {
+    nn = max(nn, __shfl_down_sync(0xffffffffu, nn, o));
+    nl = max(nl, __shfl_down_sync(0xffffffffu, nl, o));
+  }
   if ((threadIdx.x & 31) == 0)
   {
-    if (wsz) wsz[tl >> 5] = nn * 32;     // (lane 0 has the longest list of the 32 places of the warp)
-    if (nn > 0) atomicMax(maxnn, nn);
+    if (wsz) wsz[tl >> 5] = nn * 32;     // (lane 0 has the most entries of the 32 places of the warp)
+    if (nl > 0) atomicMax(maxnn, nl);
   }
 }
 
@@ -2913,6 +3501,7 @@ struct FDev
   FOut *hout = 0;        // pinned
   size_t houtn = 0;
   int *nlarge = 0, *hnlarge = 0;
+  int *longq = 0;                                     // see FView
   int *tmask = 0, *tpos = 0, *tidx = 0, *tcnt = 0;   // the particles this device touches (see k_tmark_own): mask, its exclusive sum, the list, how many
   int *hidx = 0, *hcnt = 0;                           // pinned: the list and the count
   int fastdp = -1;                                    // the device makes double precision at a good fraction of single (see the use of k_fkeys): 1 yes, 0 no, -1 not asked yet
@@ -2935,7 +3524,7 @@ void ffree(FDev &f)
   dfree(f.tpar); dfree(f.inv); if (f.hE) { cudaFreeHost(f.hE); f.hE = 0; }
   dfree(f.pos); dfree(f.vel); dfree(f.nn); dfree(f.first); dfree(f.act); dfree(f.tp); dfree(f.tiw); dfree(f.eoff); dfree(f.cnt); dfree(f.out);
   dfree(f.wsz); dfree(f.wbase);
-  dfree(f.list); dfree(f.c); dfree(f.ka); dfree(f.kb); dfree(f.va); dfree(f.vb); dfree(f.et); dfree(f.tmp); dfree(f.nlarge);
+  dfree(f.list); dfree(f.c); dfree(f.ka); dfree(f.kb); dfree(f.va); dfree(f.vb); dfree(f.et); dfree(f.tmp); dfree(f.nlarge); dfree(f.longq);
   if (f.hacc) { cudaFreeHost(f.hacc); f.hacc = 0; }
   if (f.hout) { cudaFreeHost(f.hout); f.hout = 0; }
   if (f.hnlarge) { cudaFreeHost(f.hnlarge); f.hnlarge = 0; }
@@ -3920,8 +4509,9 @@ struct FAhead
   bool keys = false;                // the keys of the entries are made apart (k_fkeys)
   cudaStream_t st = 0;              // the stream of what is left for later
   cudaEvent_t ev = 0, evc = 0, eve = 0, evp = 0, evq = 0;   // the counts are on the host; the copies of the step before are done; the keys, the terms of what was left are made
+  cudaEvent_t evl = 0;              // the terms of the places with a long list are made
   bool later = false;               // some places were left, and evq is of them
-  int nnmax = 0;                    // the most neighbours of a particle that the CPU solved in the last step
+  int nnmax = 0;                    // the most neighbours of a particle in the last step
   size_t neede = 0, needc = 0;      // the entries and the places in c that did not fit: ahead_grow makes room for the next steps
   bool nogrow = false;              // the device has no memory for that
   long n_queued = 0, n_used = 0;
@@ -3934,10 +4524,10 @@ bool fa_enabled()
 }
 
 // the counts and the list of k_eos to the memory of the host, by the device itself: a copy would wait for the engine that copies the results of the smoothing lengths, and the pair kernel with it
-__global__ void k_ahead_publish(const int *eoffn, const int *wbasen, const int *nogas, const int *dlist, int nlist, int *hE, int *hlist)
+__global__ void k_ahead_publish(const int *eoffn, const int *wbasen, const int *nlarge, const int *dlist, int nlist, int *hE, int *hlist)
 {
   const int i = threadIdx.x;
-  if (i == 0) { hE[0] = *eoffn; hE[2] = *nogas; hE[3] = wbasen ? *wbasen : 0; }
+  if (i == 0) { hE[0] = *eoffn; hE[1] = nlarge[1]; hE[2] = nlarge[2]; hE[3] = wbasen ? *wbasen : 0; }
   for (int q = i; q < nlist; q += blockDim.x) hlist[q] = dlist[q];
 }
 
@@ -3973,6 +4563,7 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
     CK(cudaEventCreateWithFlags(&g_fa.eve, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_fa.evp, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&g_fa.evq, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&g_fa.evl, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&g_fa.st, cudaStreamNonBlocking));
   }
   cudaStream_t st = d.st;
@@ -3983,7 +4574,7 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
   CK(cudaStreamWaitEvent(st, g_fa.eve, 0));
   for (int c = 0; c < nch; c++) CK(cudaStreamWaitEvent(st, d.evS[c], 0));
   CK(cudaMemsetAsync(f.acc, 0, 6 * (size_t)n * sizeof(double), st));
-  CK(cudaMemsetAsync(f.nlarge, 0, 3 * sizeof(int), st));
+  CK(cudaMemsetAsync(f.nlarge, 0, NFLARGE * sizeof(int), st));
   CK(cudaMemsetAsync(g_eos.dlist, 0, EOSHEAD * sizeof(int), st));
   k_eos<<<nblocks(n, 256), 256, 0, st>>>(n, d.out, f.u, g_eos.dmu, g_eos.p, f.por2, g_eos.dtemp, g_eos.dlist, 1);
   CK(cudaEventRecord(g_eos.ev, st));
@@ -4002,7 +4593,7 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
   V.dw = f.dw; V.dg = f.dg; V.dwf = f.dwf; V.dgf = f.dgf;
   V.P = g_fa.P; V.P.ctab = d.ctab; V.P.c4 = 4.0 * d.ctab;
   V.c = f.c; V.key = f.ka; V.et = f.et; V.val = f.va; V.skey = f.kb; V.sval = f.vb;
-  V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge;
+  V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge; V.longq = f.longq;
   V.q0 = 0; V.q1 = n; V.contig = 1; V.p0 = 1;
   V.vpack = 1; V.kshift = lb;
   V.ahead = 1; V.res = res; V.ecap = (long long)f.ecap; V.ccap = (long long)f.ccap; V.nw = (n + 1 + 31) / 32;
@@ -4019,7 +4610,7 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
     CK(cub::DeviceScan::ExclusiveSum(f.tmp, bytes2, f.wsz, f.wbase, V.nw + 1, st));
   }
   k_fnogas<<<nblocks(n, 256), 256, 0, st>>>(n, f.vel, f.nlarge + 2);
-  k_ahead_publish<<<1, 256, 0, st>>>(f.eoff + n, V.cil ? f.wbase + V.nw : (const int *)0, f.nlarge + 2, g_eos.dlist, EOSHEAD + EOSLIST, f.hE, g_eos.hlist);
+  k_ahead_publish<<<1, 256, 0, st>>>(f.eoff + n, V.cil ? f.wbase + V.nw : (const int *)0, f.nlarge, g_eos.dlist, EOSHEAD + EOSLIST, f.hE, g_eos.hlist);
   CK(cudaGetLastError());
   CK(cudaEventRecord(g_fa.ev, st));
   V.wkeys = 1;
@@ -4029,7 +4620,12 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
     k_fkeys<<<nblocks(n * 32, FTHR), FTHR, 0, st>>>(V);
     CK(cudaEventRecord(f.evk, st));
   }
+  // the places with a long list beside the others, and everything after the pair terms behind both
+  CK(cudaStreamWaitEvent(g_fa.st, g_fa.ev, 0));
+  k_fpair_long<<<FLBLK, 32, 0, g_fa.st>>>(V);
+  CK(cudaEventRecord(g_fa.evl, g_fa.st));
   k_fpair<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
+  CK(cudaStreamWaitEvent(st, g_fa.evl, 0));
   CK(cudaGetLastError());
   g_fa.n = n;
   g_fa.ch = ch;
@@ -4048,6 +4644,8 @@ bool ahead_usable(const FPar &P, bool ok, int n, const std::vector<SphOut> &psre
   if (g_fa.nnmax > g_fa.V.res) return false;
   CK(cudaSetDevice(g_dev[0].id));
   CK(cudaEventSynchronize(g_fa.ev));
+  g_fa.nnmax = std::max(g_fa.nnmax, f.hE[1]);
+  if (f.hE[1] >= g_fa.V.res) return false;
   if (f.hE[0] <= 0 || f.hE[2] != 0 || (g_fa.V.cil && f.hE[3] < 0)) return false;
   if ((size_t)f.hE[0] > f.ecap || (g_fa.V.cil && (size_t)f.hE[3] > f.ccap))
   {
@@ -4139,7 +4737,7 @@ void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pi
     CK(cudaEventRecord(g_fa.evp, sf));
     FView W = V;
     W.wkeys = 0;
-    k_fpair_some<<<nblocks(m, FTHR), FTHR, 0, sf>>>(W, m, g_eos.dlist + EOSHEAD, g_eos.dval);
+    k_fpair_some<<<m, 32, 0, sf>>>(W, m, g_eos.dlist + EOSHEAD, g_eos.dval);
     CK(cudaEventRecord(g_fa.evq, sf));
     CK(cudaGetLastError());
   }
@@ -4924,7 +5522,7 @@ extern "C"
           dmalloc(f.c, ccap);
           dmalloc(f.wsz, ntcap / 32 + 64); dmalloc(f.wbase, ntcap / 32 + 64);
           dmalloc(f.ka, ecap); dmalloc(f.kb, ecap); dmalloc(f.va, ecap); dmalloc(f.vb, ecap); dmalloc(f.et, ecap);
-          dmalloc(f.nlarge, 4);
+          dmalloc(f.nlarge, NFLARGE); dmalloc(f.longq, ntcap);
           dmalloc(f.tmask, ncap); dmalloc(f.tpos, ncap); dmalloc(f.tidx, ncap); dmalloc(f.tcnt, 4);
           dmalloc(f.tv, 6 * ncap); dmalloc(f.oc, ntcap);
           size_t b1 = 0, b2 = 0, b3 = 0;
@@ -4947,7 +5545,7 @@ extern "C"
         cudaStream_t st = d.st;
         if (mk) mark("f start", st);
         CK(cudaMemsetAsync(f.acc, 0, 6 * (size_t)n * sizeof(double), st));
-        CK(cudaMemsetAsync(f.nlarge, 0, 3 * sizeof(int), st));      // (the count of the large terms, the length of the longest list, and whether some particle is not gas)
+        CK(cudaMemsetAsync(f.nlarge, 0, NFLARGE * sizeof(int), st));
         if (cmp) CK(cudaMemsetAsync(f.tmask, 0, (size_t)n * sizeof(int), st));
         if (useb && !psrec[k].empty())
         {
@@ -5010,7 +5608,7 @@ extern "C"
         V.dw = f.dw; V.dg = f.dg; V.dwf = f.dwf; V.dgf = f.dgf;
         V.P = P; V.P.ctab = d.ctab; V.P.c4 = 4.0 * d.ctab;
         V.c = f.c; V.key = f.ka; V.et = f.et; V.val = f.va; V.skey = f.kb; V.sval = f.vb;
-        V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge;
+        V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge; V.longq = prec ? 0 : f.longq;
         V.q0 = 0; V.q1 = n; V.contig = contig ? 1 : 0; V.p0 = p0;
         if (!useb)
         {
@@ -5082,6 +5680,8 @@ extern "C"
         {
           CK(cudaStreamSynchronize(st));
           if (eos) eos_few(d, f);
+          g_fa.nnmax = std::max(g_fa.nnmax, f.hE[1]);
+          if (f.hE[1] <= CAP) V.longq = 0;      // (there are none)
         }
         ent[k] = f.hE[0];
         if ((size_t)ent[k] > f.ecap) throw SphError(4, "the lists of the forces do not fit in the buffers");
@@ -5125,7 +5725,11 @@ extern "C"
         }
         if (ahead) { }      // (it is on its way)
         else if (prec) k_fpair_mix<<<nblocks(nts[k], FTHR), FTHR, 0, st>>>(V);
-        else k_fpair<<<nblocks(nts[k], FTHR), FTHR, 0, st>>>(V);
+        else
+        {
+          if (V.longq) k_fpair_long<<<FLBLK, 32, 0, st>>>(V);
+          k_fpair<<<nblocks(nts[k], FTHR), FTHR, 0, st>>>(V);
+        }
         CK(cudaGetLastError());
         if (mk) mark("f pairs", st);
         if (!cmp)
@@ -5444,6 +6048,13 @@ extern "C"
     s[12] = g_it.n_ref[9];
     s[13] = g_it.n_early; s[14] = g_it.n_dtmis; s[15] = g_it.n_eref;
     s[16] = g_fa.n_queued; s[17] = g_fa.n_used; s[18] = g_it.n_dtdev; s[19] = g_it.n_dtwrong;
+  }
+
+  // the particles with more than CAP candidates that a block of threads solved, or tried to, and all the particles that were left to the CPU
+  void gpu_sph_many_stats_(long long *s)
+  {
+    s[0] = g_nmany;
+    s[1] = g_nleft;
   }
 
   // yes=1 if the results of the call of gpu_sph_rhoh_ that is running are in the memory of the host (asked by the construction of the tree of the gravity, which is the work of

@@ -4,8 +4,8 @@
 !     ngpusph is a bit mask; bit 1 (value 1) solves the smoothing lengths on the GPU and makes the neighbour lists, the
 !     density and the other sums of the SPH (rho, omega, 0mega, psi, wn) there.  The results are the bits the CPU gives: the
 !     same sequence of trial values and steps as solve_particle, the same sums in the same order (the neighbours in the order
-!     of their index), in double precision without fused multiply-add.  A particle that the GPU does not do (more than 128
-!     candidates) is solved by the CPU with the code that always did it.  Where the GPU cannot do what is asked the CPU does the
+!     of their index), in double precision without fused multiply-add.  A particle that the GPU does not do (more than 2048
+!     candidates, or no room for its list) is solved by the CPU with the code that always did it.  Where the GPU cannot do what is asked the CPU does the
 !     whole step, and a line of log0.sph says why (once, and again when the reason changes).  The reasons are fixed by the build
 !     and the input, never by how long something takes:
 !        1  this build has no GPU code (make cpu, the Metal build)
@@ -768,6 +768,16 @@
       gi_pending=.false.
       gi_fresh=.false.
       end subroutine gi_drop
+
+!     the particles that had more candidates than one thread of the device takes, to log0.sph at the end of the run
+      subroutine gpusph_report
+      include 'starsmasher.h'
+      integer(8) s(2)
+      if(gs_state.ne.1 .or. myrank.ne.0) return
+      call gpu_sph_many_stats(s)
+      write(69,'(a,i0,a,i0)') 'ngpusph: particles with more than 128 candidates: ',s(1),'; particles left to the CPUs: ',s(2)
+      call flush(69)
+      end subroutine gpusph_report
 
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
