@@ -1126,3 +1126,36 @@ c     between held the bad values.
       enddo
       call mpi_abort(mpi_comm_world,3,ierr)
       end
+********************************************************************
+      subroutine zerostep
+c     stops the run: the limits of the step (tstep.f) leave nothing of it.
+c     The run used to go on without moving, for ever.  A particle whose
+c     internal energy has become negative does it when its neighbors move
+c     away from it: it has no pressure and no signal speed.
+      include 'starsmasher.h'
+      include 'mpif.h'
+      integer i,k,iu,nneg,nshown,ierr
+      nneg=0
+      do i=1,ntot
+         if(u(i).lt.0.d0) nneg=nneg+1
+      enddo
+      do k=1,2
+         iu=0
+         if(k.eq.2) iu=69
+         if(myrank.ne.0) exit
+         write(iu,'(a,g10.3,a,i0,a,g13.6,a,i0,a)') ' StarSmasher: the step is ',dt,' at iteration ',nit,', t=',t,
+     $        ': the run stops (',nneg,' particles have a negative internal energy)'
+         nshown=0
+         do i=1,ntot
+            if(nshown.eq.10) exit
+            if(.not.(u(i).lt.0.d0)) cycle
+            nshown=nshown+1
+            write(iu,'(a,i0,a,3g13.5,a,3g13.5,a,g13.5,a,g13.5)') '   particle ',i,': x,y,z=',x(i),y(i),z(i),
+     $           ' v=',vx(i),vy(i),vz(i),' u=',u(i),' h=',hp(i)
+         enddo
+         write(iu,'(a)') '   Start again from an out*.sph written before, copied to restartrad.sph, with shorter steps '//
+     $        '(cn1 and cn3 in sph.input)'
+         call flush(iu)
+      enddo
+      call mpi_abort(mpi_comm_world,3,ierr)
+      end
