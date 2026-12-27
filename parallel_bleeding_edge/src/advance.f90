@@ -1442,11 +1442,25 @@
       end subroutine solve_range
 
 !     insertion sort of the candidates by particle index: they number a few
-!     tens, and come from the tree in an order that is already local
+!     tens, and come from the tree in an order that is already local.  A list
+!     of thousands (a particle that has been thrown far out, or a state that
+!     has gone wrong) goes through a heap: the insertion sort would take hours
       subroutine sort_candidates(s)
       type(hscratch) :: s
       integer k,m
       type(kdtree2_result) :: cand
+      if(s%ncand.gt.2000) then
+         do k=s%ncand/2,1,-1
+            call sift(s,k,s%ncand)
+         enddo
+         do k=s%ncand,2,-1
+            cand=s%res(1)
+            s%res(1)=s%res(k)
+            s%res(k)=cand
+            call sift(s,1,k-1)
+         enddo
+         return
+      endif
       do k=2,s%ncand
          cand=s%res(k)
          m=k-1
@@ -1458,6 +1472,27 @@
          s%res(m+1)=cand
       enddo
       end subroutine sort_candidates
+
+!     the candidate at place first of the heap s%res(first:last) goes down to where it belongs (the largest index is on top)
+      subroutine sift(s,first,last)
+      type(hscratch) :: s
+      integer, intent(in) :: first,last
+      integer i,j
+      type(kdtree2_result) :: top
+      top=s%res(first)
+      i=first
+      do
+         j=2*i
+         if(j.gt.last) exit
+         if(j.lt.last) then
+            if(s%res(j+1)%idx.gt.s%res(j)%idx) j=j+1
+         endif
+         if(s%res(j)%idx.le.top%idx) exit
+         s%res(i)=s%res(j)
+         i=j
+      enddo
+      s%res(i)=top
+      end subroutine sift
 
 !     Tree over this rank's own particles, which come first and in index
 !     order, and the particles around them, also in index order.  A search
