@@ -168,6 +168,13 @@ void error_asked(int what)
   static int calls = 0;
   if (k * what > 0 && ++calls == abs(k)) throw SphError(4, "an error asked for with SPHGPU_ERROR");
 }
+// SPHGPU_LATEERROR=K (a test of the code): the K-th call of the forces ends with an error when the device has already gone on with the next step.  The lists of this one are lost then: the run stops
+void late_error_asked()
+{
+  static const int k = getenv("SPHGPU_LATEERROR") ? atoi(getenv("SPHGPU_LATEERROR")) : 0;
+  static int calls = 0;
+  if (k > 0 && ++calls == k) throw SphError(4, "an error asked for with SPHGPU_LATEERROR");
+}
 
 #define CK(call)                                                                                    \
   do {                                                                                              \
@@ -7341,6 +7348,7 @@ bool keep_room(int n)
   const FDev &f = g_fdev[0];
   const size_t need = std::max(std::max((size_t)std::max(d.ncap, d.nowncap), (size_t)f.ncap), std::max(g_it.cap, g_eos.cap));
   if (need <= g_kp.cap && n <= g_kp.nroom) return true;
+  if (g_kp.state) keep_bring();      // (without room the next step is written over this one)
   cudaStreamSynchronize(d.st);
   cudaStreamSynchronize(d.st2);
   if (g_eos.st) cudaStreamSynchronize(g_eos.st);
@@ -7756,13 +7764,19 @@ void entries_free(FDev &f)
   const size_t e = 1024, c = 2 * e, b = scan_room(f.ntcap, f.ncap) + 256;
   if (f.ecap <= e || f.nfreed >= 2) return;
   f.nfreed++;
-  f.ecap = f.ccap = f.tmpbytes = 0;
-  dfree(f.c); dfree(f.ka); dfree(f.kb); dfree(f.va); dfree(f.vb); dfree(f.et); dfree(f.tmp);      // (cudaFree waits for the kernels that read them)
-  dmalloc(f.ka, e); dmalloc(f.kb, e); dmalloc(f.va, e); dmalloc(f.vb, e); dmalloc(f.et, e);
+  // (the small ones are made first: if there is no memory for them the old ones stay, and it is not an error)
+  void *nw[7], **at[7] = {(void **)&f.ka, (void **)&f.kb, (void **)&f.va, (void **)&f.vb, (void **)&f.et, (void **)&f.c, &f.tmp};
+  const size_t bytes[7] = {e * sizeof(int), e * sizeof(int), e * sizeof(int), e * sizeof(int), e * sizeof(int), c * sizeof(double2), b};
+  for (int k = 0; k < 7; k++)
+    if (cudaMalloc(&nw[k], bytes[k]) != cudaSuccess)
+    {
+      cudaGetLastError();
+      while (--k >= 0) cudaFree(nw[k]);
+      return;
+    }
+  for (int k = 0; k < 7; k++) { dfree(*at[k]); *at[k] = nw[k]; }      // (cudaFree waits for the kernels that read them)
   f.ecap = e;
-  dmalloc(f.c, c);
   f.ccap = c;
-  CK(cudaMalloc(&f.tmp, b));
   f.tmpbytes = b;
 }
 
@@ -8081,7 +8095,8 @@ void int_early_go(bool wait)
     }
     if (!ok)
     {
-      // the call is made after tstep, as without this
+      // the call is made after tstep, as without this.  (The gravity that it has kept may not be the final one, if the CPU is to give its own)
+      if (!g_dir.got) for (int k = 0; k < 3; k++) if (!g_it.ghok[k]) g_it.ghid[k] = -1;
       g_it.pending = false;
       g_it.n_eref++;
       return;
@@ -8401,6 +8416,7 @@ extern "C"
         g_it.state_valid = (*ierr == 0);
         g_it.n_adopt++;
       }
+      else g_it.state_valid = false;      // (the old velocities on the device, if there are any, are those of another step)
       if (g_order.step < 0) g_order.n = 0;
       else if (*ierr == 0) (g_order.last ? g_order.held : g_order.made)++;
       if (!adopt || *ierr != 0) ahead_drop();
@@ -8531,6 +8547,7 @@ extern "C"
     g_it.f_ok = false;
     g_it.early_ok = false;
     g_it.early_queued = false;
+    g_it.arm_used = false;
     if (g_dir.got) direct_quiet();
     g_dir.now = false;
     const int n = *n_, nt = *nt_, nloop = *nloop_, contig = *contig_, blocks = *blocks_, prec = *prec_ > 0 ? 1 : 0;
@@ -9291,6 +9308,7 @@ extern "C"
       // particle a target (see IntState)
       if (g_prec >= 2 && ndev == 1 && !noent) entries_free(g_fdev[0]);
       int_early_go(true);
+      late_error_asked();
       g_it.f_ok = useb && ndev == 1 && !cmp && contig && !blocks && used[0] && nts[0] == nt && nt == n && !(g_it.arm_used && g_it.moved);
       g_it.f_n = n;
       g_it.f_nt = nt;
@@ -9307,6 +9325,8 @@ extern "C"
       fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
       *ierr = e.code;
       g_bs.valid = false;      // (what the device holds is of this step: nothing is to be made of it in the steps that the CPUs make from here on)
+      if (g_it.arm_used && g_it.moved) g_ls.valid = false;      // (the device has gone on: the lists of this step, which the CPUs would need, are lost, and the run stops: gpu_sph_getlists_)
+      if (g_eos.st) cudaStreamSynchronize(g_eos.st);            // (the pressures may still be on their way to the arrays of the CPU)
       g_dir.now = false;
       g_en.can = g_en.valid = false;
       keep_bring();      // (the CPU makes the forces)

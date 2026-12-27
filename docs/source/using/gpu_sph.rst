@@ -382,4 +382,5 @@ Checking and measuring
   each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates (with ``ngpusphprec = 2`` it is the room for each particle at the start of the run, which then
   grows), ``SPHGPU_MANYCAP=K`` makes the search with the small margin for the particles with more than K candidates, ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
 * ``SPHGPU_ERROR=K`` (a test of the code, not for a run): the K-th call of the forces ends with an error, like the one of a device without memory (``-K``: the K-th call of the smoothing lengths).  The CPUs make the
-  smoothing lengths and the forces from there on, as after any error of CUDA.
+  smoothing lengths and the forces from there on, as after any error of CUDA.  ``SPHGPU_LATEERROR=K``: the error comes when the GPU has already begun the next step.  The neighbour lists of this one are
+  lost then, and the run stops; started again in the same directory it goes on from the last checkpoint.

@@ -388,6 +388,8 @@
       integer why
       gs_state=2
       gs_why=why
+!     (the limits of the step that the device may have found are those of its own accelerations)
+      gi_limok=.false.
       end subroutine gpusph_fail
 
 !***********************************************************************
@@ -1303,7 +1305,8 @@
 !           (the lists may have stayed on the GPU: the CPU forces need them)
             call gpu_sph_getlists(list,ierr)
             if(ierr.ne.0) then
-               write(6,*) 'gpusph: the neighbour lists are not on the GPU either after an error of CUDA in the forces'
+               write(6,*) 'gpusph: the neighbour lists are not on the GPU either after an error of CUDA in the forces:'
+               write(6,*) '   the run stops.  Start it again in the same directory: it goes on from the last checkpoint'
                call flush(6)
                call mpi_abort(mpi_comm_world,1,ierr)
             endif

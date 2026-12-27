@@ -187,9 +187,14 @@ something changed.  These tell you whether the answer is right.
        the CPU, also when a solve is made again because its lists found no room, with a wrong dt now and then, with a tree made again, and with the gravity found every few steps
        (``ngravevery``).
    * - ``gpu_error``
-     - An error of the GPU in the middle of a run (``SPHGPU_ERROR``, in the forces or in the smoothing lengths): the CPUs go on with the SPH, ``log0.sph`` says so, and the
+     - An error of the GPU in the middle of a run (``SPHGPU_ERROR``, in the forces or in the smoothing lengths; one that comes when the GPU has begun the next step stops the run): the CPUs go on with the SPH, ``log0.sph`` says so, and the
        steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU, and in single precision with
        the particles that stay on the GPU, with ``ngravevery`` and with a room for the lists that had to grow.
+   * - ``gpu_late``
+     - The results do not depend on which stream of the GPU is the faster: a small library loaded before the program (``tests/late_streams.cpp``, compiled by the test) makes each stream late in
+       turn, and then all of them, and the dumps, the checkpoint and the energies are the bytes of the run without delays.  In double precision, as on a GPU with fast double precision, in single
+       precision, with the options for one GPU, with ``ngravevery``, and with particles left to the CPU, when the sorts are made late too.  A wait that is missing between two streams, which may show once in very many runs, gives
+       other bytes or an error here.  It needs a C++ compiler.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make
