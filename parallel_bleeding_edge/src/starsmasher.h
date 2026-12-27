@@ -73,6 +73,10 @@
 !     ngravorder: the order of the expansion of the far field in the gravity tree, 3 or 4 (gravtree.f90)
       integer ngravorder
       common/gravorderpar/ngravorder
+!     ngravdevtree=1: with ngravtree=2 the tree too is made on the gpu, from the particles in the order of a curve that the SPH of the gpu holds
+!     (gt_start in gravtree.f90); 0: the cpus make it.  With ngravrebuild=k the order is made every k steps (gt_order_say)
+      integer ngravdevtree
+      common/gravdevtreepar/ngravdevtree
 !     ngravevery: the gravity is found in one step of every ngravevery and predicted in the others (gravrate.f90); 1 = every step
       integer ngravevery
       common/graveverypar/ngravevery

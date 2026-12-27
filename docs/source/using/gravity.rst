@@ -291,7 +291,45 @@ threads, where the gain is small and not reproducible, the tree on the CPUs, blo
 The result with the automatic value depends on the number of threads only through that limit.
 
 The default is ``ngravrebuild = 1``: the option is off unless ``sph.input`` writes it.  It is faster only with few CPU threads for each GPU (the rows of 8 and 16 threads above); with
-all the cores of a node for one GPU it gains nothing that can be told from the spread, and it changes the last digits of the result.
+all the cores of a node for one GPU it gains nothing that can be told from the spread, and it changes the last digits of the result.  With the wider nodes of ``ngravorder = 4`` at 0.60 there is less to gain: with 8 threads on an
+L40S ``k = 8`` made the runs of two stars 2 to 6% shorter, and that of three stars longer.
+
+The tree made on the GPU
+------------------------
+
+``ngravdevtree = 1`` (0, the default, leaves it off) lets the GPU make the tree of ``ngravtree = 2`` as well.  The CPUs then have nothing to do for the gravity, and the time of a step does not depend on how many
+of them there are.  It works where one GPU holds everything: one process, one GPU, ``ngpusph`` 3 or 7, shared steps (``nblock = 0``), ``ngravoverlap = 1`` (what the automatic value gives), in the steps of the
+integration.  Elsewhere the CPUs make the tree as without the option, and a line of ``log0.sph`` says so; they make it in the first evaluation of a run too.
+
+It is another tree.  The SPH on the GPU holds the particles in the order of a space-filling curve (Hilbert's), and the nodes are the cells of that curve: a cube, a half of it or a quarter, each divided in two until it
+has few enough particles (at most 4/3 of ``nleafgrav`` for a cube, ``nleafgrav`` for a half and 2/3 for a quarter, and never more than 32).  The moments of the nodes, the series of the far field and the pairs of the
+leaves are those of the other tree.
+
+What decides whether a node is taken whole depends on ``ngravorder``:
+
+* with 3 it is the opening angle, as in the other trees;
+* with 4 ``treeacc`` says how large the errors may be instead.  The first term that the series leaves out must be less, in the force and in the potential, than the one that a node with 1/256 of the whole attraction would have
+  under the angle ``treeacc``.  Most nodes weigh less than that and are taken under a wider angle (up to 0.9), the few that weigh more under a narrower one.
+
+The last digits are therefore not those of ``ngravdevtree = 0``.  They depend on nothing else: the same bits with any number of threads, and in a run that goes on from its checkpoint.  Relative error of the accelerations of the
+gravity against the sum over all the pairs (median, 99th percentile), in the collision of two Suns (199908 particles) and in a star of 499860:
+
+===================================  ==================  ==================  ==================  ==================
+setting, and who makes the tree      pericentre          between the two     late                star 500k
+===================================  ==================  ==================  ==================  ==================
+``ngravorder=3``, 0.45: the CPUs     8.9e-4, 6.3e-3      8.7e-4, 5.0e-3      8.6e-4, 7.8e-3      5.5e-4, 4.5e-3
+``ngravorder=3``, 0.45: the GPU      1.2e-3, 7.3e-3      1.3e-3, 7.3e-3      1.0e-3, 7.7e-3      5.7e-4, 7.2e-3
+``ngravorder=4``, 0.60: the CPUs     3.3e-4, 4.0e-3      2.9e-4, 3.2e-3      2.3e-4, 4.0e-3      1.4e-4, 2.9e-3
+``ngravorder=4``, 0.60: the GPU      3.0e-4, 2.7e-3      2.2e-4, 3.1e-3      1.8e-4, 2.3e-3      1.1e-4, 3.1e-3
+===================================  ==================  ==================  ==================  ==================
+
+With ``ngravrebuild = k`` the order of the curve, and with it the nodes of this tree, is made every ``k`` steps, and the steps in between use it with the positions of their own time: the boxes in which the GPU looks for the
+neighbours, the sizes and the moments of the nodes are always those of now.  Here it saves the time of the GPU that goes in sorting the particles, so it does not matter how many threads there are, and ``ngravrebuild = -1`` is
+16 whatever their number.  As with the other tree the order is made again after each checkpoint, so that a run that goes on and one that starts from the file give the same bits.  On an L40S the step of the collision is
+shorter by 5 to 6%; ``k = 8`` and 16 are the same within the noise.
+The errors of the tree have the same sign as long as the order is held, and what they leave of the angular momentum adds up: its drift grows with the square root of ``k``.
+
+``log0.sph`` counts, at the end of a run, the visits of trees made by the GPU, and the steps that made or kept the order.
 
 Finding the gravity less often
 ------------------------------

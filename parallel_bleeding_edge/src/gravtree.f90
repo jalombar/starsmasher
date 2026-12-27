@@ -61,6 +61,7 @@ module gravtree
   public :: gt_forces, gt_gpu, gt_start, gt_finish, gt_pend, gt_early, gt_int_mark_m, gt_int_ok_m, gt_int_early_ok_m
   public :: gpu_visit_end, gpu_visit_take
   public :: gt_step_begin_m, gt_step_end_m, gt_dumped_m, gt_dumped_take_m, gt_report_m, gt_o4
+  public :: gt_devtree, gt_ndt
   integer, parameter :: dp = kind(1.d0)
   integer, parameter :: lenf = 20
   ! and for the expansion of order 4 (ngravorder=4)
@@ -125,6 +126,13 @@ module gravtree
   integer, save :: nzero = 0
   ! the visits whose particles the device made, for the report at the end of a run
   integer, save :: gt_ndev = 0
+  ! The tree made on the device (ngravdevtree=1, gt_devtree): its nodes are the cells of the curve in whose order the SPH library holds the particles (k_dt_build in grav_tree_gpu.cu),
+  ! and nothing of it is made here.  It is for the steps of advance (gt_in_step) in which that library holds all the particles with the positions of now: always, or never, in a run with
+  ! ngpusph, one rank, one device and shared steps, so that a run that goes on and one that is started again from its file have the same trees.  dt_pts: the point particles have been
+  ! looked for already in this step (pt_i then holds their numbers, not their places); dt_last: the last visit was of such a tree; gt_ndt: how many there were.  ngravrebuild>1 holds the
+  ! order of the curve, and so the structure of this tree, for some steps: see gt_order_say
+  logical, save :: gt_devtree = .false., dt_pts = .false., dt_last = .false.
+  integer, save :: gt_ndt = 0
   integer, allocatable, save :: wl(:), wcnt(:), sat(:)
   real(dp), allocatable, save :: gxyz(:,:), gpos(:,:)
   integer, allocatable, save :: gind(:)
@@ -201,6 +209,21 @@ module gravtree
        integer(c_int), intent(in) :: n
        integer(c_int), intent(out) :: ok
      end subroutine gpu_sph_tree_src
+     subroutine gpu_sph_tree_held(n, ok) bind(C, name='gpu_sph_tree_held_')
+       import :: c_int
+       integer(c_int), intent(in) :: n
+       integer(c_int), intent(out) :: ok
+     end subroutine gpu_sph_tree_held
+     subroutine gpu_tree_make(n, nkernel, theta2, lim, order, maxnear, np, ip, hp) bind(C, name='gpu_tree_make_')
+       import :: c_int, c_double
+       integer(c_int), intent(in) :: n, nkernel, lim(3), order, maxnear, np, ip(*)
+       real(c_double), intent(in) :: theta2, hp(*)
+     end subroutine gpu_tree_make
+     subroutine gpu_tree_bring_order(n, pg) bind(C, name='gpu_tree_bring_order_')
+       import :: c_int, c_ptr
+       integer(c_int), intent(in) :: n
+       type(c_ptr), intent(out) :: pg
+     end subroutine gpu_tree_bring_order
      subroutine gpu_tree_wait(ierr) bind(C, name='gpu_tree_wait_')
        import :: c_int
        integer(c_int), intent(out) :: ierr
@@ -556,6 +579,11 @@ contains
     type(c_ptr) :: cpg
     ginv_want = .true.
     st_dev = .false.
+    if (dt_wanted(n, blk, ilow, ihigh) > 0) then
+       ! (the device makes the tree: only the point particles are looked for here)
+       call dt_points(n, u)
+       return
+    end if
     if (half .and. .not. blk .and. ilow == 1 .and. ihigh == n) then
        call gpu_sph_tree_src(int(n, c_int), ok)
        st_dev = ok > 0
@@ -658,6 +686,12 @@ contains
     integer(c_int) :: ok
     ginv_want = .true.
     gt_noinv = .false.
+    dt_last = .false.
+    if (dt_wanted(n, blk, ilow, ihigh) == 2) then
+       call dt_start(n, hp, u, nk, theta, nleaf)
+       return
+    end if
+    dt_pts = .false.
     if (st_half .and. st_half_n == n) then
        if (st_part) then
           am_p => am
@@ -695,6 +729,89 @@ contains
     end if
     call gpu_visit_launch(n, nk, theta*theta)
   end subroutine gt_start
+
+!     The tree of this step made on the device (gt_devtree): 2 yes; 1 yes, if the smoothing lengths that are being solved there are; 0 no
+  integer function dt_wanted(n, blk, ilow, ihigh)
+    integer, intent(in) :: n, ilow, ihigh
+    logical, intent(in) :: blk
+    integer(c_int) :: ok
+    dt_wanted = 0
+    if (.not. gt_devtree .or. .not. gt_in_step .or. blk .or. ilow /= 1 .or. ihigh /= n) return
+    call gpu_sph_tree_held(int(n, c_int), ok)
+    dt_wanted = ok
+  end function dt_wanted
+
+!     its point particles, by their numbers (as find_points, which gives their places in the order of the tree)
+  subroutine dt_points(n, u)
+    integer, intent(in) :: n
+    real(dp), intent(in) :: u(n)
+    integer :: i, c
+    c = 0
+!$omp parallel do simd schedule(static) reduction(+:c)
+    do i = 1, n
+       c = c + merge(1, 0, u(i) == 0.d0)
+    end do
+    dt_pts = .true.
+    pt_n = 0
+    if (c == 0 .or. c > maxpt) return
+    do i = 1, n
+       if (u(i) /= 0.d0) cycle
+       pt_n = pt_n + 1
+       pt_i(pt_n) = i
+       if (pt_n == c) exit
+    end do
+  end subroutine dt_points
+
+!     The tree and its visit, queued on the device: nothing of the tree of before stands.  The limits of the leaves: a cell of the curve is a cube, or half of one, or a quarter
+  subroutine dt_start(n, hp, u, nk, theta, nleaf)
+    integer, intent(in) :: n, nk, nleaf
+    real(dp), intent(in) :: hp(n), u(n), theta
+    type(c_ptr) :: cpa, cpb, cpneed, cpnf, cpni, cpwork, cpout
+    integer(c_int) :: lim(3)
+    if (gt_pend) call gpu_visit_discard()
+    if (.not. dt_pts) call dt_points(n, u)
+    dt_pts = .false.
+    st_half = .false.
+    st_early = .false.
+    st_part = .false.
+    gt_valid = .false.
+    ginv_ok = .false.
+    gt_noinv = .true.
+    call gpu_tree_reserve(int(n, c_int), 1_c_int, cpa, cpb, cpneed, cpnf, cpni, cpwork, cpout)
+    call c_f_pointer(cpout, ps_out, [4, n])
+    lim(1) = min(32, (4*nleaf)/3)
+    lim(2) = min(32, nleaf)
+    lim(3) = max(1, min(32, (2*nleaf)/3))
+    call gpu_tree_make(int(n, c_int), int(nk, c_int), real(theta*theta, c_double), lim, int(merge(4, 3, gt_o4), c_int), &
+         int(maxnear4, c_int), int(pt_n, c_int), int(pt_i, c_int), hp)
+    dt_last = .true.
+    ps_n = n
+    ps_ilow = 1
+    ps_ihigh = n
+    ps_nwork = 1
+    ps_nnode = 0
+    ps_all = .true.
+    gt_pend = .true.
+    gt_visits = gt_visits + 1
+    gt_ndt = gt_ndt + 1
+  end subroutine dt_start
+
+!     the order of the tree that the device made, when its results are collected here
+  subroutine dt_order(n)
+    integer, intent(in) :: n
+    integer :: i
+    type(c_ptr) :: cpg
+    integer(c_int), pointer, contiguous :: g(:)
+    call reserve(n, 1)
+    call gpu_tree_bring_order(int(n, c_int), cpg)
+    call c_f_pointer(cpg, g, [n])
+!$omp parallel do schedule(static)
+    do i = 1, n
+       gind(i) = g(i)
+    end do
+    ! (the next tree of the cpus does not start from this order)
+    gind_n = 0
+  end subroutine dt_order
 
 !     the second half: wait for the visit queued by gt_start and put the forces of the particles ilow..ihigh of gt_start in gx,
 !     gy, gz, gpot
@@ -1395,7 +1512,10 @@ contains
   subroutine gpu_visit_take(gx, gy, gz, gpot)
     real(dp), intent(inout) :: gx(*), gy(*), gz(*), gpot(*)
     integer :: i, ig
-    if (.not. ginv_ok) call make_ginv(ps_n)
+    if (.not. ginv_ok) then
+       if (dt_last) call dt_order(ps_n)
+       call make_ginv(ps_n)
+    end if
     if (ps_all) then
 !$omp parallel do schedule(static) private(i, ig)
        do ig = 1, ps_n
@@ -2439,6 +2559,7 @@ subroutine tree_early_struct(half)
   if (myrank.ge.ngravprocs) return
   blk = (nblock.eq.1)
   if (blk) blk = (count(actblk(1:ntot)).lt.ntot)
+  gt_devtree = (ngravdevtree.eq.1)
   call gt_early(ntot, x, y, z, am, u, actblk, blk, ngrav_lower, ngrav_upper, nleafgrav, half)
   return
 end subroutine tree_early_struct
@@ -2456,6 +2577,7 @@ subroutine tree_gpu_start
   if (myrank.ge.ngravprocs) return
   blk = (nblock.eq.1)
   if (blk) blk = (count(actblk(1:ntot)).lt.ntot)
+  gt_devtree = (ngravdevtree.eq.1)
   call gt_start(ntot, x, y, z, am, hp, u, actblk, blk, ngrav_lower, ngrav_upper, nkernel, treeacc, nleafgrav)
   return
 end subroutine tree_gpu_start
@@ -2545,6 +2667,7 @@ subroutine gt_step_begin
   end if
   call gr_begin(ngravevery,gravevtol,ntot,t,dumped)
   call gt_step_begin_m(ngravrebuild,dumped)
+  call gt_order_say(.true.)
   return
 end subroutine gt_step_begin
 
@@ -2553,8 +2676,39 @@ subroutine gt_step_end
   use gravrate_mod, only: gr_end
   call gr_end
   call gt_step_end_m()
+  call gt_order_say(.false.)
   return
 end subroutine gt_step_end
+
+!     In this run the device makes the tree of the gravity in every step of advance (ngravdevtree=1; with ngpusph and one device)
+logical function gt_devorder()
+  include 'starsmasher.h'
+  gt_devorder = ngravdevtree.eq.1 .and. ngravtree.eq.2 .and. ngravoverlap.ne.0 .and. ngr.ne.0 .and. nprocs.eq.1 .and. nblock.eq.0
+  return
+end function gt_devorder
+
+!     The structure of that tree is the order of the particles along the curve, in which the device searches the neighbours too: with ngravrebuild>1 it is that order that is made in some of the
+!     steps and held in the others (Order in sph_gpu.cu).  Their number tells which ones make it: the first one after a checkpoint (written every nitch steps, output.f) and every ngravrebuild-th
+!     from there.  So a run that goes on and one that starts from the file make it in the same steps, and the device can be told of the next step, which it begins before this one is over (gi_go in
+!     gpusph.f90).  instep: the forces of a step of advance begin; else they are over, and the forces that somebody asks for before the next step make an order of their own
+subroutine gt_order_say(instep)
+  include 'starsmasher.h'
+  logical, intent(in) :: instep
+  logical, external :: gt_devorder
+  integer step, next
+  if (ngpusph.eq.0) return
+  step = -1
+  if (instep) step = 0
+  next = 0
+  if (ngravrebuild.gt.1) then
+     if (gt_devorder()) then
+        if (instep .and. mod(mod(nit-1,nitch),ngravrebuild).ne.0) step = 1
+        if (mod(mod(nit,nitch),ngravrebuild).ne.0) next = 1
+     end if
+  end if
+  call gpu_sph_order(step,next)
+  return
+end subroutine gt_order_say
 
 subroutine gt_dumped
   use gravtree
@@ -2579,6 +2733,13 @@ subroutine gt_order(k, theta, nleaf, nnb)
   maxnear4 = 0
   if (gt_o4 .and. 190*(r/7.33d0)**3*24.d0/nleaf <= 224.d0) maxnear4 = 224
 end subroutine gt_order
+
+subroutine gt_report_dev(ndt)
+  use gravtree
+  integer ndt
+  ndt = gt_ndt
+  return
+end subroutine gt_report_dev
 
 subroutine gt_report(nbuilt,nreused,nvisit,ndev)
   use gravtree

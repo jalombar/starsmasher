@@ -161,6 +161,17 @@ something changed.  These tell you whether the answer is right.
    * - ``gpu_state``
      - The CPU takes the particles of the next step from the device: the energies, the dumps, the checkpoint and the lines of ``log0.sph`` about the particles are those
        of ``SPHGPU_NOSTATE = 1``, in the cases of ``gpu_direct``, with a dump every 7 steps and across a checkpoint; ``log0.sph`` counts the steps.
+   * - ``gpu_devtree``
+     - ``ngravdevtree = 1``, the tree of the gravity made by the GPU: its accelerations have an error less than twice the one of the tree of the CPUs, against the direct
+       sum, with ``ngravorder`` 3 and 4; an unrelaxed polytrope gives the same bytes with 1 and 4 threads, whatever goes back to the CPUs (``SPHGPU_GRAVFIRST``,
+       ``_NODIRECT``, ``_NOSTATE``, ``_NOINT``, ``_NOAHEAD``, ``_NOGRAVAHEAD``, ``_DTWRONG``), with room for too few nodes (``STARSMASHER_TREE_NODES``) or for no
+       heavy leaves (``STARSMASHER_TREE_POOL``), in a relaxation and with a point particle; with room for few entries in the stack of the visits (``STARSMASHER_TREE_STACK``)
+       it gives those of the longer stack.  With ``ngravrebuild`` 4 and 16 the order of the particles is held between two steps
+       that make it: other bytes, the same for all those paths, and the same energy; ``-1`` is 16.  A run started from the checkpoint gives the last dump of the
+       one that went on, with ``ngravrebuild`` 1 and 3.  Where the CPUs make the tree the bytes are those of ``ngravdevtree = 0``, and a line of the log says it.
+   * - ``gpu_error``
+     - An error of the GPU in the middle of a run (``SPHGPU_ERROR``, in the forces or in the smoothing lengths): the CPUs go on with the SPH, ``log0.sph`` says so, and the
+       steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make

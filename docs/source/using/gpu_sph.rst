@@ -331,7 +331,7 @@ Checking and measuring
   of its own (more ranks than GPUs) or has lost it after an error of CUDA takes part in the comparison with the sums of its CPUs on both sides.
 * ``SPHGPU_PROF=1`` in the environment writes to the error output of every rank the time of the phases of
   each call (upload and tree, kernel and copies, particles left to the CPU); ``SPHGPU_PROF=2`` also the
-  events between the kernels.  ``SPHGPU_CHUNK`` is the number of particles of a chunk (131072).
+  events between the kernels.  ``SPHGPU_CHUNK`` is the number of particles of a chunk (262144).
 * ``SPHGPU_NDEV=K`` (a test of the code, not for a run): the SPH and its forces use K logical devices, dealt out round the ``ngpuperrank`` physical devices of
   the rank (logical device k is on physical device ``first + k % ngpuperrank``), each with its own stream and buffers; the gravity keeps the physical ones.  On one
   GPU it gives the code paths, the division of the work and the bits of K devices, which is what the tests and the checks of the bits need; the times are not those
@@ -341,5 +341,8 @@ Checking and measuring
 * Switches that send a part of the work back to the way it was done before, to look for the cause of a difference.  With each of them the bits must stay the same:
   ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs),
   ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE`` (the sections above),
-  ``SPHGPU_NOSORTAHEAD`` (the sort of the terms of the pairs not queued in advance),
-  each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates.
+  ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance),
+  ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
+  each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
+* ``SPHGPU_ERROR=K`` (a test of the code, not for a run): the K-th call of the forces ends with an error, like the one of a device without memory (``-K``: the K-th call of the smoothing lengths).  The CPUs make the
+  smoothing lengths and the forces from there on, as after any error of CUDA.

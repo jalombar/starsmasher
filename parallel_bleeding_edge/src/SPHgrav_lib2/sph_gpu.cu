@@ -18,7 +18,7 @@
 // A particle with more than CAP candidates is left to a kernel of its own (k_many), which makes the same bits, and to the CPU (flag) if it has too many for that one too: a rule that depends on the
 // particles only.
 //
-// The particles are done in chunks (SPHGPU_CHUNK, 131072 by default): while the kernel of a chunk runs, the results of the chunk before
+// The particles are done in chunks (SPHGPU_CHUNK, 262144 by default): while the kernel of a chunk runs, the results of the chunk before
 // are copied to the CPU, the lists one after the other into list(), and spread over the arrays of the CPU.  With one device that keeps the lists
 // (ngpusph=7) the copies are queued behind the kernels instead, in the order of the particles and only what the CPU reads
 // (drain_fast), and the CPU does its own work (the tree of the gravity, the velocities for the forces) while they run.
@@ -51,9 +51,13 @@
 #endif
 
 // grav_tree_gpu.cu: the device and the results of the last visit of the tree of the gravity (for the integration on the device, see IntState)
+extern "C" void *gpu_tree_gind_();
 extern "C" int gpu_tree_dev_(void **out, int *n, int *early, void **ev);
 extern "C" void gpu_tree_leave_(int on);
 extern "C" void gpu_tree_bring_();
+extern "C" void gpu_tree_ahead_(const long long id);
+extern "C" void gpu_tree_forget_();
+extern "C" void gpu_tree_ahead_stats_(long long *s);
 
 namespace
 {
@@ -156,6 +160,14 @@ struct SphError : public std::runtime_error
   SphError(int c, const std::string &m) : std::runtime_error(m), code(c) {}
 };
 
+// SPHGPU_ERROR=K (a test of the code): an error in the K-th call of the forces, or of the smoothing lengths if K is negative, like the one of a device without memory.  The CPUs go on with the run
+void error_asked(int what)
+{
+  static const int k = getenv("SPHGPU_ERROR") ? atoi(getenv("SPHGPU_ERROR")) : 0;
+  static int calls = 0;
+  if (k * what > 0 && ++calls == abs(k)) throw SphError(4, "an error asked for with SPHGPU_ERROR");
+}
+
 #define CK(call)                                                                                    \
   do {                                                                                              \
     cudaError_t e_ = (call);                                                                        \
@@ -253,8 +265,12 @@ __global__ void k_bbox(int n, const double *x, const double *y, const double *z,
     for (int k = 0; k < 6; k++) part[blockIdx.x * 6 + k] = s[k][0];
 }
 
-// bb[0..2] lower corner, bb[3..5] upper corner, bb[6] the largest side, bb[7] the scale of the cells of the curve
-__global__ void k_bbox_final(int nb, const double *part, double *bb)
+// bb[0..2] lower corner, bb[3..5] upper corner, bb[6] the largest side, bb[7] the scale of the cells of the curve, bb[8..10] how far the first cell begins before the lower corner.
+// move (ngravdevtree=1: the nodes of the tree of the gravity are cells of the curve): the grid of the cells is another one at each step, moved by up to a side of the box along each axis and with
+// cells up to twice as large.  The error of the force of a tree depends on where its cells are.  With cells that stand still it has the same sign step after step, and the angular momentum of two
+// stars that fall on each other drifts; with cells that move, the errors of the steps cancel.  The numbers come from the bits of the box, so they depend on the positions only: the same in a run
+// that goes on and in one started from its file.
+__global__ void k_bbox_final(int nb, const double *part, double *bb, const bool move)
 {
   __shared__ double s[6][256];
   const int t = threadIdx.x;
@@ -285,6 +301,24 @@ __global__ void k_bbox_final(int nb, const double *part, double *bb)
     e = (bb[4] - bb[1]) > e ? (bb[4] - bb[1]) : e;
     e = (bb[5] - bb[2]) > e ? (bb[5] - bb[2]) : e;
     bb[6] = e;
+    bb[8] = bb[9] = bb[10] = 0.0;
+    if (move)
+    {
+      unsigned long long h = 0x9e3779b97f4a7c15ULL;
+      for (int k = 0; k < 6; k++)
+      {
+        h = (h ^ (unsigned long long)__double_as_longlong(bb[k])) * 0xff51afd7ed558ccdULL;
+        h ^= h >> 32;
+      }
+      double r[4];      // from 0 to 1
+      for (int k = 0; k < 4; k++)
+      {
+        h = h * 0x5851f42d4c957f2dULL + 0x14057b7ef767814fULL;
+        r[k] = (double)((h ^ (h >> 31)) >> 11) * (1.0 / 9007199254740992.0);
+      }
+      for (int k = 0; k < 3; k++) bb[8 + k] = e * r[k];
+      e *= 2.0 * (1.0 + r[3]);
+    }
     bb[7] = e > 0.0 ? 2097151.0 / e : 0.0;
   }
 }
@@ -331,7 +365,7 @@ __global__ void k_hilbert(int n, const double *x, const double *y, const double 
   if (i >= n) return;
   const double s = bb[7];
   unsigned c[3];
-  const double p[3] = {x[i] - bb[0], y[i] - bb[1], z[i] - bb[2]};
+  const double p[3] = {(x[i] - bb[0]) + bb[8], (y[i] - bb[1]) + bb[9], (z[i] - bb[2]) + bb[10]};
   for (int k = 0; k < 3; k++)
   {
     double v = p[k] * s;
@@ -1818,6 +1852,12 @@ struct Dev
 
 std::vector<Dev> g_dev;
 bool g_ready = false;
+bool g_move = false;      // the grid of the curve is another one at each step (k_bbox_final)
+// ngravrebuild>1 with the tree of the gravity made on the device (gpu_sph_order_): the order of the particles along the curve, which is the structure of that tree too, is made in some of the steps and
+// held in the others.  Only the order is that of an earlier step: the boxes and the nodes are made of the positions of now, so nothing is less accurate, but the particles of a leaf get a little farther
+// apart.  step, next: what the CPU said of this step (-1: the calls are not those of a step) and of the one after it, which the device begins by itself: 0 the order is made, 1 it may be held.  n: of how
+// many particles is the order that can be held (0: there is none; the calls outside the steps leave none); id: its number; last: the last build held it; made, held: how many steps did it
+struct Order { int step, next, n; long long id; bool last; long long made, held; } g_order = {-1, 0, 0, 0, false, 0, 0};
 
 // what the last call of the smoothing-length kernel left on the devices (the forces can use it if it is for the same particles): valid after a call
 // that made every particle on the GPU
@@ -1848,6 +1888,7 @@ template <class T> void dfree(T *&p) { if (p) { cudaFree(p); p = 0; } }
 
 void freedev(Dev &d)
 {
+  g_order.n = 0;
   cudaSetDevice(d.id);
   dfree(d.x); dfree(d.y); dfree(d.z); dfree(d.am); dfree(d.u); dfree(d.hp); dfree(d.divv); dfree(d.bbpart); dfree(d.bb);
   dfree(d.keya); dfree(d.keyb); dfree(d.ida); dfree(d.idb); dfree(d.rec); dfree(d.frec); dfree(d.box);
@@ -1877,7 +1918,7 @@ void copy_in(void *to, const void *from, size_t bytes)
 // the particles of a chunk (SPHGPU_CHUNK in the environment changes it)
 int chunk_size()
 {
-  static const int c = getenv("SPHGPU_CHUNK") ? std::max(1024, atoi(getenv("SPHGPU_CHUNK"))) : 131072;
+  static const int c = getenv("SPHGPU_CHUNK") ? std::max(1024, atoi(getenv("SPHGPU_CHUNK"))) : 262144;
   return c;
 }
 
@@ -1898,7 +1939,7 @@ void reserve(Dev &d, int n, int nown, int ch)
     CK(cudaSetDevice(d.id));
     dmalloc(d.x, ncap); dmalloc(d.y, ncap); dmalloc(d.z, ncap); dmalloc(d.am, ncap); dmalloc(d.u, ncap);
     dmalloc(d.hp, ocap); dmalloc(d.divv, ocap);
-    dmalloc(d.bbpart, 6 * 256); dmalloc(d.bb, 8);
+    dmalloc(d.bbpart, 6 * 256); dmalloc(d.bb, 11);
     dmalloc(d.keya, ncap); dmalloc(d.keyb, ncap); dmalloc(d.ida, ncap); dmalloc(d.idb, ncap);
     dmalloc(d.rec, ncap); dmalloc(d.frec, ncap);
     // the boxes: the levels sum to less than n/LEAF*(1+1/BR+...) + a few nodes per level
@@ -2026,15 +2067,20 @@ int many_room(int cn)
   return cn * r;
 }
 
+// The number of the data that the tree of the gravity is made from (the particles on the device in the order of the curve, and their records): another one whenever something writes them
+long long g_tid = 0;
+
 // Copies the particles to the device and builds the tree of boxes there, up to the places of the rank's particles in the
 // order of the curve (d.tgt, d.cnt[0]): asynchronous.  hp: the smoothing lengths of the rank's particles (nown of them).
+// hold: as Order::step
 void upload_and_build(Dev &d, int n, int nlow, int nup, const double *x, const double *y, const double *z, const double *am,
-                      const double *u, const double *hp, const double *divv, bool resident = false)
+                      const double *u, const double *hp, const double *divv, int hold, bool resident = false)
 {
   CK(cudaSetDevice(d.id));
   const int nown = nup - nlow;
   const bool mk = (&d == &g_dev[0]);
   if (mk) mark("start", d.st);
+  g_tid++;
   CK(cudaMemsetAsync(d.cnt, 0, 4 * sizeof(int), d.st));
   if (!resident)
   {
@@ -2057,12 +2103,20 @@ void upload_and_build(Dev &d, int n, int nlow, int nup, const double *x, const d
   // the box of the particles and the curve
   const int nbb = std::min(256, nblocks(n, 256));
   k_bbox<<<nbb, 256, 0, d.st>>>(n, d.x, d.y, d.z, d.bbpart);
-  k_bbox_final<<<1, 256, 0, d.st>>>(nbb, d.bbpart, d.bb);
+  k_bbox_final<<<1, 256, 0, d.st>>>(nbb, d.bbpart, d.bb, g_move && g_dev.size() == 1);
   if (mk) mark("bbox", d.st);
-  k_hilbert<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.x, d.y, d.z, d.bb, d.keya, d.ida);
-  if (mk) mark("curve", d.st);
   size_t bytes = d.tmpbytes;
-  CK(cub::DeviceRadixSort::SortPairs(d.tmp, bytes, d.keya, d.keyb, d.ida, d.idb, n, 0, 63, d.st));
+  const bool one = g_dev.size() == 1;
+  g_order.last = hold > 0 && one && g_order.n == n;
+  if (!g_order.last)
+  {
+    g_order.n = 0;
+    g_order.id++;
+    k_hilbert<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.x, d.y, d.z, d.bb, d.keya, d.ida);
+    if (mk) mark("curve", d.st);
+    CK(cub::DeviceRadixSort::SortPairs(d.tmp, bytes, d.keya, d.keyb, d.ida, d.idb, n, 0, 63, d.st));
+  }
+  g_order.n = hold >= 0 && one ? n : 0;
   if (mk) mark("sort", d.st);
   CK(cudaStreamWaitEvent(d.st, d.evH, 0));
   k_gather<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.idb, d.x, d.y, d.z, d.am, d.u, d.bb, d.rec, d.frec);
@@ -2232,6 +2286,7 @@ inline void verlet_view(View &V, const Dev &d, int vmode, double skin)
 // the kernels of the smoothing lengths of the devices (ev: with SPHGPU_PROF=2 the events between them, on the first device)
 void launch_all(int ndev, int n, int nlow, int nup, const Phys &ph, int vmode, double skin, int nown, int ch, std::vector<cudaEvent_t> *ev)
 {
+  g_tid++;
   for (int k = 0; k < ndev; k++)
   {
     Dev &d = g_dev[k];
@@ -3595,6 +3650,21 @@ __global__ void k_tree_fill(int n, const int *gind, const D4 *pos, const int *in
   pb[i] = make_float4((float)(dx - (double)hx), (float)(dy - (double)hy), (float)(dz - (double)hz), (float)(2.0 * out[inv[p]].hp));
 }
 
+// The same for the tree that the device makes itself (gpu_tree_make_ in grav_tree_gpu.cu), whose order is that of the curve: the positions are from the lower corner of the box of the particles, 2h is
+// negative for a point particle, and gind says which particle (from 1) is at each place.  hp: the smoothing lengths in the order of the particles (0: those of the records)
+__global__ void k_tree_curve(int n, const int *perm, const D4 *rec, const float4 *frec, const SphOut *out, const double *hp, const double *bb, float4 *pa, float4 *pb, int *gind)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int p = perm[i];
+  const D4 q = rec[i];
+  const double dx = q.x - bb[0], dy = q.y - bb[1], dz = q.z - bb[2];
+  const float hx = (float)dx, hy = (float)dy, hz = (float)dz, h2 = (float)(2.0 * (hp ? hp[p] : out[i].hp));
+  pa[i] = make_float4(hx, hy, hz, (float)q.w);
+  pb[i] = make_float4((float)(dx - (double)hx), (float)(dy - (double)hy), (float)(dz - (double)hz), (__float_as_int(frec[i].w) & 1) ? h2 : -h2);
+  gind[i] = p + 1;
+}
+
 __global__ void k_fcontig(int nt, int p0, int *tp, int *tiw)
 {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4066,7 +4136,7 @@ struct IntState
   bool adopt = false;                  // gpu_sph_int_check_ found it good: gpu_sph_rhoh_ collects it
   bool fe_pack = false, fe_ready = false;
   // what the call made in advance assumed (the call that adopts it must have the same)
-  int n = 0, nlow = 0, nup = 0, skiplist = 0, nnopt = 0, nselfg = 0, ch = 0, vmode = 0;
+  int n = 0, nlow = 0, nup = 0, skiplist = 0, nnopt = 0, nselfg = 0, ch = 0, vmode = 0, hold = 0;
   double dt = 0, skin = 0, hfloor = 0;
   VerletSnap snap;
   size_t cap = 0;
@@ -4080,7 +4150,7 @@ struct IntState
   size_t ginvcap = 0;
   int *ginvh = 0;                      // pinned: the CPU's gind on its way to the device (a copy from pageable memory makes the stream wait, see Stager)
   cudaStream_t sx = 0;
-  cudaEvent_t evK = 0, evX = 0, evGi = 0;
+  cudaEvent_t evK = 0, evX = 0, evGi = 0, evB = 0;      // (evB: the particles of the next step are sorted, see gpu_sph_state_)
   long n_go = 0, n_adopt = 0, n_hash = 0, n_params = 0, n_other = 0, n_ref[10] = {0};
   int nbad = 0;                        // calls in a row that the check dropped (the integration is turned off for the run after 8: the CPU's data is not what the device goes on from)
   // dt from the device (the candidates): the call is made in the middle of the step, from the accelerations and gravity as soon as they are done, with the exact dt that the CPU makes of the
@@ -4147,6 +4217,7 @@ void int_env()
 void ahead_drop();
 void int_discard()
 {
+  gpu_tree_forget_();
   if (!g_it.pending) return;
   ahead_drop();
   g_it.pending = false;
@@ -4523,6 +4594,7 @@ void int_reserve(size_t n)
   if (!g_it.hhash) CK(cudaMallocHost((void **)&g_it.hhash, sizeof(unsigned long long)));
   if (!g_it.sx) CK(cudaStreamCreateWithFlags(&g_it.sx, cudaStreamNonBlocking));
   if (!g_it.evK) CK(cudaEventCreateWithFlags(&g_it.evK, cudaEventDisableTiming));
+  if (!g_it.evB) CK(cudaEventCreateWithFlags(&g_it.evB, cudaEventDisableTiming));
   if (!g_it.evX) CK(cudaEventCreateWithFlags(&g_it.evX, cudaEventDisableTiming));
   if (!g_it.evF) CK(cudaEventCreateWithFlags(&g_it.evF, cudaEventDisableTiming));
   if (!g_it.evC) CK(cudaEventCreateWithFlags(&g_it.evC, cudaEventDisableTiming));
@@ -4589,6 +4661,7 @@ int int_prepare(bool early)
   else if (nlow != 0 || nup != n) why = 6;
   else if (fe_check()) why = 7;
   void *gev = 0;
+  const int *tgind = 0;      // the order of the particles in the tree, if the device made it
   g_it.gout = 0;
   if (!why && A.ngrav == 2)
   {
@@ -4600,7 +4673,8 @@ int int_prepare(bool early)
   {
     void *go = 0;
     int nn = n, e = early ? 1 : 0;
-    if (!gpu_tree_dev_(&go, &nn, &e, &gev) || !g_it.ginv_valid || g_it.ginv_n != n) why = 5;
+    tgind = (const int *)gpu_tree_gind_();
+    if (!gpu_tree_dev_(&go, &nn, &e, &gev) || (!tgind && (!g_it.ginv_valid || g_it.ginv_n != n))) why = 5;
     g_it.gout = (const double *)go;
   }
   if (why) return why;
@@ -4671,10 +4745,13 @@ int int_prepare(bool early)
   {
     // the order of the particles of this step's tree, copied from the CPU's array (the CPU is idle here when this is made from the forces); the second pass of the visit is waited for
     // (only the sum of the accelerations needs the gravity: what is before runs while the visit ends)
-    CK(cudaEventSynchronize(g_it.evGi));       // (the buffer may still be on its way from the last call)
-    memcpy(g_it.ginvh, g_it.gind, (size_t)n * 4);
-    CK(cudaMemcpyAsync(g_it.ginv, g_it.ginvh, (size_t)n * 4, cudaMemcpyHostToDevice, st));
-    CK(cudaEventRecord(g_it.evGi, st));
+    if (!tgind)
+    {
+      CK(cudaEventSynchronize(g_it.evGi));       // (the buffer may still be on its way from the last call)
+      memcpy(g_it.ginvh, g_it.gind, (size_t)n * 4);
+      CK(cudaMemcpyAsync(g_it.ginv, g_it.ginvh, (size_t)n * 4, cudaMemcpyHostToDevice, st));
+      CK(cudaEventRecord(g_it.evGi, st));
+    }
     if (early) CK(cudaStreamWaitEvent(st, (cudaEvent_t)gev, 0));
   }
   IntK K;
@@ -4705,7 +4782,7 @@ int int_prepare(bool early)
     }
   }
   K.mvx = f.acc; K.mvy = f.acc + (size_t)n; K.mvz = f.acc + 2 * (size_t)n; K.mgx = f.acc + 3 * (size_t)n; K.mgy = f.acc + 4 * (size_t)n; K.mgz = f.acc + 5 * (size_t)n;
-  K.gout = g_it.gout; K.ginv = g_it.ginv;
+  K.gout = g_it.gout; K.ginv = tgind ? tgind : g_it.ginv;
   K.ax = g_it.dax; K.ay = g_it.day; K.az = g_it.daz;
   K.drag = g_it.drag; K.ospin = g_it.ospin; K.tdrag = g_it.tdrag;
   K.x = d.x; K.y = d.y; K.vx = f.vx; K.vy = f.vy; K.vz = f.vz;      // (read by the drag only: the values of this step, which the forces were made from)
@@ -5108,7 +5185,8 @@ void int_launch(double dt, double dthnew, const double *dtp)
   ph.dt = dt; ph.dtp = dtp; ph.hfloor = A.hfloor; ph.nnopt = (double)A.nnopt; ph.nselfg = A.nselfg;
   const int ch = std::min(chunk_size(), std::max(1, nown));
   const int nch = (nown + ch - 1) / ch;
-  upload_and_build(d, n, nlow, nup, 0, 0, 0, 0, 0, 0, 0, true);
+  upload_and_build(d, n, nlow, nup, 0, 0, 0, 0, 0, 0, 0, g_order.next, true);
+  CK(cudaEventRecord(g_it.evB, st));
   const int vmode = verlet_prep(1, n, nlow, nown, A.skin);
   g_it.vmode = vmode;
   launch_all(1, n, nlow, nup, ph, vmode, A.skin, nown, ch, 0);
@@ -5125,7 +5203,7 @@ void int_launch(double dt, double dthnew, const double *dtp)
   }
   g_it.adopt = false;
   g_it.n = n; g_it.nlow = nlow; g_it.nup = nup; g_it.dt = dt; g_it.skin = A.skin; g_it.skiplist = A.skiplist; g_it.hfloor = A.hfloor; g_it.nnopt = A.nnopt; g_it.nselfg = A.nselfg;
-  g_it.ch = ch;
+  g_it.ch = ch; g_it.hold = g_order.next;
   g_it.n_go++;
   g_it.f_ok = false;
   g_it.ginv_valid = false;
@@ -5206,6 +5284,21 @@ void int_early_launch()
   catch (const SphError &e) { g_it.moved = true; int_early_error(e); }
 }
 
+// The gravity of the next step, queued behind the smoothing lengths that the device is solving for it, if the last one was of a tree that the device made (grav_tree_gpu.cu): the CPU asks for it only
+// after it has collected this step and those smoothing lengths, and the device would wait for that.  It is made from the records of the solve; when the CPU has to solve some of the particles, or the
+// step is dropped, the number of the data is another one, and gpu_tree_make_ makes the tree again.  SPHGPU_NOGRAVAHEAD=1 turns it off (the same bits)
+void gravity_ahead()
+{
+  static const bool e = getenv("SPHGPU_NOGRAVAHEAD") == NULL;
+  if (!e || !tsrc_enabled() || !g_dir.got || !g_fa.valid || g_it.arm.ngrav != 1 || g_it.gevery != 1 || g_it.nlow != 0 || g_it.nup != g_it.n) return;
+  const int nch = (g_it.n + g_it.ch - 1) / g_it.ch;
+  for (int c = 0; c < nch; c++) CK(cudaStreamWaitEvent(0, g_dev[0].evS[c], 0));
+  tsrc_n = g_it.n;
+  tsrc_ev = 0;
+  gpu_tree_ahead_(g_tid);
+  tsrc_n = 0;
+}
+
 void int_early_go(bool wait)
 {
   IntArm &A = g_it.arm;
@@ -5255,6 +5348,7 @@ void int_early_go(bool wait)
     g_it.early_started = true;
     g_it.early_dt = dt;
     g_it.n_early++;
+    gravity_ahead();
   }
   catch (const SphError &e) { int_early_error(e); }
 }
@@ -5440,12 +5534,13 @@ extern "C"
     const bool adopt = g_it.adopt && g_it.pending;
     g_it.adopt = false;
     if (g_it.pending && !adopt) int_discard();
-    if (!adopt) ahead_drop();
+    if (!adopt) { ahead_drop(); gpu_tree_forget_(); }
     const int n = *n_, nlow = *nlow_ - 1, nup = *nup_, nown = nup - nlow;
     const size_t listcap = *listcap_;
     try
     {
       if (!g_ready) throw SphError(3, "gpu_sph_rhoh_ called before gpu_sph_setup_");
+      error_asked(-1);
       const int ndev = (int)g_dev.size();
       CK(cudaSetDevice(g_dev[0].id));
       const size_t nm = (size_t)*nmaxarr * 8;
@@ -5484,7 +5579,7 @@ extern "C"
           if (!g_dev[k].gd) throw SphError(3, "the tables of the kernel were not sent to the device");
           reserve(g_dev[k], n, nown, ch);
         }
-        for (int k = 0; k < ndev; k++) upload_and_build(g_dev[k], n, nlow, nup, x, y, z, am, u, hp + nlow, divv + nlow);
+        for (int k = 0; k < ndev; k++) upload_and_build(g_dev[k], n, nlow, nup, x, y, z, am, u, hp + nlow, divv + nlow, g_order.step);
       }
       // Verlet lists: built by this call (2), or used (1), or not at all (0); the call made in advance (adopt) did it already
       const double skin = *skin_;
@@ -5526,6 +5621,8 @@ extern "C"
         g_it.state_valid = (*ierr == 0);
         g_it.n_adopt++;
       }
+      if (g_order.step < 0) g_order.n = 0;
+      else if (*ierr == 0) (g_order.last ? g_order.held : g_order.made)++;
       if (!adopt || *ierr != 0) ahead_drop();
       if (*ierr == 0 && (nfl == 0 || keepres))
       {
@@ -5659,6 +5756,7 @@ extern "C"
       for (int k = 0; k < ndev; k++)
         if (!g_fdev[k].dw) throw SphError(3, "the tables of the forces were not sent to the device");
       if (nt <= 0) return;
+      error_asked(1);
       const double tstart = now_ms();
       const int plev = prof_level();
       const int p0 = tp[0];
@@ -5672,6 +5770,7 @@ extern "C"
       std::vector<std::vector<int> > pidx(ndev), plist(ndev);
       if (useb && g_bs.nflag > 0)
       {
+        g_tid++;      // (the records of these particles are written below)
         bool fits = true;
         for (int k = 0; k < ndev && fits; k++)
         {
@@ -6372,6 +6471,7 @@ extern "C"
     {
       fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
       *ierr = e.code;
+      g_bs.valid = false;      // (what the device holds is of this step: nothing is to be made of it in the steps that the CPUs make from here on)
       g_dir.now = false;
       direct_quiet();
       if (g_it.early_wait)
@@ -6462,7 +6562,9 @@ extern "C"
     const FDev &f = g_fdev[0];
     const double *a[11] = {d.x, d.y, d.z, f.vx, f.vy, f.vz, d.u, g_it.vxo, g_it.vyo, g_it.vzo, g_it.uo};
     cudaError_t e = cudaSetDevice(d.id);
-    if (e == cudaSuccess) e = cudaStreamWaitEvent(g_dir.st, g_it.evK, 0);
+    // When the CPU makes the tree of the gravity it waits for the positions, and they are sent at once.  When the device makes it (g_move) nobody waits for them, and they are sent after the sort of the
+    // next step: that is some thirty short kernels, each of which has to be fetched from the memory of the CPU, and behind these copies on the same link they take up to 2.3 times longer
+    if (e == cudaSuccess) e = cudaStreamWaitEvent(g_dir.st, g_move ? g_it.evB : g_it.evK, 0);
     for (int k = 0; k < 11 && e == cudaSuccess; k++)
     {
       e = cudaMemcpyAsync(g_dir.sv[k], a[k], (size_t)*n_ * 8, cudaMemcpyDeviceToHost, g_dir.st);
@@ -6525,8 +6627,13 @@ extern "C"
     for (int j = 0; j < *m; j++) list[j] = g_dir.left[j] + 1;
   }
 
-  // the steps whose results went straight to the arrays of the CPU, those among them of which the CPU made the accelerations, and those at whose end it took the state of the next step
-  void gpu_sph_direct_stats_(long long *s) { s[0] = g_dir.n_step; s[1] = g_dir.n_undo; s[2] = g_dir.n_state; }
+  // the steps whose results went straight to the arrays of the CPU, those among them of which the CPU made the accelerations, and those at whose end it took the state of the next step; the visits of
+  // the tree of the gravity that were queued before the CPU asked for them (gravity_ahead), and those that it then asked for
+  void gpu_sph_direct_stats_(long long *s)
+  {
+    s[0] = g_dir.n_step; s[1] = g_dir.n_undo; s[2] = g_dir.n_state;
+    gpu_tree_ahead_stats_(s + 3);
+  }
 
   // yes=1 if the results of the call of gpu_sph_rhoh_ that is running are in the memory of the host (asked by the construction of the tree of the gravity, which is the work of
   // that call: the CPUs leave the rest of it for later and give the device the forces first).  SPHGPU_TREESPLIT=0: never; =1: always (tests; the same bits)
@@ -6557,6 +6664,59 @@ extern "C"
       if (tsrc_ev) CK(cudaStreamWaitEvent(0, tsrc_ev, 0));
       k_tree_fill<<<nblocks(n, 256), 256>>>(n, gind, g_fdev[0].pos, g_fdev[0].inv, g_dev[0].out, org[0], org[1], org[2], pa, pb);
       CK(cudaGetLastError());
+    }
+    catch (const SphError &e)
+    {
+      fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
+      fflush(stderr);
+      exit(EXIT_FAILURE);
+    }
+  }
+
+  // ngravdevtree=1, the tree of the gravity made on the device: ok=2 if the device holds the n particles in the order of the curve, with the positions that the last smoothing lengths were solved for;
+  // 1 if it may after the call that is running; 0: no
+  void gpu_sph_tree_held_(int *n, int *ok)
+  {
+    *ok = 0;
+    if (!g_ready || g_dev.size() != 1) return;
+    *ok = tsrc_n == *n || (g_bs.valid && g_bs.n == *n && g_bs.nlow == 0 && g_bs.nown == *n) ? 2 : 1;
+  }
+
+  // The number of the data (g_tid) that the tree is made from, if its smoothing lengths are the ones of the records; 0 if they are those of the CPU
+  long long gpu_sph_tree_id_(int n) { return tsrc_n == n ? g_tid : 0; }
+
+  // The particles of that tree and their order, queued on the stream of the tree library (the default one), where their keys are and the number of the order (see Order).  hp: the smoothing lengths of the CPU, read if the records of the
+  // device may not be the final ones (when the gravity is not started from the forces: the CPU solves some of the particles)
+  void gpu_sph_tree_curve_(int n, const double *hp, float4 *pa, float4 *pb, int *gind, const unsigned long long **key, long long *order)
+  {
+    static double *th = 0;
+    static size_t thcap = 0;
+    try
+    {
+      int ok = 0;
+      gpu_sph_tree_held_(&n, &ok);
+      if (ok != 2) throw SphError(3, "the particles of the tree of the gravity are not on the device");
+      Dev &d = g_dev[0];
+      const bool own = tsrc_n == n;
+      if (own)
+      {
+        if (tsrc_ev) CK(cudaStreamWaitEvent(0, tsrc_ev, 0));
+      }
+      else
+      {
+        if ((size_t)n > thcap)
+        {
+          dfree(th);
+          thcap = 0;
+          dmalloc(th, (size_t)n + n / 8);
+          thcap = (size_t)n + n / 8;
+        }
+        CK(cudaMemcpy(th, hp, (size_t)n * 8, cudaMemcpyHostToDevice));
+      }
+      k_tree_curve<<<nblocks(n, 256), 256>>>(n, d.idb, d.rec, d.frec, d.out, own ? 0 : th, d.bb, pa, pb, gind);
+      CK(cudaGetLastError());
+      *key = d.keyb;
+      *order = g_order.id;
     }
     catch (const SphError &e)
     {
@@ -6612,6 +6772,15 @@ extern "C"
 
   // the numbers of steepfac (balAV3.f), for the forces made from now on
   void gpu_sph_steep_(double *sk, double *sc, double *sf) { g_steep[0] = *sk; g_steep[1] = *sc; g_steep[2] = *sf; }
+
+  // on=1: the tree of the gravity is made of the cells of the curve (ngravdevtree=1), and their grid moves (k_bbox_final)
+  void gpu_sph_tree_grid_(int *on) { g_move = *on != 0; }
+
+  // Whether the smoothing lengths of this step (step) and those of the next (next) make the order of the curve (0) or may hold the one of before (1); step=-1: what comes is not a step (see Order)
+  void gpu_sph_order_(int *step, int *next) { g_order.step = *step; g_order.next = *next; }
+
+  // the steps that made the order and those that held it
+  void gpu_sph_order_stats_(long long *s) { s[0] = g_order.made; s[1] = g_order.held; }
 
   // the smoothing-length solve (rho_and_h): how much longer than the tolerance the Newton step that ends it may be, and the longest step before the root is bracketed
   void gpu_sph_hnewton_(double *hnr, double *hdrift)
@@ -6729,7 +6898,7 @@ extern "C"
         hd = *g_it.hhash;
       }
       const bool same = n == g_it.n && nlow == g_it.nlow && nup == g_it.nup && memcmp(dt, &g_it.dt, 8) == 0 && memcmp(skin, &g_it.skin, 8) == 0 && *skiplist == g_it.skiplist &&
-                        memcmp(hfloor, &g_it.hfloor, 8) == 0 && *nnopt == g_it.nnopt && *nselfg == g_it.nselfg;
+                        memcmp(hfloor, &g_it.hfloor, 8) == 0 && *nnopt == g_it.nnopt && *nselfg == g_it.nselfg && std::max(g_order.step, 0) == g_it.hold;
       if (g_it.check)
       {
         CK(cudaStreamSynchronize(d.st));
