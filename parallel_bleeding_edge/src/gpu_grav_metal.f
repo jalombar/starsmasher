@@ -78,6 +78,27 @@ c     gpu_tree_available first
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
       end
 
+      subroutine gpu_tree_order_buf(n, pg)
+      integer n
+      integer*8 pg
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
+      subroutine gpu_tree_send_order(n)
+      integer n
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
+      subroutine gpu_tree_src(org)
+      real*8 org(3)
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
+      subroutine gpu_sph_tree_src(n, ok)
+      integer n, ok
+      ok=0
+      end
+
       subroutine gpu_tree_wait(ierr)
       integer ierr
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'

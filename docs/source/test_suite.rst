@@ -204,6 +204,12 @@ something changed.  These tell you whether the answer is right.
        same with 4 threads and with ``ngravoverlap`` 0 and 1, ``log0.sph`` counts the steps that
        kept the structure, a run that starts from the checkpoint of step 1000 gives the last dump
        of the run that went on (``k`` 1 and 3), ``-1`` gives the bytes of 16 and says so in ``log0.sph``, and 0 and 17 are refused.
+   * - ``gravity_device``
+     - The GPU prepares the particles for the gravity tree from what it already holds:
+       the bytes are those of ``SPHGPU_NOTREESRC = 1`` (the CPUs prepare them), with
+       several options of the gravity, in a relaxation and with particles left to the
+       CPUs; with a point particle, block steps or two GPUs the CPUs do it, and
+       ``log0.sph`` counts the steps.
    * - ``gravity_every``
      - ``ngravevery = k`` calculates the gravity at most once every ``k`` steps and
        predicts it in between: ``k = 1`` gives the bytes of the default; with a larger
