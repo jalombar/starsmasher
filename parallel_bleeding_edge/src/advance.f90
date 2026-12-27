@@ -142,6 +142,7 @@
       integer gk
       real*8 gw(14)
       logical gsend
+      integer kept
       integer(8), parameter :: gm1=-7046029254386353131_8, gm2=-4417276706812531889_8, gk1=-2960836687051489901_8
 !     for the nintvar=12 handover below
       integer mylength,irank,ierr
@@ -365,7 +366,11 @@
       gw_vkept=.true.
       call rho_and_h            ! evaluate rho and h at half-timestep
       gw_vkept=.false.
-      if(gi_sdev) call gpu_sph_state_wait(2)
+!     (the state of this step, if the device made it, is in the arrays from here on, or stays on the device: gpu_sph_keep_now, see gs_hp0 in gpusph.f90)
+      if(gi_sdev) then
+         call gpu_sph_keep_now(kept)
+         if(kept.eq.0) call gpu_sph_state_wait(2)
+      endif
       gi_sdev=.false.
       call gi_drop
       gw_tree=.false.
@@ -1024,7 +1029,10 @@
          if(.not.gw_gravl) call gravforce
       endif
 !     (with the forces on the GPU they make the pressure there, and the CPUs theirs meanwhile: see gw_pres in gpusph.f90)
-      if(.not.gw_pres) call pressure
+      if(.not.gw_pres) then
+         call gpu_sph_bring
+         call pressure
+      endif
       if(blkdist) then
 !     each listed particle's values from the rank that solved it
 !     (hp, rho, por2, Gamma_1, omega, chi, psi, hdynco, hdynlast and nn in one reduction; with neos=0 every Gamma_1 is gam

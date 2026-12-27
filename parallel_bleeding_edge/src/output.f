@@ -319,6 +319,9 @@ c     (which calls this routine itself when advance has not).  They are the same
       real*8 xi,yi,zi
       integer ipx(8)
 
+c     (the particles of now may be on the device only)
+      call gpu_sph_bring
+      eo_dev=.false.
       xmin=0.d0
       ymin=0.d0
       zmin=0.d0
@@ -684,7 +687,7 @@ c     particle to reach a minimum or maximum, as the plain loop gave)
      $     ymax,zmax,xmin,ymin,zmin,pressi
       integer ihpmin,ihpmax,iumin,iumax,irhomin,irhomax,
      $     ipmin,ipmax
-      logical printingenergytofile,logit,firstenout
+      logical printingenergytofile,logit,firstenout,fromdev
       save firstenout
       data firstenout/.true./
       real*8 etotlast
@@ -722,6 +725,8 @@ c     momentum, the extremes of the neighbour numbers, density, u, h and pressur
 c     were made by enout_early, which advance can call while the GPUs are busy with the pair sums (see gpusph.f90); here if not
       if(.not.eo_ready) call enout_early
       eo_ready=.false.
+      fromdev=eo_dev
+      eo_dev=.false.
       xmin=eo_xmin
       ymin=eo_ymin
       zmin=eo_zmin
@@ -777,7 +782,15 @@ c     log stays at one per dtmaxblk, plus the first call, at the start.
 !     $        '               ',g10.3,'< z <',g10.3)
 
          epot=0.d0
-         if(ngr.ne.0)then
+         if(fromdev) then
+c     (made by the device with the others, see gi_enout in gpusph.f90: there are neither point masses nor NaNs)
+            epot=eo_epot
+            if (epot.eq.0) then
+               write(69,*) 'Problem calculating gravity: epot=0'
+               stop
+            endif
+            epot=0.5d0*epot
+         else if(ngr.ne.0)then
 c     (the potential may be on its way from the GPU)
             call gpu_sph_direct_wait(2)
 c     do loop to get total gravitational potential energy:

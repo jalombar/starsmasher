@@ -163,6 +163,9 @@
 !     density, pressure, u and h on this rank: when enout writes them x, y and z may be those of the next step (gi_state in gpusph.f90)
       integer, save :: eo_npoint=0
       real*8, save :: eo_px(3,8)=0.d0
+!     eo_dev: the sums were made by the device (gi_enout in gpusph.f90), which has made the one of the potential too: eo_epot, the sum of m times the potential
+      logical, save :: eo_dev=.false.
+      real*8, save :: eo_epot=0.d0
       end module enout_early_mod
 
 

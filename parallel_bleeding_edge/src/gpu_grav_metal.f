@@ -273,6 +273,54 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       s(1:5)=0
       end
 
+      subroutine gpu_sph_int_gok(nev)
+      integer nev
+      end
+
+      subroutine gpu_sph_int_gmade(yes)
+      integer yes
+      yes=0
+      end
+
+      subroutine gpu_sph_int_gerr(e2,g2)
+      real*8 e2,g2
+      e2=0.d0
+      g2=0.d0
+      end
+
+      subroutine gpu_sph_int_gget(n,ld,nev,g)
+      integer n,ld,nev
+      real*8 g(*)
+      end
+
+      subroutine gpu_sph_keep(yes)
+      integer yes
+      end
+
+      subroutine gpu_sph_keep_now(yes)
+      integer yes
+      yes=0
+      end
+
+      subroutine gpu_sph_bring
+      end
+
+      subroutine gpu_sph_keep_stats(s)
+      integer*8 s(*)
+      s(1:2)=0
+      end
+
+      subroutine gpu_sph_enout_on(yes)
+      integer yes
+      yes=0
+      end
+
+      subroutine gpu_sph_enout(v,ok)
+      real*8 v(*)
+      integer ok
+      ok=0
+      end
+
       subroutine gpu_tree_bring
       end
 

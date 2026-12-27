@@ -158,7 +158,7 @@ something changed.  These tell you whether the answer is right.
        spheres reach a good part of it, and three regions drawn together) run a few tens of steps with ``ngpusph`` 1, 3 and 7, with block steps, with two devices
        (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
        particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.  In single precision (``ngpusphprec = 2``) the room for the lists grows when they do not
-       fit: the dumps are the same bytes with a small room at the start, and for a star with 140 neighbours for each particle also with one thread and
+       fit: the dumps are the same bytes with a small room at the start, and for a star with 140 neighbours for each particle also with one thread, with ``SPHGPU_NOKEEP = 1`` and
        when a solve in the middle of the run finds no room (``SPHGPU_NOROOM``).
    * - ``gpu_direct``
      - With one device the results go straight to the arrays of the CPU: an unrelaxed polytrope gives the bytes of ``SPHGPU_NODIRECT = 1`` with 1 and 4 threads, with
@@ -171,14 +171,21 @@ something changed.  These tell you whether the answer is right.
    * - ``gpu_devtree``
      - ``ngravdevtree = 1``, the tree of the gravity made by the GPU: its accelerations have an error less than twice the one of the tree of the CPUs, against the direct
        sum, with ``ngravorder`` 3 and 4; an unrelaxed polytrope gives the same bytes with 1 and 4 threads, whatever goes back to the CPUs (``SPHGPU_GRAVFIRST``,
-       ``_NODIRECT``, ``_NOSTATE``, ``_NOINT``, ``_NOAHEAD``, ``_NOGRAVAHEAD``, ``_DTWRONG``), with room for too few nodes (``STARSMASHER_TREE_NODES``) or for no
+       ``_NODIRECT``, ``_NOSTATE``, ``_NOINT``, ``_NOAHEAD``, ``_NOGRAVAHEAD``, ``_NOKEEP``, ``_NOSTART``, ``_DTWRONG``), with room for too few nodes (``STARSMASHER_TREE_NODES``) or for no
        heavy leaves (``STARSMASHER_TREE_POOL``), in a relaxation and with a point particle; with room for few entries in the stack of the visits (``STARSMASHER_TREE_STACK``)
        it gives those of the longer stack.  With ``ngravrebuild`` 4 and 16 the order of the particles is held between two steps
        that make it: other bytes, the same for all those paths, and the same energy; ``-1`` is 16.  A run started from the checkpoint gives the last dump of the
        one that went on, with ``ngravrebuild`` 1 and 3.  Where the CPUs make the tree the bytes are those of ``ngravdevtree = 0``, and a line of the log says it.
+   * - ``gpu_keep``
+     - The particles stay on the GPU from one step to the next (``ngpusphprec`` 1 or 2 with ``ngravdevtree = 1``): the dumps and the checkpoint are the bytes of ``SPHGPU_NOKEEP = 1``,
+       and the numbers of the energy file the same but for the last digit of a sum; so again with NaN in the arrays that the CPU is not to read
+       (``SPHGPU_KEEPCHECK = 1``) and with the sums made by the CPU too (2).  With a dump every 7 steps, across a checkpoint, in a relaxation, with particles left to
+       the CPU, also when a solve is made again because its lists found no room, with a wrong dt now and then, with a tree made again, and with the gravity found every few steps
+       (``ngravevery``).
    * - ``gpu_error``
      - An error of the GPU in the middle of a run (``SPHGPU_ERROR``, in the forces or in the smoothing lengths): the CPUs go on with the SPH, ``log0.sph`` says so, and the
-       steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU, and in single precision, with ``ngravevery`` and with a room for the lists that had to grow.
+       steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU, and in single precision with
+       the particles that stay on the GPU, with ``ngravevery`` and with a room for the lists that had to grow.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make

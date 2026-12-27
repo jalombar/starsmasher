@@ -309,6 +309,18 @@ densities, the pressures, ``div v``, ``du/dt``, the accelerations and the potent
 When the device has gone on by itself with the right dt it has also made the corrector of the step and the predictor of the next one, which the CPU would make again.  If nothing reads the particles between the two (no output,
 no checkpoint, no point particle), the CPU makes neither and takes the particles from the device.  ``SPHGPU_NOSTATE=1`` turns it off.  ``log0.sph`` counts the steps at the end of the run.  No bit changes.
 
+The step that stays on the device (one device)
+----------------------------------------------
+
+With the forces in single precision (``ngpusphprec`` 1 or 2, below) and the tree of the gravity made by the device (``ngravdevtree = 1``, see :doc:`gravity`) nothing on the CPU reads the particles in most steps.  They then stay on the
+device from one step to the next.  The CPU gets from it the numbers that it writes in the log and in the energy file (the sums, the smallest and the largest values and the particles that have them) and the limits of the step dt;
+it receives the particles when they are wanted: for a snapshot, a checkpoint, the end of the run, a particle that the CPU has to solve, or a step that is not the one the device went on with.  The number of threads
+hardly matters any more, and most of them sleep.
+
+It needs one rank, one device, shared steps, ``nrelax`` 0 or 1, ``neos = 1``, ``nintvar = 2`` and no point particles.  The dumps and the checkpoints have the same bytes as without it (``SPHGPU_NOKEEP=1``); in the energy file the last digit
+of a sum can be another one, because the CPU adds the particles in another order.  ``SPHGPU_KEEPCHECK=1`` (a test) fills with NaN the arrays that the CPU is not to read, and with 2 the CPU makes the same sums and stops at a
+difference.
+
 Single precision (``ngpusphprec = 1`` and ``2``)
 ------------------------------------------------
 
@@ -333,7 +345,7 @@ organized in another way as well:
 What ``ngpusphprec = 2`` changes in one evaluation, against double precision on the same particles (the collision of two Suns near the pericentre and later, stars of 499860 and 1999440 particles): the smoothing lengths by
 4e-6 at most, the densities by 1.2e-5 at most (2e-7 in the mean), the acceleration that the gas gives a particle by 1e-6 in the median and 4e-6 for 99 particles in a hundred, with 1.5e-4 for the worst particle of all.
 
-The tolerances of the tests are those of ``gpu_mixed``, ``gpu_many`` and ``gpu_devtree`` (see :doc:`../test_suite`).
+The tolerances of the tests are those of ``gpu_mixed``, ``gpu_devtree`` and ``gpu_keep`` (see :doc:`../test_suite`).
 
 The correction of the forces for the smoothing length needs neighbours between 1.5 and 2 smoothing lengths.  A particle can have none, or one at the very edge: it then has no correction in single precision, as it has none in double precision when
 there is no such neighbour.  This is frequent with ``nnopt`` of 15 or less.  With the default ``nnopt`` it is rare: it happened to a particle 6 times in the 21,626 steps of a collision of 1.4 million particles, and never in two others.
@@ -360,12 +372,10 @@ Checking and measuring
   of K GPUs.
 * ``SPHGPU_FLAGMOD=K`` (a test of the code, not for a run): every Kth particle is left to the CPU as if it had too many candidates, to
   check that the particles solved by the CPU and by the GPU in the same step give the same bits as the CPU alone.
-* Switches that send a part of the work back to the way it was done before, to look for the cause of a difference.  With each of them the bits must stay the same:
-  ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs),
-  ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE`` (the sections above),
-  ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance),
-  ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
-  ``SPHGPU_NOOWNEARLY`` (``div v`` and ``curl v`` made after the smoothing lengths and not with them),
+* Switches that send a part of the work back to the way it was done before, to look for the cause of a difference.  With each of them the bits must stay the same (the energy file apart, for the
+  step that stays on the device): ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs), ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE``, ``SPHGPU_NOKEEP`` (the sections above),
+  ``SPHGPU_NORATE`` (the gravity predicted by the CPUs with ``ngravevery``), ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance), ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
+  ``SPHGPU_NOOWNEARLY`` (``div v`` and ``curl v`` made after the smoothing lengths and not with them), ``SPHGPU_NOSTART`` and ``SPHGPU_NOENDONE`` (more kernels at the start and at the end of a step in place of one),
   each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates (with ``ngpusphprec = 2`` it is the room for each particle at the start of the run, which then
   grows), ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
 * ``SPHGPU_ERROR=K`` (a test of the code, not for a run): the K-th call of the forces ends with an error, like the one of a device without memory (``-K``: the K-th call of the smoothing lengths).  The CPUs make the

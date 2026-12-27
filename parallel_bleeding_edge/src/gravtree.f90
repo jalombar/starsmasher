@@ -230,6 +230,8 @@ module gravtree
      end subroutine gpu_tree_wait
      subroutine gpu_tree_bring() bind(C, name='gpu_tree_bring_')
      end subroutine gpu_tree_bring
+     subroutine gpu_sph_bring() bind(C, name='gpu_sph_bring_')
+     end subroutine gpu_sph_bring
      subroutine gpu_sph_direct_now(yes) bind(C, name='gpu_sph_direct_now_')
        import :: c_int
        integer(c_int), intent(out) :: yes
@@ -588,6 +590,8 @@ contains
        call gpu_sph_tree_src(int(n, c_int), ok)
        st_dev = ok > 0
     end if
+    ! (the cpus read the positions from here on)
+    call gpu_sph_bring
     if (st_dev) then
        am_p => am
        u_p => u
@@ -692,6 +696,7 @@ contains
        return
     end if
     dt_pts = .false.
+    call gpu_sph_bring
     if (st_half .and. st_half_n == n) then
        if (st_part) then
           am_p => am
