@@ -944,18 +944,19 @@ def t_gpu_many(ctx):
     Two snapshots with many such particles are made from a polytrope: some particles far from the star, whose spheres reach a good part of it, and three regions drawn together.  From each of them a
     few tens of steps are made with the smoothing lengths on the GPU (ngpusph=1), with the forces too (3), with the Verlet lists (7, two margins), with block steps and with two devices (SPHGPU_NDEV), and again with
     SPHGPU_NOMANY=1, which leaves those particles to the CPUs: the energies and the dumps must have the same bytes.  So must they with ngpusph=7 when only some of the lists find room, or none
-    (SPHGPU_MANYROOM), with the pair kernels of the other kind of GPU (SPHGPU_FASTDP), with the forces not queued in advance (SPHGPU_NOAHEAD) and with single precision for the pairs against itself.
+    (SPHGPU_MANYROOM), when the candidates with the usual margin of the search are too many (SPHGPU_MANYCAP), with the pair kernels of the other kind of GPU (SPHGPU_FASTDP), with the forces not
+    queued in advance (SPHGPU_NOAHEAD) and with single precision for the pairs against itself.
     Which lists find no room can change from run to run: with one search of the tree for each particle (hgroup=0) and little room the bytes must be the same too.
     log0.sph counts the particles: with SPHGPU_NOMANY=1 all are left to the CPUs, without it none, or only those with more than 2048 candidates (4096 in single precision).  With block steps the CPUs find the
     neighbours of all the particles, and only the sums of the forces with many terms are at stake.  With the sums in single precision (ngpusphprec=2) the CPUs, which work in double precision, do not give the same
-    bits: the run that leaves particles to them (SPHGPU_NOMANY=1) must make the same steps with the same energies to 2e-6.  So lists that find no room are not left to them there: the room grows and the call is
+    bits: the run that leaves particles to them (SPHGPU_NOMANY=1) must make the same steps with the same energies to 2e-6, and so must the one with the small margin (SPHGPU_MANYCAP).  So lists that find no room are not left to them there: the room grows and the call is
     made again.  The dumps must have the same bytes when the room is small at the start (SPHGPU_MANYROOM), and a star with 140 neighbours for each particle, more than there is room for, must give the same bytes in every
     run: also with one thread, with the particles copied to the CPUs at every step (SPHGPU_NOKEEP) and when a solve in the middle of the run finds no room (SPHGPU_NOROOM).
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf='0.1d0', dtout='0.05d0')
-    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'SPHGPU_NOROOM', 'SPHGPU_NOKEEP')
+    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_MANYCAP', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'SPHGPU_NOROOM', 'SPHGPU_NOKEEP')
     saved = {k: os.environ.get(k) for k in names_env}
     def go(tag, start=None, env={}, threads=None, **kw):
         for k in names_env:
@@ -972,7 +973,7 @@ def t_gpu_many(ctx):
         return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else None, (p.stdout + p.stderr).count('the neighbour lists did not fit')
     out = []
     try:
-        first = go('start')[1][0][1]
+        first, margin = go('start')[1][0][1], False
         for name, start in (('far', moved(first, far_points)), ('clumps', moved(first, clumped))):
             for mode, kw, env in (('1', dict(ngpusph=1), {}), ('3', dict(ngpusph=3), {}), ('7', dict(ngpusph=7), {}), ('7v', dict(ngpusph=7, ngpusphskin='0.05d0'), {}), ('block', dict(ngpusph=3, nblock=1), {}),
                                   ('ndev2', dict(ngpusph=7), {'SPHGPU_NDEV': '2'}), ('prec', dict(ngpusph=7, ngpusphprec=1), {}),
@@ -980,7 +981,7 @@ def t_gpu_many(ctx):
                 a = go('%s_%s_off' % (name, mode), start, dict(env, SPHGPU_NOMANY='1'), **kw)
                 if len(a[0]) < (2 if mode == 'block' else 8):      # (with block steps a row is a whole cycle of them)
                     raise Fail('%s, %s: only %d rows of energies' % (name, mode, len(a[0])))
-                more = (('some', {'SPHGPU_MANYROOM': '40'}), ('none', {'SPHGPU_MANYROOM': '0'}), ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}),
+                more = (('some', {'SPHGPU_MANYROOM': '40'}), ('none', {'SPHGPU_MANYROOM': '0'}), ('margin', {'SPHGPU_MANYCAP': '130'}), ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}),
                         ('dp1some', {'SPHGPU_FASTDP': '1', 'SPHGPU_MANYROOM': '40'}), ('noahead', {'SPHGPU_NOAHEAD': '1'})) if mode == '7' else ()
                 if a[2] is None or a[2][0] != 0 or (a[2][1] == 0) != (mode == 'block'):      # (with block steps the CPUs make the lists of all the particles)
                     raise Fail('%s, %s: SPHGPU_NOMANY=1 did not leave the particles to the CPUs (%s)' % (name, mode, a[2]))
@@ -998,11 +999,19 @@ def t_gpu_many(ctx):
             if abs(len(a[0]) - len(b[0])) > 1 or off > 2e-6 or b[2] is None or b[2][1] == 0:
                 raise Fail('%s, single precision, SPHGPU_NOMANY=1: %d rows instead of %d, the energies differ by %.1e, %s particles with many candidates and left to the CPUs' % (name, len(b[0]), len(a[0]), off, b[2]))
             out.append('%s in single precision: the same steps with %d particles left, energies within %.1e' % (name, b[2][1], off))
+            b = go('%s_single_margin' % name, start, {'SPHGPU_MANYCAP': '130'}, **single)
+            off = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(a[0][0][4])
+            if abs(len(a[0]) - len(b[0])) > 1 or off > 2e-6 or b[2] is None or b[2][0] == 0 or b[2][1] > a[2][1]:
+                raise Fail('%s, single precision, the small margin: %d rows instead of %d, the energies differ by %.1e, %s particles with many candidates and left to the CPUs (%s)'
+                           % (name, len(b[0]), len(a[0]), off, b[2], a[2]))
+            margin = margin or b[1] != a[1]      # (the threads share the candidates out in another way: the last bits of some sums are others)
             for room in ('40', '1'):
                 b = go('%s_single_%s' % (name, room), start, {'SPHGPU_MANYROOM': room}, **single)
                 if b[3] == 0 or a[1] != b[1] or a[2] != b[2]:
                     raise Fail('%s, single precision, room for %s neighbours at the start: it grew %d times, the dumps are %s, %s particles with many candidates and left to the CPUs (%s)'
                                % (name, room, b[3], 'the same' if a[1] == b[1] else 'others', b[2], a[2]))
+        if not margin:
+            raise Fail('single precision: SPHGPU_MANYCAP=130 changed no bit, so the search with the small margin was not made')
         crowd = dict(ngpusph=7, ngpusphprec=2, ngravtree=2, nnopt=100, nkernel=2, n=4000, tf='0.3d0', dtout='0.05d0')
         for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1, ngravbal=1))):
             tag, a = name.replace(' ', '_'), None

@@ -37,6 +37,8 @@ the terms of the sum are made at once and added in the order of the index, so th
 
 A particle with more than 128 candidates (one heated by the shock, with a large smoothing length, beside a dense region: some tens of them in a step while two stars collide) has 32 threads for itself: they make the terms of
 its sums at once and add them in the order of the index, so the bits are those of the CPU.  There is room for 2048 candidates (4096 in single precision, see below).
+The candidates are the particles within the search radius and a margin of 4%; when they are too many for the room the search is made again with a margin of 0.2%, which leaves out the most distant ones (a particle
+thrown out beside a dense star can have 1700 neighbours and more than 4096 candidates).
 
 A particle that needs more than that is left to the CPU, which solves it with the code that always did
 it; the CPU tree is then made, for those particles only.  With one rank the CPUs make that tree while the GPU solves the other
@@ -377,6 +379,6 @@ Checking and measuring
   ``SPHGPU_NORATE`` (the gravity predicted by the CPUs with ``ngravevery``), ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance), ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
   ``SPHGPU_NOOWNEARLY`` (``div v`` and ``curl v`` made after the smoothing lengths and not with them), ``SPHGPU_NOSTART`` and ``SPHGPU_NOENDONE`` (more kernels at the start and at the end of a step in place of one),
   each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates (with ``ngpusphprec = 2`` it is the room for each particle at the start of the run, which then
-  grows), ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
+  grows), ``SPHGPU_MANYCAP=K`` makes the search with the small margin for the particles with more than K candidates, ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
 * ``SPHGPU_ERROR=K`` (a test of the code, not for a run): the K-th call of the forces ends with an error, like the one of a device without memory (``-K``: the K-th call of the smoothing lengths).  The CPUs make the
   smoothing lengths and the forces from there on, as after any error of CUDA.

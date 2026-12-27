@@ -160,7 +160,7 @@ something changed.  These tell you whether the answer is right.
    * - ``gpu_many``
      - The particles with more than 128 candidates, which 32 threads of the GPU solve together: two snapshots with many of them (particles far from a star, whose
        spheres reach a good part of it, and three regions drawn together) run a few tens of steps with ``ngpusph`` 1, 3 and 7, with block steps, with two devices
-       (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
+       (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``) and with the small margin of the search (``SPHGPU_MANYCAP``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
        particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.  In single precision (``ngpusphprec = 2``) the room for the lists grows when they do not
        fit: the dumps are the same bytes with a small room at the start, and for a star with 140 neighbours for each particle also with one thread, with ``SPHGPU_NOKEEP = 1`` and
        when a solve in the middle of the run finds no room (``SPHGPU_NOROOM``).

@@ -244,6 +244,7 @@ struct View
   // the particles with more than CAP candidates: k_solve puts their places in the chunk in manyq (0: they are left to the CPU) and k_many takes them from there; nmany[0]: how many, nmany[256]: how many
   // have been taken; lroom: the entries that the lists of the chunk have room for.  In single precision nmany[512] is not 0 if a group of k_solve_sg found no room (see more_room)
   int *manyq, *nmany;
+  int mcap;           // (a test) the most candidates that k_many takes with the usual margin of the search (see many_cand)
   int lroom;
   // ngpusphprec=2 (k_solve_sg): what the rounding of frec left out, and the mass; the tables of the kernel as cubics of r/h
   const float4 *flo, *cubg, *cubw;
@@ -2412,6 +2413,19 @@ __device__ int many_search(const View &V, ManySh<PL> &S, int lane, double xi, do
   return m;
 }
 
+// The candidates for the squared radius r2, with the margin of the other searches (Rc2: how far they reach).  A particle thrown out beside a star has the surface of its sphere in the dense gas, and the
+// margin alone may hold more particles than the sphere (more than 4096 candidates for 1300 to 1700 neighbours): if there is no room for them, a margin that only covers the steps of the solve
+constexpr double GROWM = 1.002;
+template <bool PL>
+__device__ __forceinline__ int many_cand(const View &V, ManySh<PL> &S, int lane, double xi, double yi, double zi, double r2, double &Rc2)
+{
+  Rc2 = r2 * (GROW * GROW);
+  int m = many_search(V, S, lane, xi, yi, zi, Rc2);
+  if (m >= 0 && m <= V.mcap) return m;
+  Rc2 = r2 * (GROWM * GROWM);
+  return many_search(V, S, lane, xi, yi, zi, Rc2);
+}
+
 // PL: the sum of the threads' sums, the same for all of them
 __device__ __forceinline__ double many_sum(double v)
 {
@@ -2427,8 +2441,7 @@ __device__ bool many_fun(const View &V, ManySh<PL> &S, int lane, double xi, doub
   const double h2 = h * h, r2 = 4.0 * h2;
   if (r2 > Rc2)
   {
-    Rc2 = r2 * (GROW * GROW);
-    m = many_search(V, S, lane, xi, yi, zi, Rc2);
+    m = many_cand(V, S, lane, xi, yi, zi, r2, Rc2);
     if (m < 0) return false;
   }
   const double ctoh2 = V.ctab / h2;
@@ -2498,10 +2511,9 @@ __device__ __forceinline__ void many_particle(const View &V, ManySh<PL> &S, int 
   int i;
   D4 r;
   bool gas;
-  double hin, divvi = 0.0, Rc2;
-  load_start(V, tl, i, r, gas, hin, divvi, Rc2);
-  Rc2 = Rc2 * (GROW * GROW);
-  int m = many_search(V, S, lane, r.x, r.y, r.z, Rc2);
+  double hin, divvi = 0.0, r2s, Rc2;
+  load_start(V, tl, i, r, gas, hin, divvi, r2s);
+  int m = many_cand(V, S, lane, r.x, r.y, r.z, r2s, Rc2);
   if (m < 0) return;
   double hpi = hin;
   if (gas)
@@ -2520,8 +2532,7 @@ __device__ __forceinline__ void many_particle(const View &V, ManySh<PL> &S, int 
   const double r2f = 4.0 * (hpi * hpi);
   if (r2f > Rc2)
   {
-    Rc2 = r2f * (GROW * GROW);
-    m = many_search(V, S, lane, r.x, r.y, r.z, Rc2);
+    m = many_cand(V, S, lane, r.x, r.y, r.z, r2f, Rc2);
     if (m < 0) return;
   }
   // the sums of finish_particle: rho, omega, psi, wn and 0mega, a thread for each
@@ -2991,6 +3002,12 @@ bool many_enabled()
   static const bool e = getenv("SPHGPU_NOMANY") == NULL;
   return e;
 }
+// (SPHGPU_MANYCAP=K, a test: k_many has room for K candidates in a search with the usual margin, and makes the others with the small one: see many_cand)
+int many_cap()
+{
+  static const int c = getenv("SPHGPU_MANYCAP") ? atoi(getenv("SPHGPU_MANYCAP")) : 1 << 30;
+  return c;
+}
 // the entries that the lists of a chunk of cn particles have room for: CAP for each, and most need less than half of it, so the long lists of k_many have room too.  What does not fit goes to the CPU
 // (SPHGPU_MANYROOM, a test: k_many finds this much for each particle; in single precision it is what the room begins with)
 inline int list_room(int cn) { return cn * g_lcap; }
@@ -3232,6 +3249,7 @@ void launch_chunks(Dev &d, const View &V0, int slice, int ch, std::vector<cudaEv
     V.ltot = d.ccnt + c;
     V.manyq = many_enabled() ? d.manyq + (size_t)c * ch : 0;
     V.nmany = d.ccnt + 256 + c;
+    V.mcap = many_cap();
     V.lroom = one ? V.cn : many_room(V.cn);
     if (ev)
     {
