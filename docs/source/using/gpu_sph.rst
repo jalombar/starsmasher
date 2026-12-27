@@ -343,6 +343,7 @@ organized in another way as well:
   The CPU solves a particle with more than 4096 candidates, in double precision here too: the last digits depend on which particles these are, and that depends on their positions only.
 * Each particle makes both terms of its pairs, its own and the one that the other particle has, and no list of the reactions has to be sorted.  The few pairs that only one of the two has among its neighbours (2 to 12 in a hundred)
   give their reaction to sums in fixed point, which do not depend on the order in which the terms arrive.
+* With ``ngravdevtree = 1`` a run takes about 3.3 kB of the memory of the device for each particle, 4.6 GB for 1.4 million.
 
 What ``ngpusphprec = 2`` changes in one evaluation, against double precision on the same particles (the collision of two Suns near the pericentre and later, stars of 499860 and 1999440 particles): the smoothing lengths by
 4e-6 at most, the densities by 1.2e-5 at most (2e-7 in the mean), the acceleration that the gas gives a particle by 1e-6 in the median and 4e-6 for 99 particles in a hundred, with 1.5e-4 for the worst particle of all.

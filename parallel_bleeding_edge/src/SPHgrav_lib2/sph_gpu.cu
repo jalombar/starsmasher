@@ -5496,6 +5496,7 @@ struct FDev
   size_t pcap = 0;
   const double *gz[2] = {0, 0};      // the buffers of the sums (acc, acc2) whose second half holds zeros, for so many particles (see acc_zero)
   int gzn[2] = {0, 0};
+  int nfreed = 0;                    // how often entries_free gave the arrays of the entries back
 };
 std::vector<FDev> g_fdev;
 // are the last three sums of acc zeros, for n particles? (see acc_zero)
@@ -7738,6 +7739,33 @@ void ahead_grow(Dev &d, FDev &f)
   if (c > 0) { f.ccap = 0; dfree(f.c); dmalloc(f.c, c); f.ccap = c; }
 }
 
+// The bytes of the work space of the sums of the counts
+size_t scan_room(size_t ntcap, size_t ncap)
+{
+  size_t b2 = 0, b3 = 0;
+  CK(cub::DeviceScan::ExclusiveSum(NULL, b2, (int *)0, (int *)0, (int)ntcap + 1));
+  CK(cub::DeviceScan::ExclusiveSum(NULL, b3, (int *)0, (int *)0, (int)ncap));
+  return std::max(b2, b3);
+}
+
+// The arrays of the entries, those of their coefficients and the work space of their sort are 40% of what a run with ngpusphprec=2 holds on the device (2.8 of 7.1 GB with 1.4 million particles), and
+// only its first call uses them: the CPU has found the first smoothing lengths, and there are no records of groups (see both_ok).  They are given back after it.  A call that needs them again finds
+// them too small and makes all the buffers again; the third time they stay
+void entries_free(FDev &f)
+{
+  const size_t e = 1024, c = 2 * e, b = scan_room(f.ntcap, f.ncap) + 256;
+  if (f.ecap <= e || f.nfreed >= 2) return;
+  f.nfreed++;
+  f.ecap = f.ccap = f.tmpbytes = 0;
+  dfree(f.c); dfree(f.ka); dfree(f.kb); dfree(f.va); dfree(f.vb); dfree(f.et); dfree(f.tmp);      // (cudaFree waits for the kernels that read them)
+  dmalloc(f.ka, e); dmalloc(f.kb, e); dmalloc(f.va, e); dmalloc(f.vb, e); dmalloc(f.et, e);
+  f.ecap = e;
+  dmalloc(f.c, c);
+  f.ccap = c;
+  CK(cudaMalloc(&f.tmp, b));
+  f.tmpbytes = b;
+}
+
 // The places that the pair kernel left (see FAhead): the records and the lists of the particles that the CPU solved go to the device, and the pressures of these and of those that k_eos listed;
 // then their terms and, where the keys are made apart, their keys and the sort.
 void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pidx, size_t o_plist, const std::vector<SphOut> &psrec, size_t nlist)
@@ -8563,6 +8591,8 @@ extern "C"
       // the pressure terms and the pair kernel may have been queued already, behind the smoothing lengths (FAhead): they are used if they are what this call would make
       const bool ahead = ahead_usable(P, useb && g_eos.on && ndev == 1 && prec == g_fa.V.prec && p0 == 1 && nt == n && g_fe.valid && g_fe.n == n, n, psrec[0]);
       if (!ahead) { ahead_drop(); keep_bring(); }
+      // Each particle makes both terms of its pairs (both_queue): there are no entries, and no room is made for them (see entries_free)
+      const bool noent = useb && ndev == 1 && contig && !blocks && p0 == 1 && nt == n && both_ok(prec);
       // the longest list reached (the part of list() to send), and the work of each device: whole chunks of pb_chunk places (or, with the
       // data of the smoothing-length kernel, its slice of the particles)
       // three or more devices with the data of the smoothing-length kernel: a device brings back only what it touched.  With one device that is everything, with two it is more than a
@@ -8603,7 +8633,7 @@ extern "C"
       else
       {
         long long e = 0;
-        if (!ahead)
+        if (!ahead && !noent)
         {
 #pragma omp parallel for schedule(static) reduction(+ : e)
           for (int t = 0; t < nt; t++) e += nn[p0 - 1 + t];
@@ -8705,12 +8735,9 @@ extern "C"
           dmalloc(f.nlarge, NFLARGE); dmalloc(f.longq, ntcap);
           dmalloc(f.tmask, ncap); dmalloc(f.tpos, ncap); dmalloc(f.tidx, ncap); dmalloc(f.tcnt, 4);
           dmalloc(f.tv, 6 * ncap); dmalloc(f.oc, ntcap);
-          size_t b1 = 0, b2 = 0, b3 = 0;
+          size_t b1 = 0;
           CK(cub::DeviceRadixSort::SortPairs(NULL, b1, (int *)0, (int *)0, (int *)0, (int *)0, (int)ecap, 0, 32));
-          CK(cub::DeviceScan::ExclusiveSum(NULL, b2, (int *)0, (int *)0, (int)ntcap + 1));
-          CK(cub::DeviceScan::ExclusiveSum(NULL, b3, (int *)0, (int *)0, (int)ncap));
-          b2 = std::max(b2, b3);
-          f.tmpbytes = std::max(b1, b2) + 256;
+          f.tmpbytes = std::max(b1, scan_room(ntcap, ncap)) + 256;
           CK(cudaMalloc(&f.tmp, f.tmpbytes));
           CK(cudaMallocHost((void **)&f.hacc, 6 * ncap * sizeof(double)));
           CK(cudaMallocHost((void **)&f.hout, ntcap * sizeof(FOut)));
@@ -8822,7 +8849,7 @@ extern "C"
           if (!tsrc_eva) CK(cudaEventCreateWithFlags(&tsrc_eva, cudaEventDisableTiming));
           CK(cudaEventRecord(tsrc_eva, st));
         }
-        if (useb && ndev == 1 && contig && !blocks && p0 == 1 && nt == n && both_ok(prec))
+        if (noent)
         {
           both_view(V, f, st);
           if (!psrec[k].empty()) k_rpatch<<<nblocks((int)psrec[k].size(), 128), 128, 0, st>>>(V, (int)psrec[k].size(), f.pidx);
@@ -9262,6 +9289,7 @@ extern "C"
       }
       // the sums, the results of the targets and (with the smoothing-length kernel's data) the records are on the device as the integration there needs them: one device, every
       // particle a target (see IntState)
+      if (g_prec >= 2 && ndev == 1 && !noent) entries_free(g_fdev[0]);
       int_early_go(true);
       g_it.f_ok = useb && ndev == 1 && !cmp && contig && !blocks && used[0] && nts[0] == nt && nt == n && !(g_it.arm_used && g_it.moved);
       g_it.f_n = n;
