@@ -239,6 +239,8 @@ c     mpi sync here dt should be min for all processes
       call mpi_allreduce(mydt,dt,1,mpi_double_precision,mpi_min, 
      $      mpi_comm_world,ierr)
       if(dtforce.gt.0.d0) dt=dtforce
+c     a step of zero is the end of the run: the time would stay where it is for ever.  So is one that is lost in the last digit of the time
+      if(.not.(abs(dt).gt.0.d0) .or. t+0.5d0*dt.eq.t) call zerostep
       if(nblock.eq.1) call mpi_allreduce(mpi_in_place,dtpart,ntot,
      $     mpi_double_precision,mpi_min,mpi_comm_world,ierr)
 

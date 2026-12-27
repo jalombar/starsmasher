@@ -179,6 +179,13 @@ this is the file that says what the code thought it was doing at the time.
    summed, at a full synchronization.  Nothing is written after it, so ``restartrad.sph`` and the last
    ``out*.sph`` are good to start again from, with smaller Courant numbers.
 
+   A step of zero, or one so short that the time stays the same number, stops the
+   run too, with the particles whose internal energy is negative.  A gas particle
+   gets there when it loses more heat in one step than it has.  It then has no
+   pressure, and once its neighbors have moved away no signal speed either, and
+   the time would not move any more.  Start again from an ``out*.sph`` written
+   before that, with a smaller ``cn1`` and ``cn3``.
+
 .. note::
 
    A run that stops with ``unreasonably small dt. abort run.`` has hit this from

@@ -520,7 +520,9 @@ def t_notfinite(ctx):
     """A NaN or an infinity stops the run at once, with a message and an error code, and leaves the files as they were.
 
     The next search of the neighbors used to crash or never end, after a snapshot of the bad state was written.  Here one velocity of the
-    checkpoint is a NaN (seen when the file is read), then one internal energy is 1e300 (the forces overflow in the first step).
+    checkpoint is a NaN (seen when the file is read), then one internal energy is 1e300 (the forces overflow in the first step).  Then the
+    outermost particle has a negative internal energy and flies away: the limits of the step leave nothing of it, and the run must say so.
+    So it must with a step so short that the time stays the same number.
     """
     d = ctx.dir('notfinite')
     s = dict(POLY, n=300, dtout=1, tf=1)
@@ -545,7 +547,26 @@ def t_notfinite(ctx):
         if open(os.path.join(d2, 'restartrad.sph'), 'rb').read() != bytes(bad) or glob.glob(os.path.join(d2, 'out*.sph')):
             raise Fail('%s: the run wrote files after the bad value' % tag)
         said.append('%s: %s' % (tag, m.group(1)))
-    return 'stopped (%s)' % ', '.join(said)
+    # the particle farthest from the centre has a negative internal energy and flies away: no pressure, no signal speed, a step of zero.  The run used to stand still for ever
+    bad, n, size = bytearray(good), struct.unpack_from('<i', good, 4)[0], struct.calcsize(PART_FMT) + 8
+    q = max((first + 4 + i * size for i in range(n)), key=lambda q: math.fsum(v * v for v in struct.unpack_from('<3d', good, q)))
+    x = struct.unpack_from('<3d', good, q)
+    struct.pack_into('<3d', bad, q + 48, *(5.0 * v / math.sqrt(math.fsum(w * w for w in x)) for v in x))
+    struct.pack_into('<d', bad, q + 96, -0.5)
+    d2 = ctx.dir('notfinite_zero')
+    open(os.path.join(d2, 'restartrad.sph'), 'wb').write(bad)
+    p, _ = run(ctx.exe, d2, np=ctx.np, timeout=120, **dict(s, tf=5))
+    m = re.search(r'the step is +(\S+) +at iteration.*?\((\d+) particles have a negative internal energy', p.stdout + p.stderr)
+    if p.returncode == 0 or not m or float(m.group(1)) > 0.0 or m.group(2) != '1':
+        raise Fail('a step of zero: the run ended with code %d and %s\n%s' % (p.returncode, m.group(0) if m else 'no message', (p.stdout + p.stderr)[-500:]))
+    # a step that is not zero, but is lost in the last digit of the time: the same end
+    d2 = ctx.dir('notfinite_lost')
+    open(os.path.join(d2, 'restartrad.sph'), 'wb').write(good)
+    p, _ = run(ctx.exe, d2, np=ctx.np, timeout=120, **dict(s, tf=5, dtforce='1.d-20'))
+    m = re.search(r'the step is +(\S+) +at iteration', p.stdout + p.stderr)
+    if p.returncode == 0 or not m or not 0.0 < float(m.group(1)) < 1e-19:
+        raise Fail('a step of 1e-20: the run ended with code %d and %s\n%s' % (p.returncode, m.group(0) if m else 'no message', (p.stdout + p.stderr)[-500:]))
+    return 'stopped (%s; a step of zero with a negative internal energy; a step that is lost in the time)' % ', '.join(said)
 
 
 def t_startfiles(ctx):
