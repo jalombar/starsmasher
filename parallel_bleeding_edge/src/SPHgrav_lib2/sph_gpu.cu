@@ -85,6 +85,7 @@ constexpr int VMINLIFE = 12;  // calls a set of Verlet lists has to serve (the b
 constexpr int LEAF = SPH_LEAF;   // particles of a leaf
 constexpr int BR = 4;         // nodes of a level under a node
 constexpr int RB = 4;         // entries of a list of candidates that a thread reads together (the waits for the memory overlap)
+constexpr int FB = 2;         // the same in the last sums of a particle, which read more for each entry
 constexpr int MAXLEV = 24;
 constexpr int NTHR = 128;     // threads of a block of the solve kernel
 constexpr int NBLK = 4;
@@ -187,8 +188,10 @@ struct View
   const double *hp;               // smoothing lengths of the particles of the rank (index i-nlow)
   const double *divv;             // div v of the particles of the rank (index i-nlow)
   const double *am;               // masses (index of the particle)
-  const double2 *gd;              // the kernel tables: g and dg/dh
-  const D4 *wdp;             // w, dw/dh and dphi/dh
+  // the tables of the kernel, each number with the next one less it, so that an interpolation reads one place and makes no difference (the difference is the one it would make: the same bits)
+  const D4 *gd;                   // g, its difference, dg/dh, its difference
+  const D4 *wd;                   // the same of w and dw/dh
+  const double2 *pd;              // the same of dphi/dh
   double ctab, c4, dt, dxfrac, hnr, hfloor, nnopt;   // c4 is 4*ctab
   const double *dtp;                            // if not 0, where dt is on the device (it was not known when the kernel was queued, see int_early_launch)
   int nselfg;
@@ -870,29 +873,31 @@ __device__ bool bfun(const View &V, double xi, double yi, double zi, Cand &C, do
   const double h2 = h * h;
   const double ctoh2 = V.ctab / h2;
   double wn = 0.0, om0 = 0.0;
-  for (int k = 0; k < C.m; k += RB)
+  // the candidates that count first, and then their terms: every thread of a warp makes as many turns as it has terms
+  unsigned char at[CAP];
+  int c = 0;
+  for (int k = 0; k < C.m; k++)
+    if (dlt(C.cd[k * C.st], r2) && (C.ck[k * C.st] & 1u)) at[c++] = (unsigned char)k;
+  for (int k = 0; k < c; k += RB)
   {
-    double d2[RB], fq[RB];
-    unsigned kk[RB];
+    double fq[RB];
     int it[RB];
-    double2 g0[RB], g1[RB];
-#pragma unroll
-    for (int q = 0; q < RB; q++) { const int a = min(k + q, C.m - 1) * C.st; d2[q] = C.cd[a]; kk[q] = C.ck[a]; }
+    D4 g[RB];
 #pragma unroll
     for (int q = 0; q < RB; q++)
     {
-      double xq = ctoh2 * d2[q];
+      double xq = ctoh2 * C.cd[at[min(k + q, c - 1)] * C.st];
       xq = dlt(xq, V.c4) ? xq : V.c4;
       it[q] = tab_place(xq, fq[q]);
     }
 #pragma unroll
-    for (int q = 0; q < RB; q++) { g0[q] = V.gd[it[q]]; g1[q] = V.gd[it[q] + 1]; }
+    for (int q = 0; q < RB; q++) g[q] = V.gd[it[q]];
 #pragma unroll
     for (int q = 0; q < RB; q++)
-      if (k + q < C.m && dlt(d2[q], r2) && (kk[q] & 1u))
+      if (k + q < c)
       {
-        wn = wn + (g0[q].x + fq[q] * (g1[q].x - g0[q].x));
-        om0 = om0 - (g0[q].y + fq[q] * (g1[q].y - g0[q].y));
+        wn = wn + (g[q].x + fq[q] * g[q].y);
+        om0 = om0 - (g[q].z + fq[q] * g[q].w);
       }
   }
   om0 = om0 / h;
@@ -1070,8 +1075,9 @@ __device__ __forceinline__ void finish_particle(const View &V, Cand &C, bool ok,
   }
   const double r2f = F.r2f;
   int nn = 0;
+  unsigned char at[CAP];      // the neighbours among the candidates
   for (int a = 0; a < C.m; a++)
-    if (dlt(cd[(a)], r2f)) nn++;
+    if (dlt(cd[(a)], r2f)) at[nn++] = (unsigned char)a;
   F.nn = nn;
   const double hpi = F.hfin;
   const double h2 = hpi * hpi;
@@ -1080,18 +1086,17 @@ __device__ __forceinline__ void finish_particle(const View &V, Cand &C, bool ok,
   if (!gas)
   {
     // bonetsumwithphi without the sums of the smoothing length (point particle, dynhco=0)
-    for (int a = 0; a < C.m; a++)
+    for (int k = 0; k < nn; k++)
     {
-      const double r2p = cd[(a)];
-      if (!dlt(r2p, r2f)) continue;
+      const int a = at[k];
       if (ck[(a)] & 1u)
       {
-        double xq = ctoh2 * r2p;
+        double xq = ctoh2 * cd[(a)];
         xq = dlt(xq, V.c4) ? xq : V.c4;
         double fq;
         const int it = tab_place(xq, fq);
-        const D4 w0 = V.wdp[it], w1 = V.wdp[it + 1];
-        rho = rho + V.am[ck[(a)] >> 1] * (w0.x + fq * (w1.x - w0.x));
+        const D4 w = V.wd[it];
+        rho = rho + V.am[ck[(a)] >> 1] * (w.x + fq * w.y);
       }
     }
     rho = rho / ((hpi * hpi) * hpi);
@@ -1101,49 +1106,57 @@ __device__ __forceinline__ void finish_particle(const View &V, Cand &C, bool ok,
   }
   else
   {
+    // (every neighbour is at a squared distance less than 4*h2, which is r2f)
     const double hpt = hpi - V.hfloor;
     const double h2t = hpt * hpt;
     const double ctoh2t = V.ctab / h2t;
     const bool samet = V.hfloor == 0.0;
-    const double h3 = hpi * h2, h4 = h2 * h2;
-    for (int a = 0; a < C.m; a++)
+    const double h3 = hpi * h2, h4 = h2 * h2, h2t4 = 4.0 * h2t;
+    for (int k = 0; k < nn; k += FB)
     {
-      const double r2p = cd[(a)];
-      if (!dlt(r2p, r2f)) continue;
-      const unsigned jj = ck[(a)] >> 1;
-      const bool gj = (ck[(a)] & 1u) != 0u;
-      const double amj = V.am[jj];
-      const double xqr = ctoh2 * r2p;
-      const double xq = dlt(xqr, V.c4) ? xqr : V.c4;
-      double fq;
-      const int it = tab_place(xq, fq);
-      const D4 w0 = V.wdp[it], w1 = V.wdp[it + 1];
-      if (dlt(r2p, 4.0 * h2))
+      double amj[FB], fq[FB], fqt[FB];
+      int it[FB], itt[FB];
+      bool in[FB], gj[FB], int4[FB];      // it is a neighbour (and not a repetition of the last one), gas, inside the kernel of the smoothing length without the floor
+      D4 w[FB], g[FB];
+      double2 p[FB];
+#pragma unroll
+      for (int q = 0; q < FB; q++)
       {
-        if ((V.nselfg == 1 || !gj) && true)
-          psi = psi + amj * (w0.z + fq * (w1.z - w0.z));
-      }
-      if (gj)
-      {
-        if (dlt(r2p, 4.0 * h2t))
+        const int a = at[min(k + q, nn - 1)];
+        const unsigned j = ck[(a)];
+        const double r2p = cd[(a)];
+        in[q] = k + q < nn;
+        gj[q] = (j & 1u) != 0u;
+        int4[q] = in[q] && gj[q] && dlt(r2p, h2t4);
+        amj[q] = V.am[j >> 1];
+        const double xqr = ctoh2 * r2p;
+        const double xq = dlt(xqr, V.c4) ? xqr : V.c4;
+        it[q] = tab_place(xq, fq[q]);
+        // without a floor h2t is h2, the index and the fraction of the smoothing length without the floor are the same ones, unless the
+        // table was clamped
+        itt[q] = it[q];
+        fqt[q] = fq[q];
+        if (int4[q] && !(samet && dle(xqr, V.c4)))
         {
-          // without a floor h2t is h2, the index and the fraction of the smoothing length without the floor are the same ones, unless the
-          // table was clamped
-          int itt = it;
-          double fqt = fq;
-          if (!(samet && dle(xqr, V.c4)))
-          {
-            const double xqt = ctoh2t * r2p;
-            itt = tab_place(xqt, fqt);
-          }
-          const double2 g0 = V.gd[itt], g1 = V.gd[itt + 1];
-          wn = wn + (g0.x + fqt * (g1.x - g0.x));
-          om0 = om0 - (g0.y + fqt * (g1.y - g0.y));
+          const double xqt = ctoh2t * r2p;
+          itt[q] = tab_place(xqt, fqt[q]);
         }
-        if (dlt(r2p, 4.0 * h2))
+      }
+#pragma unroll
+      for (int q = 0; q < FB; q++) { w[q] = V.wd[it[q]]; g[q] = V.gd[itt[q]]; p[q] = V.pd[it[q]]; }
+#pragma unroll
+      for (int q = 0; q < FB; q++)
+      {
+        if (in[q] && (V.nselfg == 1 || !gj[q])) psi = psi + amj[q] * (p[q].x + fq[q] * p[q].y);
+        if (int4[q])
         {
-          rho = rho + amj * (w0.x + fq * (w1.x - w0.x));
-          omg = omg + amj * (w0.y + fq * (w1.y - w0.y));
+          wn = wn + (g[q].x + fqt[q] * g[q].y);
+          om0 = om0 - (g[q].z + fqt[q] * g[q].w);
+        }
+        if (in[q] && gj[q])
+        {
+          rho = rho + amj[q] * (w[q].x + fq[q] * w[q].y);
+          omg = omg + amj[q] * (w[q].z + fq[q] * w[q].w);
         }
       }
     }
@@ -1243,9 +1256,9 @@ __device__ __forceinline__ bool coop_run(const View &V, int lane, int s, const D
         xq = dlt(xq, V.c4) ? xq : V.c4;
         double fq;
         const int it = tab_place(xq, fq);
-        const double2 g0 = V.gd[it], g1 = V.gd[it + 1];
-        a = g0.x + fq * (g1.x - g0.x);
-        b = g0.y + fq * (g1.y - g0.y);
+        const D4 g = V.gd[it];
+        a = g.x + fq * g.y;
+        b = g.z + fq * g.w;
       }
       tw[q] = a; to[q] = b;
       pm[q] = __ballot_sync(full, pass);
@@ -1421,8 +1434,8 @@ struct Dev
   cudaEvent_t evH = 0;            // the masses, u, h and div v are on the device (the second stream of the copies)
   int ncap = 0, nowncap = 0, chcap = 0;
   double *x = 0, *y = 0, *z = 0, *am = 0, *u = 0, *hp = 0, *divv = 0, *bbpart = 0, *bb = 0;
-  double2 *gd = 0;             // the tables of the kernel
-  D4 *wdp = 0;
+  D4 *gd = 0, *wd = 0;         // the tables of the kernel (see View)
+  double2 *pd = 0;
   double ctab = 0;
   int ntab = 0;
   unsigned long long *keya = 0, *keyb = 0;
@@ -1500,6 +1513,14 @@ void freedev(Dev &d)
 template <class T> void dmalloc(T *&p, size_t count)
 {
   CK(cudaMalloc((void **)&p, std::max<size_t>(count, 1) * sizeof(T)));
+}
+
+// A copy to the device from ordinary memory that is over when this returns.  (cudaMemcpy returns when the data have left the memory of the host, not when they have arrived, and it is in the default
+// stream, which the streams of this file do not wait for: a kernel queued next could still find what was in that place before)
+void copy_in(void *to, const void *from, size_t bytes)
+{
+  CK(cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice));
+  CK(cudaStreamSynchronize(0));
 }
 
 // the particles of a chunk (SPHGPU_CHUNK in the environment changes it)
@@ -1706,7 +1727,7 @@ View makeview(const Dev &d, int ndev, int idev, int n, int nlow, int nup, const 
   V.rec = d.rec; V.frec = d.frec; V.perm = d.idb; V.box = d.box;
   V.nlev = d.nlev;
   for (int l = 0; l < d.nlev; l++) { V.loff[l] = d.loff[l]; V.lcnt[l] = d.lcnt[l]; }
-  V.hp = d.hp; V.divv = d.divv; V.am = d.am; V.gd = d.gd; V.wdp = d.wdp;
+  V.hp = d.hp; V.divv = d.divv; V.am = d.am; V.gd = d.gd; V.wd = d.wd; V.pd = d.pd;
   V.ctab = d.ctab; V.c4 = 4.0 * d.ctab; V.dt = ph.dt; V.dtp = ph.dtp; V.dxfrac = ph.dt > 0.0 ? g_hdrift : 0.5; V.hnr = g_hnr; V.hfloor = ph.hfloor; V.nnopt = ph.nnopt; V.nselfg = ph.nselfg;
   V.tgt = d.tgt; V.ntgt = d.cnt; V.bb = d.bb;
   V.flagmod = getenv("SPHGPU_FLAGMOD") ? atoi(getenv("SPHGPU_FLAGMOD")) : 0;
@@ -2117,6 +2138,7 @@ constexpr int FSLICES = 4;     // the sums on the neighbours are made and brough
 #define SPH_FMINB 1
 #endif
 constexpr int FTHR = SPH_FTHR;   // threads of a block of the kernels of the forces (-DSPH_FTHR, -DSPH_FMINB: tests of the launch)
+constexpr int SB = 4;            // entries that a thread of k_fscat reads together
 
 struct FPar
 {
@@ -2168,7 +2190,7 @@ struct FView
   const int *tp, *tiw;             // the particle (from 1) and its place in the work of the rank (from 1), for all targets
   int contig, p0;                  // contig=1: the target t (from 0) is the particle p0+t (from 1), and its place in the work is t+1 (tp and tiw hold the same)
   const int *eoff;                 // where the entries of the targets of this device start (nts+1 of them)
-  const double *dw, *dg;
+  const double2 *dw, *dg;          // the tables of the kernel: each entry with the next one less it
   const float *dwf, *dgf;          // the same tables in single precision (ngpusphprec=1)
   int prec;                        // 1: the terms of the pairs in single precision
   FPar P;
@@ -2262,7 +2284,8 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
         xq = dlt(xq, P.c4) ? xq : P.c4;
         double fq;
         const int it = tab_place(xq, fq);
-        const double dwi = V.dw[it] + fq * (V.dw[it + 1] - V.dw[it]);
+        const double2 w = V.dw[it];
+        const double dwi = w.x + fq * w.y;
         const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
         const double cxi = dz * dvy - dy * dvz;
         const double cyi = dx * dvz - dz * dvx;
@@ -2292,6 +2315,7 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
   // the factor of the viscosity that depends on the particle only: the expression of uvchunk, made once here and not for each entry that has divin < 0 (the same operations on the
   // same numbers, so the same bits)
   const double fi = fabs(dvv) / ((fabs(dvv) + abscurl) + (0.00001 * ci) * invh);
+  const double hpor2 = 0.5 * por2i, hpsi = 0.5 * psii;      // (a product by 0.5 is exact, so it can be made here once and not for each entry)
   double gx = 0.0, gy = 0.0, gz = 0.0, ggx = 0.0, ggy = 0.0, ggz = 0.0, ud = 0.0, um = 0.0, pmax = 0.0;
   bool some = false;
   for (int k = 0; k < nn; k++)
@@ -2323,11 +2347,13 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
         const double xqt = (P.ctab * r2) * invh2t;
         double fqt;
         const int itt = tab_place(xqt, fqt);
-        diwkin = (V.dg[itt] + fqt * (V.dg[itt + 1] - V.dg[itt])) * invh2t;
+        const double2 g = V.dg[itt];
+        diwkin = (g.x + fqt * g.y) * invh2t;
       }
-      const double dwijin = (V.dw[it] + fq * (V.dw[it + 1] - V.dw[it])) * invh5;
+      const double2 w = V.dw[it];
+      const double dwijin = (w.x + fq * w.y) * invh5;
       const double divin = (dx * dvx + dy * dvy) + dz * dvz;
-      double pijin = 0.0;
+      double hpij = 0.0;      // (half of pijin of uvchunk)
       if (dnegative(divin))
       {
         double udbij = 0.0;
@@ -2337,21 +2363,21 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
           else udbij = (hpi * divin) / (ci * r2) * fi;
         }
         if (dlt(1.0e8, fabs(udbij))) atomicAdd(V.nlarge, 1);
-        pijin = (por2i * (P.alpha1 + P.beta1 * udbij)) * udbij;
+        hpij = (hpor2 * (P.alpha1 + P.beta1 * udbij)) * udbij;
       }
       const double invbonnet = 1.0 / (om0i * pj.w);
       csij = por2i * (-(omi * invbonnet * diwkin) + dwijin);
-      csijgc = (0.5 * pijin) * dwijin;
+      csijgc = hpij * dwijin;
       const double csiju = P.relaxnoheat ? csij : csij + csijgc;
       if (P.nintvar2) ud = ud + (pj.w * csiju) * divin;
-      else if (P.udotother) ud = ud + ((pj.w * pijin) * dwijin) * divin;
+      else if (P.udotother) ud = ud + ((pj.w * (2.0 * hpij)) * dwijin) * divin;
       if (actp)
       {
-        // (the largest (por2i + 0.5 * pijin) * rhoi of the pairs is the one of the largest pijin: a sum and a product that are rounded keep the order)
-        if (!some || dorder(pijin) > dorder(pmax)) pmax = pijin;
+        // (the largest (por2i + hpij) * rhoi of the pairs is the one of the largest hpij: a sum and a product that are rounded keep the order)
+        if (!some || dorder(hpij) > dorder(pmax)) pmax = hpij;
         some = true;
       }
-      if (P.ngr) csijgc = csijgc - ((0.5 * diwkin) * psii) * invbonnet;
+      if (P.ngr) csijgc = csijgc - (diwkin * hpsi) * invbonnet;
       const double sx = csij * dx, sy = csij * dy, sz = csij * dz;
       const double sgx = csijgc * dx, sgy = csijgc * dy, sgz = csijgc * dz;
       gx = gx - pj.w * sx;
@@ -2380,7 +2406,7 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
   }
   if (some)
   {
-    const double uv = (por2i + 0.5 * pmax) * rhoi;
+    const double uv = (por2i + pmax) * rhoi;
     um = um > uv ? um : uv;
     um = um * steep2(P, tq.hp, tq.om, tq.rho);
   }
@@ -2454,7 +2480,8 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair_mix(FView V)
         xq = xq < P.c4 ? xq : P.c4;
         double fq;
         const int it = tab_place(xq, fq);
-        const double dwi = V.dw[it] + fq * (V.dw[it + 1] - V.dw[it]);
+        const double2 w = V.dw[it];
+        const double dwi = w.x + fq * w.y;
         const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
         const double cxi = dz * dvy - dy * dvz;
         const double cyi = dx * dvz - dz * dvx;
@@ -2663,40 +2690,57 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fscat(FView V)
   double b[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
   int chunk = -1;
   const D4 pq = V.pos[q];
-  for (int s = lo; s < hi; s++)
+  for (int s = lo; s < hi; s += SB)
   {
-    const int v = V.sval[s];
-    int t, e;
-    if (V.vpack)
+    // what SB entries need is read together (the waits for the memory overlap); then they are added one after the other
+    int t[SB], e[SB];
+    double2 c[SB];
+    D4 pp[SB];
+#pragma unroll
+    for (int u = 0; u < SB; u++) t[u] = V.sval[min(s + u, hi - 1)];
+#pragma unroll
+    for (int u = 0; u < SB; u++)
     {
-      t = v >> V.kshift;
-      const int tp = t - V.t0, kk = v & ((1 << V.kshift) - 1);
-      e = V.cil ? V.wbase[tp >> 5] + kk * 32 + (tp & 31) : V.eoff[tp] + kk;
+      const int v = t[u];
+      if (V.vpack)
+      {
+        t[u] = v >> V.kshift;
+        const int tp = t[u] - V.t0, kk = v & ((1 << V.kshift) - 1);
+        e[u] = V.cil ? V.wbase[tp >> 5] + kk * 32 + (tp & 31) : V.eoff[tp] + kk;
+      }
+      else
+      {
+        e[u] = v;
+        t[u] = V.et[v];
+      }
     }
-    else
+#pragma unroll
+    for (int u = 0; u < SB; u++)
     {
-      e = v;
-      t = V.et[e];
+      c[u] = V.c[e[u]];
+      pp[u] = V.pos[(V.contig ? V.p0 + t[u] : V.tp[t[u]]) - 1];
     }
-    const int ch = (V.contig ? t : V.tiw[t] - 1) / PBCHUNK;
-    if (ch != chunk)
+#pragma unroll
+    for (int u = 0; u < SB; u++)
     {
-      if (chunk >= 0) for (int a = 0; a < 6; a++) tot[a] = tot[a] + b[a];
-      for (int a = 0; a < 6; a++) b[a] = 0.0;
-      chunk = ch;
+      if (s + u >= hi) break;
+      const int ch = (V.contig ? t[u] : V.tiw[t[u]] - 1) / PBCHUNK;
+      if (ch != chunk)
+      {
+        if (chunk >= 0) for (int a = 0; a < 6; a++) tot[a] = tot[a] + b[a];
+        for (int a = 0; a < 6; a++) b[a] = 0.0;
+        chunk = ch;
+      }
+      const double dx = pp[u].x - pq.x, dy = pp[u].y - pq.y, dz = pp[u].z - pq.z;
+      const double sx = c[u].x * dx, sy = c[u].x * dy, sz = c[u].x * dz;
+      const double sgx = c[u].y * dx, sgy = c[u].y * dy, sgz = c[u].y * dz;
+      b[0] = b[0] + pp[u].w * sx;
+      b[1] = b[1] + pp[u].w * sy;
+      b[2] = b[2] + pp[u].w * sz;
+      b[3] = b[3] + pp[u].w * sgx;
+      b[4] = b[4] + pp[u].w * sgy;
+      b[5] = b[5] + pp[u].w * sgz;
     }
-    const int p = (V.contig ? V.p0 + t : V.tp[t]) - 1;
-    const D4 pp = V.pos[p];
-    const double dx = pp.x - pq.x, dy = pp.y - pq.y, dz = pp.z - pq.z;
-    const double2 c = V.c[e];
-    const double sx = c.x * dx, sy = c.x * dy, sz = c.x * dz;
-    const double sgx = c.y * dx, sgy = c.y * dy, sgz = c.y * dz;
-    b[0] = b[0] + pp.w * sx;
-    b[1] = b[1] + pp.w * sy;
-    b[2] = b[2] + pp.w * sz;
-    b[3] = b[3] + pp.w * sgx;
-    b[4] = b[4] + pp.w * sgy;
-    b[5] = b[5] + pp.w * sgz;
   }
   for (int a = 0; a < 6; a++) tot[a] = tot[a] + b[a];
   for (int a = 0; a < 6; a++) V.acc[a * n + q] = tot[a];
@@ -2860,7 +2904,7 @@ struct FDev
   int *list = 0;
   double2 *c = 0;
   int *ka = 0, *kb = 0, *va = 0, *vb = 0, *et = 0;
-  double *dw = 0, *dg = 0;
+  double2 *dw = 0, *dg = 0;
   float *dwf = 0, *dgf = 0;
   void *tmp = 0;
   size_t tmpbytes = 0;
@@ -3122,7 +3166,7 @@ void eos_mu(Dev &d, int n)
   if (eos_mu_same(n)) return;
   cudaStreamSynchronize(d.st);
   g_eos.hmu.assign(g_eos.mu, g_eos.mu + n);
-  CK(cudaMemcpy(g_eos.dmu, g_eos.hmu.data(), (size_t)n * 8, cudaMemcpyHostToDevice));
+  copy_in(g_eos.dmu, g_eos.hmu.data(), (size_t)n * 8);
 }
 
 // Copies the lists the last call left on the devices to list() (the places drain would have given them). ierr: 0 ok, 3 error of CUDA or no lists
@@ -4439,21 +4483,24 @@ extern "C"
       if (!g_ready) throw SphError(3, "gpu_sph_tables_ called before gpu_sph_setup_");
       if (*ntab >= TABMAX) throw SphError(3, "the tables of the kernel have more entries than tab_place can count");
       const int nt = *ntab + 1;
-      std::vector<double2> gd(nt);
-      std::vector<D4> wdp(nt);
+      std::vector<D4> gd(nt), wd(nt);
+      std::vector<double2> pd(nt);
       for (int k = 0; k < nt; k++)
       {
-        gd[k] = make_double2(gtab[k], dgdhtab[k]);
-        wdp[k] = make_d4(wtab[k], dwdhtab[k], dphidhtab[k], 0.0);
+        const int k1 = std::min(k + 1, nt - 1);      // (the guard entry is never interpolated from)
+        gd[k] = make_d4(gtab[k], gtab[k1] - gtab[k], dgdhtab[k], dgdhtab[k1] - dgdhtab[k]);
+        wd[k] = make_d4(wtab[k], wtab[k1] - wtab[k], dwdhtab[k], dwdhtab[k1] - dwdhtab[k]);
+        pd[k] = make_double2(dphidhtab[k], dphidhtab[k1] - dphidhtab[k]);
       }
       for (size_t k = 0; k < g_dev.size(); k++)
       {
         Dev &d = g_dev[k];
         CK(cudaSetDevice(d.id));
-        dfree(d.gd); dfree(d.wdp);
-        dmalloc(d.gd, nt); dmalloc(d.wdp, nt);
-        CK(cudaMemcpy(d.gd, gd.data(), nt * sizeof(double2), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d.wdp, wdp.data(), nt * sizeof(D4), cudaMemcpyHostToDevice));
+        dfree(d.gd); dfree(d.wd); dfree(d.pd);
+        dmalloc(d.gd, nt); dmalloc(d.wd, nt); dmalloc(d.pd, nt);
+        copy_in(d.gd, gd.data(), nt * sizeof(D4));
+        copy_in(d.wd, wd.data(), nt * sizeof(D4));
+        copy_in(d.pd, pd.data(), nt * sizeof(double2));
         d.ctab = *ctab;
         d.ntab = *ntab;
       }
@@ -4637,11 +4684,20 @@ extern "C"
         {
           std::vector<float> a(nt), b(nt);
           for (size_t q = 0; q < nt; q++) { a[q] = (float)dwtab[q]; b[q] = (float)dgtab[q]; }
-          CK(cudaMemcpy(f.dwf, a.data(), nt * sizeof(float), cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(f.dgf, b.data(), nt * sizeof(float), cudaMemcpyHostToDevice));
+          copy_in(f.dwf, a.data(), nt * sizeof(float));
+          copy_in(f.dgf, b.data(), nt * sizeof(float));
         }
-        CK(cudaMemcpy(f.dw, dwtab, nt * sizeof(double), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(f.dg, dgtab, nt * sizeof(double), cudaMemcpyHostToDevice));
+        {
+          std::vector<double2> a(nt), b(nt);
+          for (size_t q = 0; q < nt; q++)
+          {
+            const size_t q1 = std::min(q + 1, nt - 1);
+            a[q] = make_double2(dwtab[q], dwtab[q1] - dwtab[q]);
+            b[q] = make_double2(dgtab[q], dgtab[q1] - dgtab[q]);
+          }
+          copy_in(f.dw, a.data(), nt * sizeof(double2));
+          copy_in(f.dg, b.data(), nt * sizeof(double2));
+        }
       }
       CK(cudaSetDevice(g_dev[0].id));
     }
