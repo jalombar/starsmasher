@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **123** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **124** settings.
 
 
 .. _sph-input-time-and-output:
@@ -396,6 +396,10 @@ Timestep control
      - ``0.d0``
      - every run
      - with cnsteep>0 (0.6d0 is a good value) dt1 is min(cn1,cnsteep/w)\*h/v\_signal, where w\*v\_signal/h is the frequency with which a particle oscillates among its neighbors.  In an even density w is about 1 and nothing changes.  A light particle that is much hotter than its neighbors pushes them to the edge of its kernel: w is then several times larger, and with the step of cn1 alone the particle gains energy at every step until the code stops.  w is found from 3+dln(rho)/dln(h) (steepfac in balAV3.f).  0, the default: off
+   * - ``nheatbal``
+     - ``0``
+     - every run
+     - 1: the work that the pressure and the viscosity have done on a particle in a step is taken from its internal energy exactly, so the sum of the kinetic and the internal energies changes only because of gravity, whatever the length of the step.  Longer steps are then possible: cn1=0.4d0 and cn3=0.6d0, with nvpred=3 and cnsteep=0.6d0.  For nintvar=2, shared steps and no cooling.  0, the default: off (heatbal.f90)
    * - ``nblock``
      - ``0``
      - every run

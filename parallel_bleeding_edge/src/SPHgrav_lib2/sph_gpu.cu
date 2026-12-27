@@ -5878,6 +5878,7 @@ struct IntState
   unsigned *dfmin = 0;
   float *dfm = 0;                      // the minima of the blocks of k_end
   bool one = false;                    // the end of this step is made by k_end and k_end_last
+  int heat = 0;                        // nheatbal=1: du/dt pays for the work of the pairs with the velocity in the middle of the change (k_int_step); 2: see gpu_sph_int_heat_
   bool balon = false;                  // ngravbal=1: no net force and no net torque from the gravity (k_gbal); its sums by blocks, the correction, and the places of the particles in the tree of the CPU
   double *bpart = 0, *bfield = 0;
   int *binv = 0, *bdone = 0;
@@ -6000,6 +6001,7 @@ struct IntK
   D4 *pos, *vel;                                     // the particles of the next step packed as k_fpack does, or 0
   double *box;                                       // the smallest and the largest x y z of each block of 256 of them (6 numbers), or 0
   unsigned long long *hash;
+  int heat;                                          // nheatbal=1; 2 while a relaxation takes the heat of the viscosity away
   const double *bal;                                 // ngravbal=1: the correction that takes away the net force and the net torque of the gravity (see gbal_end), or 0
 };
 
@@ -6292,11 +6294,29 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
     const double ax = K.ax[i], ay = K.ay[i], az = K.az[i];
     const double dt = K.dtp ? *K.dtp : K.dt, dthnew = K.dtp ? __dmul_rn(0.5, dt) : K.dthnew;
     const double sdt = __dadd_rn(K.dth, dthnew);
+    const double u0 = K.u[i];
+    double ud = K.udot[i];
+    if (K.heat && u0 != 0.0)
+    {
+      // (hb_heat of heatbal.f90)
+      const double hs = 0.5 * sdt, uo = K.uo[i];
+      double w = uo + sdt * ud;
+      if (w < 0.5 * uo)
+      {
+        w = 0.25 * uo * uo / (uo - w);
+        ud = (w - uo) / sdt;
+      }
+      double hx = K.mvx[i], hy = K.mvy[i], hz = K.mvz[i];
+      if (K.mgx) { hx = hx + K.mgx[i]; hy = hy + K.mgy[i]; hz = hz + K.mgz[i]; }
+      double e = (hx * ((K.vxo[i] + hs * ax) - K.vx[i]) + hy * ((K.vyo[i] + hs * ay) - K.vy[i])) + hz * ((K.vzo[i] + hs * az) - K.vz[i]);
+      const double c = (0.5 / sdt) * w;
+      if (e > c) e = c;
+      if (K.heat == 1) ud = ud - e;
+    }
     // the corrector
     const double vxn = __dadd_rn(K.vxo[i], __dmul_rn(sdt, ax));
     const double vyn = __dadd_rn(K.vyo[i], __dmul_rn(sdt, ay));
     const double vzn = __dadd_rn(K.vzo[i], __dmul_rn(sdt, az));
-    const double u0 = K.u[i], ud = K.udot[i];
     double un = u0;
     bool bad = false;
     if (u0 != 0.0) un = __dadd_rn(K.uo[i], __dmul_rn(sdt, ud));
@@ -6328,6 +6348,7 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
     {
       uon = un;
       up = __dadd_rn(un, __dmul_rn(dthnew, ud));
+      if (K.heat && up < 0.5 * un) up = 0.25 * un * un / (un - up);
     }
 #ifdef SPH_INT_BUG
     // (a build to test the check: the last bit of x of one particle is wrong, in the positions the device uses and in its sum)
@@ -7863,6 +7884,11 @@ void int_launch(double dt, double dthnew, const double *dtp)
   K.udot = g_it.udot; K.am = d.am; K.hp = d.hp; K.divv = d.divv;
   K.x = d.x; K.y = d.y; K.z = d.z; K.u = d.u; K.fu = f.u; K.vx = f.vx; K.vy = f.vy; K.vz = f.vz;
   K.vxo = g_it.vxo; K.vyo = g_it.vyo; K.vzo = g_it.vzo; K.uo = g_it.uo;
+  if (g_it.heat)
+  {
+    K.heat = g_it.heat; K.mvx = f.acc; K.mvy = f.acc + (size_t)n; K.mvz = f.acc + 2 * (size_t)n;
+    if (!acc_iszero(f, n)) { K.mgx = f.acc + 3 * (size_t)n; K.mgy = f.acc + 4 * (size_t)n; K.mgz = f.acc + 5 * (size_t)n; }
+  }
   // (the arrays of this step may be wanted still, see Keep: the next step goes in others, which take their place)
   double **now[11] = {&d.x, &d.y, &d.z, &f.vx, &f.vy, &f.vz, &d.u, &g_it.vxo, &g_it.vyo, &g_it.vzo, &g_it.uo};
   const bool keep = g_kp.want && g_dir.got && keep_enabled() && keep_room(n);
@@ -9653,6 +9679,23 @@ extern "C"
   // ngravbal=1 (on): the net force and the net torque of the gravity are taken away from it
   void gpu_sph_int_bal_(int *on) { g_it.balon = *on != 0; }
 
+  // nheatbal=1 (on): du/dt pays for the work of the pairs (heatbal.f90); on=2: it stays as it is, but u stays positive
+  void gpu_sph_int_heat_(int *on) { g_it.heat = *on; }
+  // the accelerations of this step from the pairs alone, for a step that the CPU ends and whose sums the device has (Direct)
+  void gpu_sph_direct_hyd_(int *n_, double *hx, double *hy, double *hz)
+  {
+    double *o[3] = {hx, hy, hz};
+    cudaError_t e = cudaSetDevice(g_dev[0].id);
+    for (int k = 0; k < 3 && e == cudaSuccess; k++) e = cudaMemcpy(o[k], g_dir.acc + (size_t)k * *n_, (size_t)*n_ * 8, cudaMemcpyDeviceToHost);
+    std::vector<double> g((size_t)*n_);
+    for (int k = 0; k < 3 && e == cudaSuccess; k++)
+    {
+      e = cudaMemcpy(g.data(), g_dir.acc + (size_t)(k + 3) * *n_, (size_t)*n_ * 8, cudaMemcpyDeviceToHost);
+      for (int i = 0; i < *n_; i++) o[k][i] = o[k][i] + g[i];
+    }
+    if (e != cudaSuccess) direct_stop("the sums of the pairs", e);
+  }
+
   // The CPU has not taken the gravity of the calculation nev, which is final: the device keeps it (IntState::ghok)
   void gpu_sph_int_gok_(int *nev)
   {
@@ -9881,7 +9924,9 @@ extern "C"
           {"the old vz", g_it.vzo, vzo}, {"the old u", g_it.uo, uo}, {"h", d.hp, hp}, {"div v", d.divv, divv}, {"the mass", d.am, am},
           {"the x acceleration", g_it.dax, g_it.arm.vxdot}, {"the y acceleration", g_it.day, g_it.arm.vydot}, {"the z acceleration", g_it.daz, g_it.arm.vzdot},
           {"du/dt", g_it.udot, g_it.arm.udot}, {"uijmax", g_it.uij, g_it.arm.uijmax}};
-        for (size_t k = 0; k < sizeof arr / sizeof arr[0]; k++) int_cmp(arr[k].nm, arr[k].dv, arr[k].hv, n, 0);
+        // (nheatbal=1: the CPU has changed du/dt for its corrector, and the device has not written its own back: u and the old u say whether they are the same)
+        for (size_t k = 0; k < sizeof arr / sizeof arr[0]; k++)
+          if (!g_it.heat || arr[k].dv != g_it.udot) int_cmp(arr[k].nm, arr[k].dv, arr[k].hv, n, 0);
         if ((long long)hd != *hosthash)
         {
           fprintf(stderr, "StarSmasher (SPHGPU_INTCHECK): the arrays are the same but the sums of the check differ: device %016llx, CPU %016llx\n", hd, (unsigned long long)*hosthash);

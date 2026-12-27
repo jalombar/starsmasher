@@ -3,6 +3,7 @@
       use gravbal_mod, only: gb_apply
       use gpusph_mod
       use gravrate_mod, only: gr_pred,gr_instep,gr_predict,gr_keep
+      use heatbal_mod, only: hb_ok,hb_rest
 c     evaluate right-hand sides of equations of motion:
 c=======================================================================
 c  balvdots creates arrays of the accelerations of each particle, using
@@ -326,11 +327,19 @@ c     one collective gives every rank the whole array (formerly one gather per r
      $     recvcounts,displs,mpi_double_precision,mpi_comm_world,ierr)
       endif
 
+c     (nheatbal=1: the forces between the neighbours alone, heatbal.f90; with gs_direct the device keeps them)
+      if(nheatbal.eq.1) then
+         hb_ok=.false.
+         hb_rest=nrelax.eq.1 .and. t.lt.treloff
+         if(.not.gs_direct) call hb_keep(myvxdot,myvydot,myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
+      endif
 c      write(6,'(a)')'hydrompi_complete'
       if(ngr.ne.0 .and. myrank.lt.ngravprocs)then
          if(myrank.eq.ngravprocs-1) call wall_time(time0)
          gtaken=gs_direct
          if(gs_direct) call gpusph_dend(myvxdot,myvydot,myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
+         if(nheatbal.eq.1 .and. gtaken .and. .not.gs_direct)
+     $        call hb_keep(myvxdot,myvydot,myvzdot,myvxdotgc,myvydotgc,myvzdotgc)
 c     (ngravevery>1: in the steps between two calculations the gravity is predicted, gravrate.f90)
          if(gtaken) then
             continue

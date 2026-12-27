@@ -3985,13 +3985,27 @@ def t_gravity_order(ctx):
     out.append('2 and 5 are refused')
     return '; '.join(out)
 
-def hot_particle(src, dst, r0, light, hot):
-    """Copies the dump src to dst with one particle, the one whose distance from the centre is nearest to r0, made light times lighter and hot times hotter."""
+def hot_particle(src, dst, r0, light, hot, ball=0.0):
+    """Copies the dump src to dst with one particle, the one whose distance from the centre is nearest to r0, made light times lighter and hot times hotter; and so those within the distance ball of it."""
     data = bytearray(open(src, 'rb').read())
     n, first, size = struct.unpack_from('<i', data, 4)[0], struct.unpack_from('<i', data, 0)[0] + 8, struct.calcsize(PART_FMT) + 8
     at = min((first + i * size + 4 for i in range(n)), key=lambda q: abs(math.sqrt(math.fsum(v * v for v in struct.unpack_from('<3d', data, q))) - r0))
-    struct.pack_into('<d', data, at + 24, struct.unpack_from('<d', data, at + 24)[0] / light)
-    struct.pack_into('<d', data, at + 96, struct.unpack_from('<d', data, at + 96)[0] * hot)
+    x = struct.unpack_from('<3d', data, at)
+    for q in [at] if ball <= 0.0 else [q for q in range(first + 4, first + n * size + 4, size) if math.dist(struct.unpack_from('<3d', data, q), x) < ball]:
+        struct.pack_into('<d', data, q + 24, struct.unpack_from('<d', data, q + 24)[0] / light)
+        struct.pack_into('<d', data, q + 96, struct.unpack_from('<d', data, q + 96)[0] * hot)
+    open(dst, 'wb').write(data)
+
+def stirred(src, dst, seed=3):
+    """Copies the dump src to dst with every particle thrown towards the centre at three times its distance from it a unit of time, and at random by up to 1 in each direction; its mass falls by up to 100 times and its internal energy
+    goes from a tenth to 10 times, at random."""
+    data, rng = bytearray(open(src, 'rb').read()), random.Random(seed)
+    n, first, size = struct.unpack_from('<i', data, 4)[0], struct.unpack_from('<i', data, 0)[0] + 8, struct.calcsize(PART_FMT) + 8
+    for q in range(first + 4, first + n * size + 4, size):
+        x = struct.unpack_from('<4d', data, q)
+        struct.pack_into('<d', data, q + 24, x[3] * 100.0 ** -rng.random())
+        struct.pack_into('<3d', data, q + 48, *(-3.0 * v + rng.uniform(-1.0, 1.0) for v in x[:3]))
+        struct.pack_into('<d', data, q + 96, struct.unpack_from('<d', data, q + 96)[0] * 10.0 ** rng.uniform(-1.0, 1.0))
     open(dst, 'wb').write(data)
 
 def t_steep_step(ctx):
@@ -4058,6 +4072,146 @@ def t_steep_step(ctx):
             raise Fail('%s was not refused with its message\n%s' % (kw, (q[0].stdout + q[0].stderr)[-500:]))
     out.append('values that cannot be used are refused')
     return 'cnsteep: ' + '; '.join(out)
+
+def t_heat_balance(ctx):
+    """nheatbal=1: the internal energy pays for the work of the pressure and the viscosity exactly, whatever the length of the step.
+
+    Without gravity the kinetic and the internal energy of the half steps, which are those in the files, must then have the same sum in the whole run, to the rounding: a polytrope that flies apart, with the three
+    kernels, and a star whose particles are thrown together, where the viscosity does as much work as the pressure, within 1.d-12 of it (without nheatbal it moves by more than 1.d-7: if it does not, this test
+    sees nothing).  So with two ranks, with nav=4, and on a GPU in double precision; within 1.d-6 in single.
+    With gravity, the star with a light hot particle of steep_step, which swings among its neighbours: with cnsteep=0.6 the energy must hold within 5.d-3 with the three kernels, and 3 times better than without
+    nheatbal; with cn1=0.4 and cn3=0.6 too.  In a hot bubble that would lose more than all its internal energy in the first step, every particle must keep a positive one, in every file.  The bytes must not depend on the threads nor on a stop: a run that starts from the checkpoint of another one ends as that one.  nheatbal=0 must give the bytes of a run without
+    the option.  On a GPU a step that the device ends must have the bytes of one that the CPU ends, on every path.  With block steps and with nintvar=1 the run must be that with nheatbal=0, with a line in log0.sph that says so; values that cannot be used are refused.
+    """
+    if not ctx.exe:
+        raise Fail('no executable')
+    cpu = ctx.exe.endswith('_cpu_sph')
+    star = dict(POLY, n=1300, nrelax=0, starmass='1.d0', starradius='1.d0', nnopt=23, nvpred=3, ngpusph=0, ngravtree=1, treeacc=0.45, nleafgrav=24, cn3='0.3d0')
+    def go(tag, start=None, env={}, copy=None, **kw):
+        d = ctx.dir('heat_%s' % tag)
+        if start:
+            (hot_particle if len(start) > 1 else stirred)(*start[:1] + (os.path.join(d, 'restartrad.sph'),) + start[1:])
+        if copy:
+            shutil.copy(copy, os.path.join(d, 'restartrad.sph'))
+        old = {a: os.environ.get(a) for a in env}
+        os.environ.update(env)
+        try:
+            p, e = run(ctx.exe, d, **dict(star, **dict({'threads': 4, 'np': 1}, **kw)))
+        finally:
+            for a, v in old.items():
+                os.environ.pop(a) if v is None else os.environ.__setitem__(a, v)
+        E = [float(l.split()[4]) for l in open(e)] if os.path.exists(e) else []
+        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        g = os.path.join(d, 'log0.sph')
+        return p, E, f, max(abs(x / E[0] - 1) for x in E) if E else 9.0, open(g, errors='replace').read() if os.path.exists(g) else ''
+    def last(q):
+        return open(q[2][-1], 'rb').read() if q[2] else None
+    def ok(tag, q):
+        if q[0].returncode or not q[2]:
+            raise Fail('%s: return code %d\n%s' % (tag, q[0].returncode, (q[0].stdout + q[0].stderr)[-800:]))
+        return q
+    # without gravity: how much K+U of the files moves, of itself
+    def moves(tag, **kw):
+        q, w = ok(tag, go('free_' + tag, **dict(dict(ngr=0, tf='1.2d0', dtout='0.2d0'), **kw))), []
+        for f in q[2][1:]:
+            p = read_dump(f, full=True)[1]
+            w.append(math.fsum(a[3] * (0.5 * (a[6] ** 2 + a[7] ** 2 + a[8] ** 2) + a[12]) for a in p))
+        if len(w) < 4:
+            raise Fail('%s: only %d files' % (tag, len(w)))
+        return max(abs(x / w[0] - 1) for x in w)
+    without, most = {}, 0.0
+    for k in (0, 1, 2):
+        without[k] = moves('without%d' % k, nkernel=k)
+        if without[k] < 1e-7:
+            raise Fail('without nheatbal and without gravity K+U moves only by %.1e (nkernel=%d): this test sees nothing' % (without[k], k))
+        most = max(most, moves('with%d' % k, nkernel=k, nheatbal=1), moves('long%d' % k, nkernel=k, nheatbal=1, cn1='0.5d0', cn3='0.6d0', nvpred=1 + k))
+    thrown = dict(start=(ok('the star', go('settled', tf='6.d0', dtout='6.d0', nkernel=2))[2][-1],), tf='6.3d0', dtout='0.03d0', cn1='0.1d0', cn3='0.1d0')
+    without[3] = moves('thrown', nkernel=2, **thrown)
+    if without[3] < 1e-7:
+        raise Fail('without nheatbal and without gravity K+U moves only by %.1e in a star thrown together: this test sees nothing' % without[3])
+    most = max(most, moves('thrown_with', nkernel=2, nheatbal=1, **thrown))
+    ways = [('two ranks', dict(np=2, threads=2), 1e-12), ('thrown two ranks', dict(thrown, np=2, threads=2), 1e-12), ('thrown nav4', dict(thrown, nav=4, navsw=1), 1e-12)]
+    if not cpu:
+        ways += [(a + b, dict(c, **kw), tol) for a, c in (('', {}), ('thrown ', thrown)) for b, kw, tol in (('double', dict(ngpusph=7, ngpusphprec=0), 1e-12),
+                 ('two devices', dict(ngpusph=7, ngpusphprec=0, env={'SPHGPU_NDEV': '2'}), 1e-12), ('mixed', dict(ngpusph=7, ngpusphprec=1), 1e-6), ('single', dict(ngpusph=7, ngpusphprec=2), 1e-6))]
+    if most > 1e-12:
+        raise Fail('without gravity K+U moves by %.1e with nheatbal=1 (%.1e without)' % (most, max(without.values())))
+    for tag, kw, tol in ways:
+        m = moves(tag.replace(' ', '_'), nkernel=2, nheatbal=1, **kw)
+        if m > tol:
+            raise Fail('%s: without gravity K+U moves by %.1e with nheatbal=1' % (tag, m))
+    out = ['without gravity K+U moves by %.0e at most, and by %.0e to %.0e without it' % (most, min(without.values()), max(without.values()))]
+    case = {}
+    for k in (0, 1, 2):
+        case[k] = (ok('the star of kernel %d' % k, go('star%d' % k, tf='6.d0', dtout='6.d0', nkernel=k))[2][-1], 0.1, 200.0, 3000.0)
+    on = dict(nheatbal=1, cnsteep='0.6d0', dtout='1.d30')
+    worst, less = 0.0, 1e30
+    for k in (0, 1, 2):
+        a = go('guard%d' % k, case[k], tf='6.5d0', nkernel=k, **dict(on, nheatbal=0))
+        for tag, kw in (('k', {}), ('far', dict(cn1='0.4d0', cn3='0.6d0'))):
+            q = go('%s%d' % (tag, k), case[k], tf='6.5d0', nkernel=k, **dict(on, **kw))
+            if q[0].returncode or q[3] > 5e-3 or (tag == 'k' and q[3] > a[3] / 3) or 'nheatbal=1: the internal energy pays' not in q[4]:
+                raise Fail('%s, nkernel=%d: return code %d, the energy moves by %.1e of itself (%.1e without nheatbal)\n%s' % (kw, k, q[0].returncode, q[3], a[3], (q[0].stdout + q[0].stderr)[-400:]))
+            worst = max(worst, q[3])
+            less = min(less, a[3] / q[3]) if tag == 'k' else less
+    out.append('with a light hot particle the energy holds within %.1e, %.0f times better than without it' % (worst, less))
+    # a bubble of hot light particles that flies apart: in the first step du/dt takes from some of them many times what they have (a file at every step)
+    bubble = case[2][:1] + (0.4, 100.0, 300.0, 0.25)
+    apart = dict(on, cnsteep='0.d0', cn1='0.4d0', cn3='0.6d0', nkernel=2, tf='6.15d0', dtout='-1.d0')
+    def least(tag, **kw):
+        q = go(tag, bubble, **dict(apart, **kw))
+        u = [min(a[12] for a in read_dump(f, full=True)[1]) for f in q[2]]
+        if q[0].returncode or len(u) < 5 or not min(u) > 0.0:
+            raise Fail('%s: return code %d after %d files, the least internal energy is %s\n%s' % (tag, q[0].returncode, len(u), min(u) if u else None, (q[0].stdout + q[0].stderr)[-400:]))
+        return len(u), min(u)
+    n, u = least('bubble')
+    out.append('in a bubble that flies apart the internal energy stays positive (%.2g at least, %d steps)' % (u, n - 1))
+    if last(go('threads', case[2], nkernel=2, **dict(on, threads=3, tf='6.2d0', dtout='0.2d0'))) != last(go('thread', case[2], nkernel=2, **dict(on, threads=1, tf='6.2d0', dtout='0.2d0'))):
+        raise Fail('the result depends on the number of threads')
+    if last(ok('zero', go('zero', case[2], nkernel=2, nheatbal=0, tf='6.1d0', dtout='0.1d0'))) != last(ok('without', go('without', case[2], nkernel=2, tf='6.1d0', dtout='0.1d0'))):
+        raise Fail('nheatbal=0 changes a bit of a run without the option')
+    def restart(tag, env={}, **kw):
+        q = ok(tag, go(tag, case[2], env=env, **kw))
+        ck = os.path.join(os.path.dirname(q[2][-1]), 'restartrad.sph')
+        if read_dump(ck)[0] <= read_dump(case[2][0])[0]:
+            raise Fail('%s: the run of %d steps wrote no checkpoint' % (tag, len(q[1])))
+        if last(go(tag + 'again', copy=ck, env=env, **kw)) != last(q):
+            raise Fail('%s: a run that starts from a checkpoint of another one does not end as that one' % tag)
+        return q
+    long = dict(on, nkernel=2, tf='7.d0', dtout='7.d0')
+    q = restart('long', **long)
+    out.append('the bytes do not depend on the threads, nor on a stop in a run of %d steps' % len(q[1]))
+    if not cpu:
+        noint, flag = {'SPHGPU_NOINT': '1'}, {'SPHGPU_FLAGMOD': '7'}
+        for k, prec in ((0, 2), (2, 2), (0, 1), (0, 0), (2, 0)):
+            dev = dict(on, nkernel=k, ngpusph=7, ngravtree=2, ngpusphprec=prec, ngravdevtree=1 if prec else 0, tf='6.15d0', dtout='0.05d0')
+            r = ok('noint', go('noint%d%d' % (k, prec), case[k], env=noint, **dev))
+            for tag, env in (('dev', {}), ('nokeep', {'SPHGPU_NOKEEP': '1'}), ('nostate', {'SPHGPU_NOSTATE': '1'}), ('noendone', {'SPHGPU_NOENDONE': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}),
+                             ('dtwrong', {'SPHGPU_DTWRONG': '7'}), ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodirect', {'SPHGPU_NODIRECT': '1'}), ('check', {'SPHGPU_INTCHECK': '1'}), ('flag', flag)):
+                q = ok(tag, go('%s%d%d' % (tag, k, prec), case[k], env=env, **dev))
+                if tag == 'flag':      # (the CPU solves every seventh particle, whose last bits are its own)
+                    r = ok('flagnoint', go('flagnoint%d%d' % (k, prec), case[k], env=dict(flag, **noint), **dev))
+                if last(q) != last(r) or len(q[1]) != len(r[1]):
+                    raise Fail('the device (%s, nkernel=%d, ngpusphprec=%d) does not give the bytes of the CPU: %d and %d steps' % (tag, k, prec, len(q[1]), len(r[1])))
+        for prec in (0, 2):
+            dev = dict(ngpusph=7, ngravtree=2, ngpusphprec=prec, ngravdevtree=1 if prec else 0)
+            least('devbubble%d' % prec, **dev)
+            dev = dict(apart, dtout='0.05d0', **dev)
+            if last(ok('devapart', go('devapart%d' % prec, bubble, **dev))) != last(ok('cpuapart', go('cpuapart%d' % prec, bubble, env=noint, **dev))):
+                raise Fail('the device does not give the bytes of the CPU in the bubble that flies apart (ngpusphprec=%d)' % prec)
+        restart('devlong', **dict(long, ngpusph=7, ngravtree=2, ngpusphprec=2, ngravdevtree=1))
+        out.append('the device gives the bytes of the CPU on every path of the step')
+    for tag, kw in (('blocks', dict(nblock=1, nkernel=2, nvpred=1)), ('entropy', dict(nintvar=1, nkernel=2))):
+        q = go(tag, tf='0.1d0', dtout='0.1d0', nheatbal=1, **kw)
+        if q[0].returncode or 'nheatbal=0' not in q[4]:
+            raise Fail('%s does not turn nheatbal off with a line in log0.sph\n%s' % (tag, (q[0].stdout + q[0].stderr)[-500:]))
+        if last(q) != last(go(tag + '0', tf='0.1d0', dtout='0.1d0', nheatbal=0, **kw)):
+            raise Fail('%s turns nheatbal off, but the run is not that with nheatbal=0' % tag)
+    q = go('two', tf='1.d0', nkernel=2, nheatbal=2)
+    if q[1] or 'nheatbal must be 0 or 1' not in q[0].stdout + q[0].stderr:
+        raise Fail('nheatbal=2 was not refused with its message\n%s' % (q[0].stdout + q[0].stderr)[-500:])
+    out.append('block steps and nintvar=1 turn it off')
+    return 'nheatbal: ' + '; '.join(out)
 
 def t_hnewton(ctx):
     """hnewton ends the solve of the smoothing lengths at a longer Newton step: the smoothing lengths are as accurate, with other last digits.
@@ -4157,6 +4311,7 @@ TESTS = {
     'gravity_order':    t_gravity_order,
     'hnewton':          t_hnewton,
     'steep_step':       t_steep_step,
+    'heat_balance':     t_heat_balance,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'guard_room':       t_guard_room,

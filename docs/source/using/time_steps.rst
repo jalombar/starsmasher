@@ -21,8 +21,27 @@ the energy of many runs.  The weights of ``nvpred = 2`` cancel the first order, 
 * The old accelerations are discarded at each checkpoint, so a restarted run gives the same
   results as one that was not interrupted.
 * The viscous forces depend on the velocities and are predicted as well.  The product of
-  ``cn1`` and ``alpha`` should therefore not exceed 0.36.
+  ``cn1`` and ``alpha`` should therefore not exceed 0.36 (0.66 with ``nheatbal = 1``, see below).
 * The parameter has no effect with block time steps.
+
+Conserving energy exactly in the exchange of work and heat
+----------------------------------------------------------
+
+The rate of change of the internal energy is calculated with the predicted velocities, while
+the work that the forces do in a step depends on the corrected ones.  The difference between
+the two is an error in the energy.  For a light, hot particle that moves far in one step, this
+error always has the same sign.
+
+With ``nheatbal = 1`` the code calculates the work that the pressure and the viscosity have
+done on each particle, and takes exactly this amount from its internal energy.  The sum of the
+kinetic and internal energies then changes only because of gravity, whatever the length of the
+step.  This makes longer steps possible: with ``nvpred = 3`` and ``cnsteep = 0.6d0`` we use
+``cn1 = 0.4d0`` and ``cn3 = 0.6d0``.  A particle that would lose more than half of its internal
+energy in one step loses less, so that its internal energy stays positive.
+
+The parameter is used with ``nintvar = 2``, shared time steps and no radiative cooling.  In other
+cases the code turns it off, and ``log0.sph`` says so.  In a relaxation with ``nrelax = 1`` it does
+nothing before ``treloff``, because the heat of the viscosity is taken away there.
 
 Hot particles among cooler ones
 -------------------------------
