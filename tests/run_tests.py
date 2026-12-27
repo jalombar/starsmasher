@@ -1031,7 +1031,8 @@ def t_gpu_forces(ctx):
     same digits), and a run
     with ngpusphcheck=2 (the CPUs make the sums too and the differences go to log0.sph) must report
     differences of the accelerations below 1e-12 of the particle's and of du/dt below 1e-10 of the largest.
-    The CPU build says that it has no GPU code and gives the same bits.
+    The CPU build says that it has no GPU code and gives the same bits.  With the entropy as the variable (nintvar=1) the CPUs
+    multiply du/dt by a power of the density: the dump of every step of a wide star must have the same bytes with 1, 5 and 7 threads.
     """
     out = []
     for tag, exe in (('gpu', ctx.exe), ('cpu', ctx.cpu_exe)):
@@ -1077,6 +1078,16 @@ def t_gpu_forces(ctx):
                             else:
                                 close_digits(w3[k], w1[k], 1, '%s, np=%d, nblock=%d, ngpusph=%s against 1' % (name, np_, blk, mode))
                 out.append('%s np=%d nblock=%d: %d rows' % (tag, np_, blk, len(res['1'])))
+    if ctx.exe:
+        one = None
+        for th in (1, 5, 7):
+            d = ctx.dir('gf_entropy_%d' % th)
+            run(ctx.exe, d, np=1, threads=th, **dict(POLY, n=3001, starradius='1.2d0', nrelax=0, nintvar=1, ngpusph=3, tf='3d0', dtout=-1))
+            dumps = [open(f, 'rb').read() for f in sorted(glob.glob(os.path.join(d, 'out*.sph')))]
+            one = one or dumps
+            if len(dumps) < 20 or dumps != one:
+                raise Fail('nintvar=1 with %d threads: %d dumps instead of %d, %d of them with other bytes' % (th, len(dumps), len(one), sum(u != v for u, v in zip(dumps, one))))
+        out.append('nintvar=1: the same bytes of %d dumps with 1, 5 and 7 threads' % len(one))
     return 'ngpusph=3 agrees with 1 (and the check of the forces is clean): ' + '; '.join(out)
 
 def t_gpu_ranks(ctx):

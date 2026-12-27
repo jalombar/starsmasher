@@ -70,7 +70,7 @@ something changed.  These tell you whether the answer is right.
        steps, on one rank and on several: the energies of every row to one unit of the last digit that
        ``energy0.sph`` prints (7 digits), and with ``ngpusphcheck = 2`` the accelerations to 1e-12 and du/dt to 1e-10 of
        the largest; the CPU build says in ``log0.sph`` that it has no GPU code and
-       gives the same bits.
+       gives the same bits.  With ``nintvar = 1`` the dumps have the same bytes with 1, 5 and 7 threads.
    * - ``gpu_ranks``
      - ``ngpusphcheck = 2`` and ``3`` with more ranks than GPUs
        (``CUDA_VISIBLE_DEVICES=0`` with 2 and with 3 ranks): the ranks without a
@@ -281,6 +281,12 @@ Options::
 
 Each build happens in a copy of the source under the suite's own scratch
 directory, so a test run leaves the repository untouched.
+
+Several tests compare runs with different numbers of OpenMP threads.  That
+needs a build with ``OPENMP=1``: put it in the environment
+(``OPENMP=1 python3 tests/run_tests.py``) or pass such an executable.  A build
+without it, the default, has one thread per rank: those comparisons are then
+between equal runs, or are skipped.
 
 Adding a test
 -------------

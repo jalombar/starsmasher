@@ -893,6 +893,17 @@ c     before pressure has ever filled it.
       return
       end
 c***********************************************************************
+      real*8 function rhofac(r,g)
+c     r**(1-g), for the loop of gpusph.f90 that makes of du/dt the change of
+c     the entropy (nintvar=1).  Written in that loop, the compiler finds it
+c     for 2 or 4 particles at once, with another version of pow, whose last
+c     bit is not always the one of the pow that uvchunk calls; and which
+c     particles are left to be done alone depends on the number of threads.
+      implicit none
+      real*8 r,g
+      rhofac=r**(1.d0-g)
+      end
+c***********************************************************************
       real*8 function steepfac(h,om,r)
 c     cnsteep>0: what uijmax of a particle is multiplied by, so that its
 c     dt1=cn1*h/sqrt(uijmax) is min(cn1,cnsteep/w)*h/sqrt(uijmax), with

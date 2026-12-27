@@ -1194,6 +1194,7 @@
       logical allact
       type(c_funptr) :: workfn
       real*8 eosc(11)
+      real*8, external :: rhofac
       integer eoson
       character(len=32) what
       what='the pair sums (forces)'
@@ -1335,7 +1336,7 @@
             else
                i=gtp(k)
             endif
-            if(u(i).ne.0.d0) udot(i)=udot(i)*0.5d0*(gam-1.d0)*rho(i)**(1.d0-gam)
+            if(u(i).ne.0.d0) udot(i)=udot(i)*0.5d0*(gam-1.d0)*rhofac(rho(i),gam)
          enddo
       endif
       if(iand(ngpusphcheck,2).eq.0) return
