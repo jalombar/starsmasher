@@ -189,7 +189,19 @@ struct SphOut
 };
 constexpr double PATCHED = -1.0;      // in wn: the CPU solved this particle and its record was put back with flag=0 for the forces (k_patch); no kernel reads wn
 
+// The tables of the kernel for the sums in single precision: cubic polynomials of r/h on NCUB intervals (4 KB for each function, which stay in the cache of the threads)
+constexpr int NCUB = 256;
+
+struct Rec;
 // what the kernels read (by value)
+int g_form[2] = {0, 0};      // the tables of gpu_sph_tables_ and those of gpu_sph_ftables_ are the ones of the formulas (form_same)
+// are the formulas used?  (one smoothing length: hfloor 0.)  SPHGPU_NOFORM=1: the tables, for comparisons
+bool forms_on(double hfloor)
+{
+  static const bool off = getenv("SPHGPU_NOFORM") != NULL;
+  return g_form[0] && g_form[1] && hfloor == 0.0 && !off;
+}
+
 struct View
 {
   int n, nlow, nup;               // particles; the particles of the rank are nlow..nup-1 (from 0)
@@ -229,10 +241,43 @@ struct View
   int *list;                      // where the lists of the chunk go (the places are relative to it)
   int *ltot;                      // the entries written
   // the particles with more than CAP candidates: k_solve puts their places in the chunk in manyq (0: they are left to the CPU) and k_many takes them from there; nmany[0]: how many, nmany[256]: how many
-  // have been taken; lroom: the entries that the lists of the chunk have room for
+  // have been taken; lroom: the entries that the lists of the chunk have room for.  In single precision nmany[512] is not 0 if a group of k_solve_sg found no room (see more_room)
   int *manyq, *nmany;
   int lroom;
+  // ngpusphprec=2 (k_solve_sg): what the rounding of frec left out, and the mass; the tables of the kernel as cubics of r/h
+  const float4 *flo, *cubg, *cubw;
+  // k_solve_sg: the lowest level of the tree of boxes with up to SG_TOP nodes; the velocities in the order of the curve, and the masses; sgc: the groups taken, the records made, the entries of ulist,
+  // the records in recq
+  int ltop;
+  const float4 *v4;
+  int *sgc;
+  // All the particles are the rank's, on one device (lplace=1): the lists hold the place of a neighbour on the curve, from 1, instead of its number.  The records of the groups (Rec), their unions and
+  // the places of the neighbours in them (one byte for each entry of the lists, at the same place); the records whose first loop of the forces is left to k_rown; the results of that loop, made here
+  // if ownnow=1 (the velocities are there), with the table of the pressure (FView::cub) and its nav3
+  int lplace, ownnow, nav3, ucap;      // (ucap: the entries of ulist for each particle of the chunk)
+  Rec *recs;
+  int *ulist, *recq;
+  unsigned char *uidx;
+  float4 *own;
+  const float4 *cubf;
+  float f_hfloor, f_hnr, f_dxfrac, f_nnopt;      // the same in single precision
+  int samet;                       // hfloor is 0
 };
+
+// Numbers from one precision to the other by their bits (to single: rounded to the nearest; what is too small becomes 0): the device converts them with its units for double precision, of which most
+// devices have few
+__device__ __forceinline__ float flt_rn(double d)
+{
+  const unsigned long long b = (unsigned long long)__double_as_longlong(d), a = b & 0x7FFFFFFFFFFFFFFFULL;
+  const unsigned f = (unsigned)(a >> 29) - 0xC0000000u, r = f + (((unsigned)a & 0x1FFFFFFFu) + (f & 1u) > 0x10000000u ? 1u : 0u), e = (unsigned)(a >> 52);
+  return __uint_as_float(((unsigned)(b >> 32) & 0x80000000u) | (e <= 896u ? 0u : e >= 1151u ? 0x7f800000u : r));
+}
+__device__ __forceinline__ double dbl_of(float x)
+{
+  const unsigned b = __float_as_uint(x), e = (b >> 23) & 255u;
+  const unsigned hi = e == 0u ? 0u : e == 255u ? ((b & 0x7fffffu) ? 0x7ff80000u : 0x7ff00000u) : ((b & 0x7fffffffu) >> 3) + (896u << 20);
+  return __hiloint2double((int)((b & 0x80000000u) | hi), e == 0u || e == 255u ? 0 : (int)(b << 29));
+}
 
 // ---------------------------------------------------------------------------------------------------- the box of the particles
 __global__ void k_bbox(int n, const double *x, const double *y, const double *z, double *part)
@@ -385,6 +430,25 @@ __global__ void k_gather(int n, const int *perm, const double *x, const double *
   const int j = perm[k];
   rec[k] = make_d4(x[j], y[j], z[j], am[j]);
   frec[k] = make_float4((float)(x[j] - bb[0]), (float)(y[j] - bb[1]), (float)(z[j] - bb[2]), __uint_as_float(((unsigned)j << 1) | (u[j] != 0.0 ? 1u : 0u)));
+}
+
+// what the single precision copy leaves out (ngpusphprec=2), and the mass
+__global__ void k_gather_lo(int n, const int *perm, const double *x, const double *y, const double *z, const double *am, const double *bb, float4 *flo)
+{
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  const int j = perm[k];
+  const double p[3] = {x[j] - bb[0], y[j] - bb[1], z[j] - bb[2]};
+  flo[k] = make_float4((float)(p[0] - (double)(float)p[0]), (float)(p[1] - (double)(float)p[1]), (float)(p[2] - (double)(float)p[2]), (float)am[j]);
+}
+
+// the velocities (0: they are not there) in the order of the curve, and the mass
+__global__ void k_gather_v(int n, const int *perm, const double *vx, const double *vy, const double *vz, const float4 *flo, float4 *v4)
+{
+  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  const int j = perm[k];
+  v4[k] = vx ? make_float4((float)vx[j], (float)vy[j], (float)vz[j], flo[k].w) : make_float4(0.0f, 0.0f, 0.0f, flo[k].w);
 }
 
 // ---------------------------------------------------------------------------------------------------- the boxes
@@ -953,38 +1017,39 @@ __device__ bool bfun(const View &V, double xi, double yi, double zi, Cand &C, do
 // as the loops of solve_particle, so that it can be stopped after any evaluation and go on elsewhere with the same results (the warp that makes it together, below).
 // bfun is called from one place only, so the threads of a warp that are at different stages of their solves evaluate together: with a call in each of the three
 // loops a warp paid the first evaluation, the most trips of the loop of label 10 and the most trips of the loop of label 12 one after the other.
-struct SolveSt
+template <class T> struct SolveT
 {
-  double xl, xh, fl, dx, ezr, xacc, dxmax, h, hsol;
+  T xl, xh, fl, dx, ezr, xacc, dxmax, h, hsol;
   int neval, j;
   int phase;     // 0: the next evaluation is the first one; 1: the loop of label 10; 2: the loop of label 12; 3: done (hsol is the smoothing length without the floor); 4: failed
 };
+typedef SolveT<double> SolveSt;
 
 __device__ __forceinline__ double step_dt(const View &V) { return V.dtp ? *V.dtp : V.dt; }
 
-__device__ __forceinline__ void solve_init(const View &V, double hin, double divvi, SolveSt &S)
+template <class T> __device__ __forceinline__ void solve_begin(T h0, T divvi, T dt, T dxfrac, SolveT<T> &S)
 {
-  const double h0 = hin - V.hfloor, dt = step_dt(V);
-  S.xacc = 2.0e-6 * h0;
-  const double a1 = h0 * (1.0 + (divvi * dt) / 3.0);
-  const double hpguess = a1 > S.xacc ? a1 : S.xacc;
-  const double b1 = V.dxfrac * h0, b2 = fabs((h0 * divvi) * dt);
-  const double b3 = b1 > b2 ? b1 : b2, b4 = 0.5 * hpguess;
-  const double dxm = b3 < b4 ? b3 : b4;
+  S.xacc = T(2.0e-6) * h0;
+  const T a1 = h0 * (T(1.0) + (divvi * dt) / T(3.0));
+  const T hpguess = a1 > S.xacc ? a1 : S.xacc;
+  const T b1 = dxfrac * h0, b2 = fabs((h0 * divvi) * dt);
+  const T b3 = b1 > b2 ? b1 : b2, b4 = T(0.5) * hpguess;
+  const T dxm = b3 < b4 ? b3 : b4;
   S.xl = hpguess;
   S.dxmax = fabs(dxm);
   S.h = S.xl;
-  S.xh = 0.0; S.fl = 0.0; S.dx = 0.0; S.ezr = 0.0; S.hsol = 0.0;
+  S.xh = T(0.0); S.fl = T(0.0); S.dx = T(0.0); S.ezr = T(0.0); S.hsol = T(0.0);
   S.neval = 0; S.j = 0; S.phase = 0;
 }
+__device__ __forceinline__ void solve_init(const View &V, double hin, double divvi, SolveSt &S) { solve_begin<double>(hin - V.hfloor, divvi, step_dt(V), V.dxfrac, S); }
 
 // the start of an iteration of label 12 (the bisection when the Newton step leaves the bracket, the end of the solve when the step is small)
-__device__ __forceinline__ void solve_l12(SolveSt &S, double hnr)
+template <class T> __device__ __forceinline__ void solve_l12(SolveT<T> &S, T hnr)
 {
-  double xtol = hnr * S.xacc;
-  if ((S.ezr - S.xh) * (S.ezr - S.xl) >= 0.0)
+  T xtol = hnr * S.xacc;
+  if ((S.ezr - S.xh) * (S.ezr - S.xl) >= T(0.0))
   {
-    S.dx = 0.5 * (S.xh - S.xl);
+    S.dx = T(0.5) * (S.xh - S.xl);
     S.ezr = S.xl + S.dx;
     xtol = S.xacc;
   }
@@ -994,7 +1059,7 @@ __device__ __forceinline__ void solve_l12(SolveSt &S, double hnr)
 }
 
 // what is done with the value f of the function and its derivative df at S.h; sets S.h to the next point, or the phase to 3 or 4
-__device__ __forceinline__ void solve_post(SolveSt &S, double f, double df, double hnr)
+template <class T> __device__ __forceinline__ void solve_post(SolveT<T> &S, T f, T df, T hnr)
 {
   if (S.phase == 0)
   {
@@ -1002,10 +1067,10 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df, doub
     S.fl = f;
     S.dx = f / df;
     if (fabs(S.dx) < hnr * S.xacc) { S.hsol = S.xl - S.dx; S.phase = 3; return; }
-    if (S.fl == 0.0) { S.hsol = S.xl; S.phase = 3; return; }
+    if (S.fl == T(0.0)) { S.hsol = S.xl; S.phase = 3; return; }
     {
-      const double c1 = fabs(S.dx) < S.dxmax ? fabs(S.dx) : S.dxmax;
-      const double c2 = fabs(0.5 * S.xl);
+      const T c1 = fabs(S.dx) < S.dxmax ? fabs(S.dx) : S.dxmax;
+      const T c2 = fabs(T(0.5) * S.xl);
       S.dx = copysign(c1 < c2 ? c1 : c2, S.dx);
     }
     // label 10: the root is not yet bracketed, drift a little more
@@ -1019,10 +1084,10 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df, doub
     if (++S.neval > MAXEVAL) { S.phase = 4; return; }
     S.dx = f / df;
     if (fabs(S.dx) < hnr * S.xacc) { S.hsol = S.xh - S.dx; S.phase = 3; return; }
-    if (f == 0.0) { S.hsol = S.xh; S.phase = 3; return; }
+    if (f == T(0.0)) { S.hsol = S.xh; S.phase = 3; return; }
     S.dx = copysign(fabs(S.dx) < S.dxmax ? fabs(S.dx) : S.dxmax, S.dx);
     S.ezr = S.xh - S.dx;
-    if (S.fl * f > 0.0)
+    if (S.fl * f > T(0.0))
     {
       S.dx = copysign(S.dx, f);
       S.xl = S.xh;
@@ -1031,20 +1096,20 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df, doub
       return;
     }
     // the root is bracketed: xl must give a negative value
-    if (S.fl > 0.0) { const double xtmp = S.xh; S.xh = S.xl; S.xl = xtmp; }
+    if (S.fl > T(0.0)) { const T xtmp = S.xh; S.xh = S.xl; S.xl = xtmp; }
     S.j = 1;
     solve_l12(S, hnr);
     return;
   }
   // label 12
   if (++S.neval > MAXEVAL) { S.phase = 4; return; }
-  if (f < 0.0) S.xl = S.ezr; else S.xh = S.ezr;
+  if (f < T(0.0)) S.xl = S.ezr; else S.xh = S.ezr;
   S.dx = f / df;
   S.ezr = S.ezr - S.dx;
   if (++S.j > 50)
   {
     // the maximum number of iterations: the CPU code writes a warning and starts again from the middle of the bracket
-    S.dx = 0.5 * (S.xh - S.xl);
+    S.dx = T(0.5) * (S.xh - S.xl);
     S.ezr = S.xl + S.dx;
     S.j = 1;
   }
@@ -1443,25 +1508,682 @@ __global__ void __launch_bounds__(NTHR, NBLK) k_solve(View V)
   if (valid && F.flag && !left && V.manyq) V.manyq[atomicAdd(V.nmany, 1)] = tl;      // (k_many makes its record again)
 }
 
+// ---------------------------------------------------------------------------------------------------- the solve in single precision, by groups of particles (ngpusphprec=2)
+// The same smoothing lengths, densities and sums as k_solve, with the distances, the terms and the sums in single precision.  A position is the sum of two floats (frec and flo), so the difference of
+// two positions is right to the last bit of a float.  The candidates come in the order of the curve, which does not depend on the chunks or on the number of devices.
+// Most of the time of k_solve is the visit of the tree of boxes, one node after the other, each with a wait for the memory.  Here a warp does a group, SG_T particles that follow each other
+// on the curve.  It visits the tree once for all of them, a level after the other, with 64 nodes at a time; it reads the particles of the leaves that the group can need, 64 at a time too; those that
+// are near the box of the group are compared with the targets, and the ones that a target can need go in one table, the union (about 13 for each target, which has 38 candidates).  The threads of
+// the warp are divided among the targets and share their candidates in the sums.
+// A group that is not compact, or whose union has no room, is done in two halves; the radius of the search of a target whose smoothing length grows past it is made larger, and the group is done again.
+// What does not fit even alone is left to k_many.
+// Where all the particles are the rank's and there is one device (View::lplace) a group leaves a record (Rec) with its union and, for each target, which particles of the union are its neighbours: the
+// forces read a particle once for a group (k_rsum).  If the velocities are there it makes the sums of div v and curl v too.
+constexpr int SG_T = 8;            // the targets of a group
+constexpr int SG_POOL = 512;       // the candidates that a warp has room for, in equal parts for its targets
+constexpr int SG_PT = 96;          // the particles that wait to be compared with the targets
+constexpr int SG_FR = 256;         // the nodes of two levels of the visit that follow each other
+constexpr int SG_TOP = 64;         // the visit starts from the lowest level with no more nodes than these
+constexpr int SG_UN = 160;         // the particles of a union (a multiple of 32; their number in it is kept in a byte)
+constexpr int SG_ULIST = 48;       // the room for the unions, for each particle of a chunk
+constexpr int SGTHR = 128;
+constexpr int SG_BLK = 4;          // the blocks at work in a multiprocessor (see SgSh)
+constexpr float SG_GROW = 1.01f;   // the radius of the search over the one of the first guess of the smoothing length
+constexpr float SG_WIDE = 4.0f;    // a group is compact if half its largest side and its largest radius are together less than this many times its smallest radius
+
+struct Rec
+{
+  float cx, cy, cz;                // the centre of its targets (from the corner of the box of the particles)
+  int tl;                          // its first target (the place in the chunk)
+  int nt, mask;                    // how many follow it, itself too: 8, 4, 2 or 1; the ones that are done, in bits
+  int nu, uo;                      // the particles of its union, and where they start in ulist.  A target alone has none: its list is the union
+};
+// The room for the records, for each particle: a group whose lists do not fit leaves its record, with nobody in the mask, and then each of its particles has one for itself (k_many, k_rpatch)
+constexpr int SG_RECS = 2;
+// What a warp keeps in the shared memory: 5760 bytes.  A multiprocessor has 100 kB, of which a block takes 1 kB more than it asks for: with up to 6144 bytes for a warp there are four blocks of four
+// warps at work in it, else three; most of the time of a warp is spent waiting for its own last operation, so more of them do more
+struct SgSh
+{
+  union
+  {
+    struct
+    {
+      unsigned char cq[SG_POOL];   // which particle of the union a candidate is, and at the end the neighbours
+      union
+      {
+        struct
+        {
+          float4 pt[SG_PT];        // x y z from the centre of the group and, as bits, twice the place on the curve, plus 1 if it is gas
+          int fr[SG_FR];           // the nodes of the visit, and at its end the leaves
+        } v;
+        float4 uv[SG_UN];          // after the visit: the velocity and the mass of the particles of the union
+      };
+    };
+    float cd[SG_POOL];             // (a target alone, which has no use for cq and pt) the squared distance of a candidate
+  };
+  union
+  {
+    float4 un[SG_UN];              // the particles of the union, as in pt
+    int pl[SG_POOL];               // (a target alone) for each candidate the number that is in the last place of pt
+  };
+  float4 tg[SG_T];                 // the targets: the place from the centre and the squared radius of the search
+};
+static_assert(sizeof(SgSh) <= 6144 && offsetof(SgSh, v.fr) >= SG_POOL * sizeof(float), "the shared memory of k_solve_sg");
+static_assert(LEAF == 8 && BR == 4 && SG_T == 8 && SG_UN % 32 == 0 && SG_UN <= 256, "k_solve_sg shares the threads of a warp among 8 particles and 4 nodes");
+
+__device__ __forceinline__ float cubic_f(const float4 &c, float q) { return fmaf(fmaf(fmaf(c.w, q, c.z), q, c.y), q, c.x); }
+__device__ __forceinline__ float sqrt_a(float x)
+{
+  float y;
+  asm("sqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float rsqrt_a(float x)
+{
+  float y;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+__device__ __forceinline__ float rcp_a(float x)
+{
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+// the two nodes q0 and q1 of the tree of boxes: is their squared distance from the box (lo,hi) up to R2?
+__device__ __forceinline__ void sg_near(const View &V, int q0, int q1, const float3 &lo, const float3 &hi, float R2, bool &h0, bool &h1)
+{
+  const float4 a = V.box[2 * q0], b = V.box[2 * q0 + 1], c = V.box[2 * q1], d = V.box[2 * q1 + 1];
+  const float ax = fmaxf(fmaxf(a.x - hi.x, lo.x - b.x), 0.0f), ay = fmaxf(fmaxf(a.y - hi.y, lo.y - b.y), 0.0f), az = fmaxf(fmaxf(a.z - hi.z, lo.z - b.z), 0.0f);
+  const float cx = fmaxf(fmaxf(c.x - hi.x, lo.x - d.x), 0.0f), cy = fmaxf(fmaxf(c.y - hi.y, lo.y - d.y), 0.0f), cz = fmaxf(fmaxf(c.z - hi.z, lo.z - d.z), 0.0f);
+  h0 = fmaf(ax, ax, fmaf(ay, ay, az * az)) <= R2;
+  h1 = fmaf(cx, cx, fmaf(cy, cy, cz * cz)) <= R2;
+}
+
+// the particle at a place of the curve, from the centre of a group (as SgSh::pt)
+__device__ __forceinline__ float4 from_centre(const float4 &f, const float4 &g, int p, float cx, float cy, float cz)
+{
+  return make_float4((f.x - cx) + g.x, (f.y - cy) + g.y, (f.z - cz) + g.z, __uint_as_float((unsigned)p << 1 | (__float_as_uint(f.w) & 1u)));
+}
+
+// The functions of the kernel by their formulas, in place of the tables (AN: template parameter of the kernels that go by groups): those of the Wendland C4 kernel (nkernel=2) and of the function g of
+// kernels.f (gflag=1), both the default.  The tables that the CPU sent say if they are those (form_same).  A table is read from the memory by each pair, at a place of its own; the formulas take
+// about as many operations as the interpolation, and leave the first cache to the particles.  q is r/(2h), from 0 to 1, and p is 1-q:
+//   w h^3 = C4N p^6 (1 + 6 q + 35/3 q^2)        dw/dr h^5/r = C4D p^5 (1 + 5 q)        dw/dh h^4 = C4H p^5 (-9 - 45 q + 5 q^2 + 385 q^3)        dphi/dh = C4P p^7 (1 + 7 q + 19 q^2 + 21 q^3)
+//   g = 1 - s^4 (1 - 4/5 s + s^2/6) + t^4 (1 - 8/5 t + 2/3 t^2)        dg/du u = -8 q (2-s)^2 (s^3 - 4 t^3)        with u = r/h = 2q, s = 8q-6 and t = 8q-7, each 0 if it is less
+// (g is the integral of the cubic spline: 1 up to r = 1.5 h)
+constexpr double C4N = 495.0 / (256.0 * 3.1415926535897932384626), C4D = -14.0 / 3.0 * C4N, C4H = C4N / 3.0, C4P = 55.0 / 32.0;
+template <class T> __host__ __device__ __forceinline__ T fma_t(T a, T b, T c);
+template <> __host__ __device__ __forceinline__ float fma_t<float>(float a, float b, float c) { return fmaf(a, b, c); }
+template <> __host__ __device__ __forceinline__ double fma_t<double>(double a, double b, double c) { return fma(a, b, c); }
+template <class T> __host__ __device__ __forceinline__ T pos_t(T a) { return a > (T)0 ? a : (T)0; }
+template <> __host__ __device__ __forceinline__ float pos_t<float>(float a) { return fmaxf(a, 0.0f); }
+template <class T> __host__ __device__ __forceinline__ T c4_w(T q) { return fma_t<T>(fma_t<T>((T)(35.0 / 3.0), q, (T)6), q, (T)1); }
+template <class T> __host__ __device__ __forceinline__ T c4_h(T q) { return fma_t<T>(fma_t<T>(fma_t<T>((T)385, q, (T)5), q, (T)-45), q, (T)-9); }
+template <class T> __host__ __device__ __forceinline__ T c4_p(T q) { return fma_t<T>(fma_t<T>(fma_t<T>((T)21, q, (T)19), q, (T)7), q, (T)1); }
+// (2-s)^2 (s^3 - 4 t^3)
+template <class T> __host__ __device__ __forceinline__ T g1_d(T s, T t)
+{
+  const T v = (T)2 - s;
+  return (v * v) * fma_t<T>((T)-4 * t, t * t, (s * s) * s);
+}
+template <class T> __host__ __device__ __forceinline__ void g1_st(T q, T &s, T &t) { s = pos_t<T>(fma_t<T>((T)8, q, (T)-6)); t = pos_t<T>(fma_t<T>((T)8, q, (T)-7)); }
+template <class T> __host__ __device__ __forceinline__ T g1_g(T s, T t)
+{
+  const T s2 = s * s, t2 = t * t;
+  return fma_t<T>(t2 * t2, fma_t<T>(fma_t<T>((T)(2.0 / 3.0), t, (T)-1.6), t, (T)1), fma_t<T>(-(s2 * s2), fma_t<T>(fma_t<T>((T)(1.0 / 6.0), s, (T)-0.8), s, (T)1), (T)1));
+}
+// are the tables (functions of (r/h)^2, nt entries, the last one the guard) those of the formulas?  which: 0 g, 1 dg/du u, 2 w, 3 dw/dh, 4 dphi/dh, 5 dw/dr/r, 6 dg/du/u
+bool form_same(const double *tab, size_t nt, int which)
+{
+  for (size_t k = 0; k + 1 < nt; k++)
+  {
+    const double u = sqrt(4.0 * (double)k / (double)(nt - 2)), q = 0.5 * u, p = 1.0 - q, p5 = p * p * p * p * p;
+    double s, t;
+    g1_st<double>(q, s, t);
+    const double d = g1_d<double>(s, t);
+    const double f = which == 0 ? g1_g<double>(s, t) : which == 1 ? -8.0 * q * d : which == 2 ? C4N * p5 * p * c4_w<double>(q) : which == 3 ? C4H * p5 * c4_h<double>(q) :
+                     which == 4 ? C4P * p5 * p * p * c4_p<double>(q) : which == 5 ? C4D * p5 * (1.0 + 5.0 * q) : q > 0.0 ? -2.0 * d / q : 0.0;
+    if (!(fabs(tab[k] - f) < 1.0e-12)) return false;
+  }
+  return true;
+}
+
+// the terms of curl v and of div v (but for the factor 1/(rho h^5)) that the target t with the velocity vt has from its neighbour x with the velocity and the mass v, and the least variable of the
+// viscosity (but for the smoothing length; 0 if no neighbour comes nearer)
+// (AN: xu is 1/(2h), else NCUB/(2h), and own_end has the factor of the formula)
+template <bool AN>
+__device__ __forceinline__ void own_pair(const float4 *cub, int nav3, const float4 &t, const float4 &vt, float xu, const float4 &x, const float4 &v, float *S, float &wm)
+{
+  const float dx = t.x - x.x, dy = t.y - x.y, dz = t.z - x.z, ux = vt.x - v.x, uy = vt.y - v.y, uz = vt.z - v.z;
+  const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz)), dv = fmaf(dx, ux, fmaf(dy, uy, dz * uz)), r = sqrt_a(r2);
+  if ((__float_as_uint(x.w) & 1u) == 0u) return;
+  float m;
+  if (AN)
+  {
+    const float q = r * xu, p = 1.0f - q, p2 = p * p;
+    m = (v.w * ((p2 * p2) * p)) * fmaf(5.0f, q, 1.0f);
+  }
+  else
+  {
+    const float y = fminf(r * xu, NCUB - 0.00002f);
+    const int it = (int)y;
+    m = v.w * cubic_f(cub[2 * it], y - (float)it);
+  }
+  S[0] = fmaf(m, fmaf(dz, uy, -(dy * uz)), S[0]);
+  S[1] = fmaf(m, fmaf(dx, uz, -(dz * ux)), S[1]);
+  S[2] = fmaf(m, fmaf(dy, ux, -(dx * uy)), S[2]);
+  S[3] = fmaf(-m, dv, S[3]);
+  if (dv < 0.0f && r2 > 0.0f) wm = fminf(wm, dv * rcp_a(nav3 ? r : r2));
+}
+template <bool AN>
+__device__ __forceinline__ float4 own_end(const float *S, float wm)
+{
+  const float c = sqrtf(fmaf(S[0], S[0], fmaf(S[1], S[1], S[2] * S[2])));
+  return make_float4(AN ? (float)-C4D * c : c, AN ? (float)C4D * S[3] : S[3], wm, 0.0f);
+}
+
+// The particles that wait (all of them, 32 at a time) against the targets of a group: those that some target needs go in the union, and each target has the list of its candidates, in the order in
+// which they come.  A thread has a particle and compares it with all the targets: the operations on bits, of which a device does few at a time, are one set for 32 particles.  NT: the targets of the
+// group if they are known (0: they are nt)
+template <int NT>
+__device__ __forceinline__ void sg_test(SgSh &S, int all, int nt, int slotv, int lane, unsigned below, int *nc8, int &nu)
+{
+  const unsigned full = 0xffffffffu;
+  const int slot = NT ? SG_POOL / (NT ? NT : 1) : slotv, m = NT ? NT : SG_T;
+  for (int r = 0; r < all; r += 32)
+  {
+    const int z = r + lane;
+    const float4 x = S.v.pt[min(z, SG_PT - 1)];
+    const bool ok = z < all;
+    bool in[SG_T], any = false;
+#pragma unroll
+    for (int k = 0; k < m; k++)
+    {
+      in[k] = false;
+      if (!NT && k >= nt) continue;
+      const float4 g = S.tg[k];
+      const float dx = x.x - g.x, dy = x.y - g.y, dz = x.z - g.z;
+      in[k] = ok && fmaf(dx, dx, fmaf(dy, dy, dz * dz)) <= g.w;
+      any = any || in[k];
+    }
+    const unsigned um = __ballot_sync(full, any);
+    const int q = nu + __popc(um & below);
+    if (any && q < SG_UN) S.un[q] = x;
+    nu += __popc(um);
+#pragma unroll
+    for (int k = 0; k < m; k++)
+    {
+      if (!NT && k >= nt) continue;
+      const unsigned hb = __ballot_sync(full, in[k]);
+      const int c = nc8[k] + __popc(hb & below);
+      if (in[k] && c < slot) S.cq[k * slot + c] = (unsigned char)q;
+      nc8[k] += __popc(hb);
+    }
+  }
+}
+
+// candidate number z of the target t (ok: there is one with this number; if not the result means nothing): its squared distance, which one of the union it is (alone: the number in pl), whether it is gas
+__device__ __forceinline__ float sg_cand(const SgSh &S, bool alone, int at, int z, bool ok, const float4 &t, int &c, bool &gj)
+{
+  c = 0;
+  if (alone)
+  {
+    float d = 0.0f;
+    if (ok) { c = S.pl[z]; d = S.cd[z]; }
+    gj = (c & 1) != 0;
+    return d;
+  }
+  if (ok) c = S.cq[at + z];
+  const float4 x = S.un[c];
+  const float dx = x.x - t.x, dy = x.y - t.y, dz = x.z - t.z;
+  gj = (__float_as_uint(x.w) & 1u) != 0u;
+  return fmaf(dx, dx, fmaf(dy, dy, dz * dz));
+}
+
+template <bool AN>
+__global__ void __launch_bounds__(SGTHR, SG_BLK) k_solve_sg(View V)
+{
+  __shared__ SgSh sh[SGTHR / 32];
+  SgSh &S = sh[threadIdx.x >> 5];
+  const unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x & 31;
+  const unsigned below = (1u << lane) - 1u;
+  const int first = (int)(((long long)(*V.ntgt) * V.dev) / V.ndev) + V.tbase;
+  // (the conversions between the two precisions are made by the bits, flt_rn and dbl_of: in most devices one instruction in double precision takes the time of tens of others, for the whole group)
+  const float edge = 1.0e-6f * (float)V.bb[6], dt = (float)step_dt(V), hfl = V.f_hfloor, hnr = V.f_hnr, dxf = V.f_dxfrac, nno = V.f_nnopt;
+  const bool samet = V.samet != 0;
+  int w0 = 0, t0 = SG_T, nt = SG_T;      // the group, its targets from t0 on are to be done, nt at a time
+  for (;;)
+  {
+    if (t0 >= SG_T || w0 + t0 >= V.cn)
+    {
+      w0 = lane == 0 ? atomicAdd(V.sgc, 1) : 0;
+      w0 = __shfl_sync(full, w0, 0) * SG_T;
+      if (w0 >= V.cn) return;
+      t0 = 0; nt = SG_T;
+    }
+    // the target of the thread, and the threads that have the same one
+    const bool alone = nt == 1;
+    const int tb = 31 - __clz(nt), me = lane & (nt - 1), j0 = lane >> tb, npl = 32 >> tb, slot = SG_POOL >> tb, at = me * slot, tl = w0 + t0 + me;
+    const unsigned one = nt == 8 ? 0x01010101u : nt == 4 ? 0x11111111u : nt == 2 ? 0x55555555u : full, mine = alone ? full : one << me;
+    const bool valid = tl < V.cn;
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f), b = a, vt = a;
+    int i = -1;
+    bool gas = false, on = false, left = false;
+    double hin = 0.0;
+    float divvi = 0.0f, R = 0.0f, hg = 0.0f;
+    if (valid)
+    {
+      const int k = V.tgt[first + tl];
+      a = V.frec[k];
+      b = V.flo[k];
+      if (V.ownnow) vt = V.v4[k];
+      i = (int)(__float_as_uint(a.w) >> 1);
+      gas = (__float_as_uint(a.w) & 1u) != 0u;
+      hin = V.hp[i - V.nlow];
+      left = V.flagmod > 0 && (i + 1) % V.flagmod == 0;
+      float hs = flt_rn(hin);
+      if (gas)
+      {
+        // (as load_start)
+        divvi = flt_rn(V.divv[i - V.nlow]);
+        hg = samet ? hs : flt_rn(hin - V.hfloor);
+        const float hguess0 = hg * (1.0f + (divvi * dt) / 3.0f);
+        hs = (hguess0 > 2.0e-6f * hg ? hguess0 : 2.0e-6f * hg) + hfl;
+      }
+      R = 2.0f * hs * SG_GROW;
+      on = !left && R * R < 1.0e30f;
+    }
+    bool good = false, done = false;       // the target has its smoothing length; the group is over (else it is done in halves)
+    double hfin = hin;
+    float r2f = 0.0f, cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    float4 t = a;            // the target from the centre
+    int cnt = 0, nu = 0;     // its candidates; the particles of the union
+    for (int again = 0; again < 12; again++)
+    {
+      // the box of the targets
+      float3 lo = make_float3(1.0e30f, 1.0e30f, 1.0e30f), hi = make_float3(-1.0e30f, -1.0e30f, -1.0e30f);
+      float Rm = 0.0f, Rl = 1.0e30f;
+      if (on) { lo.x = hi.x = a.x; lo.y = hi.y = a.y; lo.z = hi.z = a.z; Rm = Rl = R; }
+      for (int o = 1; o < nt; o <<= 1)
+      {
+        lo.x = fminf(lo.x, __shfl_xor_sync(full, lo.x, o)); lo.y = fminf(lo.y, __shfl_xor_sync(full, lo.y, o)); lo.z = fminf(lo.z, __shfl_xor_sync(full, lo.z, o));
+        hi.x = fmaxf(hi.x, __shfl_xor_sync(full, hi.x, o)); hi.y = fmaxf(hi.y, __shfl_xor_sync(full, hi.y, o)); hi.z = fmaxf(hi.z, __shfl_xor_sync(full, hi.z, o));
+        Rm = fmaxf(Rm, __shfl_xor_sync(full, Rm, o)); Rl = fminf(Rl, __shfl_xor_sync(full, Rl, o));
+      }
+      if (!(Rm > 0.0f)) { done = true; break; }      // (no target)
+      cx = 0.5f * (lo.x + hi.x); cy = 0.5f * (lo.y + hi.y); cz = 0.5f * (lo.z + hi.z);
+      const float ex = 0.5f * (hi.x - lo.x), ey = 0.5f * (hi.y - lo.y), ez = 0.5f * (hi.z - lo.z);
+      if (!alone && fmaxf(fmaxf(ex, ey), ez) + Rm > SG_WIDE * Rl) break;
+      // (the margins: the rounding of the corners of the boxes, of the centre and of the positions from it)
+      const float Rw = Rm * (1.0f + 1.0e-5f) + edge, Rw2 = Rw * Rw;
+      // the visit
+      bool fits = true;
+      int nc = 0, l = V.ltop, fb = 0, fs = 1;      // (the leaf number k that it finds is in fr[fb + fs * k])
+      __syncwarp();
+      {
+        const int m = V.lcnt[l], n0 = lane, n1 = lane + 32;
+        bool h0, h1;
+        sg_near(V, V.loff[l] + min(n0, m - 1), V.loff[l] + min(n1, m - 1), lo, hi, Rw2, h0, h1);
+        h0 = h0 && n0 < m; h1 = h1 && n1 < m;
+        const unsigned m0 = __ballot_sync(full, h0), m1 = __ballot_sync(full, h1);
+        const int k0 = __popc(m0);
+        if (h0) S.v.fr[__popc(m0 & below)] = n0;
+        if (h1) S.v.fr[k0 + __popc(m1 & below)] = n1;
+        nc = k0 + __popc(m1);
+      }
+      while (l > 0 && fits)
+      {
+        l--;
+        const int gb = SG_FR - 1 - fb, gs = -fs, m = V.lcnt[l], off = V.loff[l];      // (the nodes of the next level start from the other end)
+        int nn = 0;
+        __syncwarp();
+        for (int p = 0; p < nc; p += 16)
+        {
+          const int p0 = p + (lane >> 2), p1 = p0 + 8;
+          const int n0 = BR * S.v.fr[fb + fs * min(p0, nc - 1)] + (lane & 3), n1 = BR * S.v.fr[fb + fs * min(p1, nc - 1)] + (lane & 3);
+          bool h0, h1;
+          sg_near(V, off + min(n0, m - 1), off + min(n1, m - 1), lo, hi, Rw2, h0, h1);
+          h0 = h0 && p0 < nc && n0 < m; h1 = h1 && p1 < nc && n1 < m;
+          const unsigned m0 = __ballot_sync(full, h0), m1 = __ballot_sync(full, h1);
+          const int k0 = __popc(m0), kk = k0 + __popc(m1);
+          if (nc + nn + kk > SG_FR) { fits = false; break; }
+          if (h0) S.v.fr[gb + gs * (nn + __popc(m0 & below))] = n0;
+          if (h1) S.v.fr[gb + gs * (nn + k0 + __popc(m1 & below))] = n1;
+          nn += kk;
+        }
+        nc = nn; fb = gb; fs = gs;
+      }
+      __syncwarp();
+      if (!fits) break;
+      // the candidates
+      const float Rc2 = on ? R * R : -1.0f;
+      t.x = (a.x - cx) + b.x; t.y = (a.y - cy) + b.y; t.z = (a.z - cz) + b.z;
+      const float sx = alone ? t.x : 0.0f, sy = alone ? t.y : 0.0f, sz = alone ? t.z : 0.0f;      // (a target that is alone is not at the centre, which is its position rounded to a float)
+      int np = 0;
+      cnt = 0; nu = 0;
+      int nc8[SG_T];      // (how many candidates each target has so far, for all the threads)
+#pragma unroll
+      for (int k = 0; k < SG_T; k++) nc8[k] = 0;
+      if (j0 == 0) S.tg[me] = make_float4(t.x, t.y, t.z, Rc2);
+      for (int p = 0; p < nc; p += 8)
+      {
+        const int q0 = p + (lane >> 3), q1 = q0 + 4;
+        const int s0 = LEAF * S.v.fr[fb + fs * min(q0, nc - 1)] + (lane & 7), s1 = LEAF * S.v.fr[fb + fs * min(q1, nc - 1)] + (lane & 7);
+        const float4 f0 = V.frec[min(s0, V.n - 1)], f1 = V.frec[min(s1, V.n - 1)], g0 = V.flo[min(s0, V.n - 1)], g1 = V.flo[min(s1, V.n - 1)];
+        const float4 x0 = from_centre(f0, g0, s0, cx, cy, cz), x1 = from_centre(f1, g1, s1, cx, cy, cz);
+        const float ax = fmaxf(fabsf(x0.x - sx) - ex, 0.0f), ay = fmaxf(fabsf(x0.y - sy) - ey, 0.0f), az = fmaxf(fabsf(x0.z - sz) - ez, 0.0f);
+        const float bx = fmaxf(fabsf(x1.x - sx) - ex, 0.0f), by = fmaxf(fabsf(x1.y - sy) - ey, 0.0f), bz = fmaxf(fabsf(x1.z - sz) - ez, 0.0f);
+        const float d0 = fmaf(ax, ax, fmaf(ay, ay, az * az)), d1 = fmaf(bx, bx, fmaf(by, by, bz * bz)), Rn = alone ? Rc2 : Rw2;
+        const bool h0 = q0 < nc && s0 < V.n && d0 <= Rn, h1 = q1 < nc && s1 < V.n && d1 <= Rn;
+        const unsigned m0 = __ballot_sync(full, h0), m1 = __ballot_sync(full, h1);
+        const int k0 = __popc(m0);
+        if (alone)
+        {
+          // (these are its candidates)
+          const unsigned c0 = __float_as_uint(x0.w), c1 = __float_as_uint(x1.w);
+          const int z0 = cnt + __popc(m0 & below), z1 = cnt + k0 + __popc(m1 & below);
+          if (h0 && z0 < slot) { S.cd[z0] = d0; S.pl[z0] = (int)c0; }
+          if (h1 && z1 < slot) { S.cd[z1] = d1; S.pl[z1] = (int)c1; }
+          cnt += k0 + __popc(m1);
+          continue;
+        }
+        if (h0) S.v.pt[np + __popc(m0 & below)] = x0;
+        if (h1) S.v.pt[np + k0 + __popc(m1 & below)] = x1;
+        np += k0 + __popc(m1);
+        __syncwarp();
+        // 32 of them at a time (the last time those that there are)
+        const int all = p + 8 >= nc ? np : np & ~31;
+        if (nt == SG_T) sg_test<SG_T>(S, all, nt, slot, lane, below, nc8, nu);
+        else sg_test<0>(S, all, nt, slot, lane, below, nc8, nu);
+        // (those that wait go to the start)
+        if (all > 0 && lane < np - all) S.v.pt[lane] = S.v.pt[all + lane];
+        np -= all;
+        __syncwarp();
+      }
+      __syncwarp();
+      if (!alone)
+#pragma unroll
+        for (int k = 0; k < SG_T; k++) if (me == k) cnt = nc8[k];
+      if (nu > SG_UN || __any_sync(full, cnt > slot)) break;
+      // the solve
+      good = on;
+      float wide = 0.0f;        // the squared radius that the search must reach, if it did not
+      SolveT<float> T;
+      T.phase = 3; T.hsol = 0.0f;
+      if (good && gas) solve_begin<float>(hg, divvi, dt, dxf, T);
+      for (;;)
+      {
+        const bool ev = good && T.phase < 3;
+        if (!__any_sync(full, ev)) break;
+        float wn = 0.0f, om = 0.0f;
+        const float r2 = 4.0f * (T.h * T.h);
+        if (ev && r2 > Rc2) { wide = r2; good = false; }
+        else if (ev)
+        {
+          const float xu = (AN ? 0.5f : 0.5f * NCUB) / T.h;
+          for (int k = j0; k < cnt; k += 4 * npl)
+          {
+            float d[4];
+            bool gj[4];
+#pragma unroll
+            for (int u = 0; u < 4; u++) { int c; d[u] = sg_cand(S, alone, at, k + u * npl, k + u * npl < cnt, t, c, gj[u]); }
+#pragma unroll
+            for (int u = 0; u < 4; u++)
+            {
+              const bool in = k + u * npl < cnt && gj[u] && d[u] < r2;
+              if (AN)
+              {
+                const float q = sqrt_a(in ? d[u] : 0.0f) * xu;
+                float s, t1;
+                g1_st<float>(q, s, t1);
+                const float gg = g1_g<float>(s, t1), e = q * g1_d<float>(s, t1);
+                if (in) { wn += gg; om += e; }      // (without the 8)
+                continue;
+              }
+              const float x = fminf(sqrt_a(in ? d[u] : 0.0f) * xu, NCUB - 0.00002f);
+              const int it = (int)x;
+              const float q = x - (float)it;
+              const float4 g = V.cubg[2 * it], e = V.cubg[2 * it + 1];
+              if (in) { wn += cubic_f(g, q); om -= cubic_f(e, q); }
+            }
+          }
+        }
+        for (int o = nt; o < 32; o <<= 1) { wn += __shfl_xor_sync(full, wn, o); om += __shfl_xor_sync(full, om, o); }
+        if (AN) om *= 8.0f;
+        if (ev && good) solve_post<float>(T, wn - nno, om / T.h, hnr);
+      }
+      if (gas && T.phase != 3) good = false;
+      if (good)
+      {
+        if (gas) hfin = samet ? dbl_of(T.hsol) : (double)T.hsol + V.hfloor;
+        const float h = flt_rn(hfin);
+        r2f = 4.0f * (h * h);
+        if (r2f > Rc2) { wide = r2f; good = false; }
+      }
+      // (a radius was too short: the group again, with a larger one)
+      const bool more = wide > 0.0f && wide < 1.0e30f;
+      if (__any_sync(full, more)) { if (more) R = sqrtf(wide) * SG_GROW; hfin = hin; good = false; continue; }
+      done = true;
+      break;
+    }
+    if (!done && !alone) { nt >>= 1; continue; }
+    if (!done) good = false;
+    if (!good) { hfin = hin; r2f = 0.0f; }
+    // the velocities and the masses of the union
+    if (!alone)
+    {
+      float4 q[SG_UN / 32];
+#pragma unroll
+      for (int u = 0; u < SG_UN / 32; u++) { const int k = 32 * u + lane; q[u] = V.v4[k < nu ? __float_as_uint(S.un[k].w) >> 1 : 0u]; }
+      __syncwarp();
+#pragma unroll
+      for (int u = 0; u < SG_UN / 32; u++) S.uv[32 * u + lane] = q[u];
+      __syncwarp();
+    }
+    // the sums; the neighbours go to the start of cq (or of pl)
+    float rho = 0.0f, omg = 0.0f, om0 = 0.0f, psi = 0.0f, wn = 0.0f;
+    int nn = 0, most = good ? cnt : 0;
+    for (int o = 1; o < nt; o <<= 1) most = max(most, __shfl_xor_sync(full, most, o));
+    const float h = flt_rn(hfin), ht = samet ? h : flt_rn(hfin - V.hfloor), h2 = h * h, xu = (AN ? 0.5f : 0.5f * NCUB) / h, xut = (AN ? 0.5f : 0.5f * NCUB) / ht;
+    for (int k = j0; k - j0 < most; k += 4 * npl)
+    {
+      float d[4], am[4];
+      int c[4];
+      bool in[4], gas_j[4];
+#pragma unroll
+      for (int u = 0; u < 4; u++)
+      {
+        const int z = k + u * npl;
+        in[u] = good && z < cnt;
+        d[u] = sg_cand(S, alone, at, z, in[u], t, c[u], gas_j[u]);
+        in[u] = in[u] && d[u] < r2f;
+        if (!in[u]) c[u] = 0;
+      }
+#pragma unroll
+      for (int u = 0; u < 4; u++) am[u] = alone ? V.flo[c[u] >> 1].w : S.uv[c[u]].w;
+#pragma unroll
+      for (int u = 0; u < 4; u++)
+      {
+        const unsigned hm = __ballot_sync(full, in[u]) & mine;
+        if (in[u])
+        {
+          const int z = nn + __popc(hm & below);
+          if (alone) S.pl[z] = c[u];
+          else S.cq[at + z] = (unsigned char)c[u];
+        }
+        nn += __popc(hm);
+        const bool gj = gas_j[u];
+        if (AN)
+        {
+          if (in[u] && (gas || gj))
+          {
+            const float q = sqrt_a(d[u]) * xu, p = 1.0f - q, p2 = p * p, m5 = am[u] * ((p2 * p2) * p), m6 = m5 * p;
+            if (gj) rho = fmaf(m6, c4_w<float>(q), rho);
+            if (gas)
+            {
+              if (gj) omg = fmaf(m5, c4_h<float>(q), omg);
+              if (V.nselfg == 1 || !gj) psi = fmaf(m6 * p, c4_p<float>(q), psi);
+              if (gj)
+              {
+                // (hfloor is 0: one smoothing length)
+                float s, t1;
+                g1_st<float>(q, s, t1);
+                wn += g1_g<float>(s, t1);
+                om0 += q * g1_d<float>(s, t1);
+              }
+            }
+          }
+          continue;
+        }
+        if (in[u] && (gas || gj))
+        {
+          const float r = sqrt_a(d[u]), x = fminf(r * xu, NCUB - 0.00002f);
+          const int it = (int)x;
+          const float q = x - (float)it;
+          const float4 cw = V.cubw[3 * it], cd1 = V.cubw[3 * it + 1], cf = V.cubw[3 * it + 2];
+          if (gj) rho += am[u] * cubic_f(cw, q);
+          if (gas)
+          {
+            if (gj) omg += am[u] * cubic_f(cd1, q);
+            if (V.nselfg == 1 || !gj) psi += am[u] * cubic_f(cf, q);
+            const float xt = samet ? x : r * xut;
+            if (gj && xt < (float)NCUB)
+            {
+              const int itt = (int)xt;
+              const float qt = xt - (float)itt;
+              wn += cubic_f(V.cubg[2 * itt], qt);
+              om0 -= cubic_f(V.cubg[2 * itt + 1], qt);
+            }
+          }
+        }
+      }
+    }
+    for (int o = nt; o < 32; o <<= 1)
+    {
+      rho += __shfl_xor_sync(full, rho, o); omg += __shfl_xor_sync(full, omg, o); psi += __shfl_xor_sync(full, psi, o);
+      wn += __shfl_xor_sync(full, wn, o); om0 += __shfl_xor_sync(full, om0, o);
+    }
+    if (AN) { rho *= (float)C4N; omg *= (float)C4H; psi *= (float)C4P; om0 *= 8.0f; }
+    __syncwarp();
+    // div v and curl v (the same loop as that of k_rown: the same bits)
+    if (V.ownnow)
+    {
+      float W[4] = {0.0f, 0.0f, 0.0f, 0.0f}, wm = 0.0f;
+      for (int k = j0; k < nn; k += npl)
+      {
+        if (alone)
+        {
+          const int p = S.pl[k] >> 1;
+          own_pair<AN>(V.cubf, V.nav3, t, vt, xu, from_centre(V.frec[p], V.flo[p], p, cx, cy, cz), V.v4[p], W, wm);
+        }
+        else
+        {
+          const int c = S.cq[at + k];
+          own_pair<AN>(V.cubf, V.nav3, t, vt, xu, S.un[c], S.uv[c], W, wm);
+        }
+      }
+      for (int o = nt; o < 32; o <<= 1)
+      {
+#pragma unroll
+        for (int q = 0; q < 4; q++) W[q] += __shfl_xor_sync(full, W[q], o);
+        wm = fminf(wm, __shfl_xor_sync(full, wm, o));
+      }
+      if (j0 == 0 && valid) V.own[V.tbase + tl] = own_end<AN>(W, wm);
+    }
+    // the places of the lists (those of the targets of a group follow each other), of the union and of the record
+    int off = 0, total = nn, mask = good ? 1 << me : 0;
+    for (int o = 1; o < nt; o <<= 1)
+    {
+      const int y = __shfl_xor_sync(full, total, o);
+      if (me & o) off += y;
+      total += y;
+      mask |= __shfl_xor_sync(full, mask, o);
+    }
+    int at3 = 0;
+    if (lane < (V.recs ? 3 : 1) && total > 0) at3 = atomicAdd(lane == 0 ? V.ltot : lane == 1 ? V.sgc + 1 : V.sgc + 2, lane == 0 ? total : lane == 1 ? 1 : alone ? 0 : nu);
+    const int base = __shfl_sync(full, at3, 0), ir = __shfl_sync(full, at3, 1), uo = __shfl_sync(full, at3, 2);
+    const bool nou = V.recs && !alone && uo + nu > V.cn * V.ucap;
+    if (base + total > V.lroom || nou)
+    {
+      // (the call is made again with more room: see more_room)
+      good = false; nn = 0; mask = 0;
+      if (lane == 0) atomicMax(V.nmany + 512, nou ? uo + nu : 1);
+    }
+    for (int k = j0; k < nn; k += npl)
+    {
+      const int c = alone ? S.pl[k] >> 1 : (int)(__float_as_uint(S.un[S.cq[at + k]].w) >> 1);
+      V.list[base + off + k] = (V.lplace ? c : (int)(__float_as_uint(V.frec[c].w) >> 1)) + 1;
+      if (V.recs && !alone) V.uidx[base + off + k] = S.cq[at + k];
+    }
+    if (V.recs && total > 0)
+    {
+      if (!alone && mask) for (int k = lane; k < nu; k += 32) V.ulist[uo + k] = (int)(__float_as_uint(S.un[k].w) >> 1);
+      if (lane == 0)
+      {
+        Rec q;
+        q.cx = cx; q.cy = cy; q.cz = cz; q.tl = w0 + t0; q.nt = nt; q.mask = mask; q.nu = mask ? nu : 0; q.uo = uo;      // (without room there is no union to read)
+        V.recs[ir] = q;
+      }
+    }
+    if (j0 == 0 && valid)
+    {
+      SphOut o;
+      o.hp = good ? hfin : hin; o.rho = 0.0; o.omega = 0.0; o.om0 = 0.0; o.psi = 0.0; o.wn = 0.0;
+      if (good)
+      {
+        o.rho = dbl_of(rho / (h * h2));
+        o.om0 = 1.0e30;
+        if (gas)
+        {
+          const float g = om0 / ht;
+          o.omega = g == 0.0f ? 0.0 : dbl_of(omg / (h2 * h2)); o.psi = g == 0.0f ? 0.0 : dbl_of(psi / h2);
+          o.om0 = dbl_of(g == 0.0f ? 1.0e-4f : g);
+          o.wn = dbl_of(wn);
+        }
+      }
+      o.idx = i; o.nn = nn; o.first = base + off; o.flag = good ? 0 : 1;
+      V.out[V.tbase + tl] = o;
+      if (!good && !left && V.manyq) V.manyq[atomicAdd(V.nmany, 1)] = tl;      // (k_many makes its record again)
+    }
+    __syncwarp();
+    // the targets that follow, as many as there were before the last halving
+    t0 += nt;
+    nt = t0 >= SG_T ? SG_T : t0 & -t0;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------- the particles with many candidates
 // A particle with more than CAP candidates (a heated one with a large smoothing length beside a dense region: some tens of them in a step while two stars collide) was left to the CPU, and the whole
 // step waited for it.  Here a block of 32 threads solves it, with the operations of k_solve in the same order: the threads make the terms of the sums at once, each for one candidate out of 32, and then
 // one thread for each sum adds its terms in the order of the index.  So the results are the bits that the CPU gives.  The blocks take the particles that k_solve put in manyq until there are no more.
 // What a block cannot do (more than MCAP candidates, no room left for the list, a solve that does not end) stays as k_solve left it, with flag=1 for the CPU.
-constexpr int MCAP = 2048;      // the most candidates of a particle, and the most nodes of a level of the tree that its search opens
+// PL: the forces are made here from the places on the curve (View::lplace, in single precision), so no bits of the CPU are asked for.  The candidates come in the order of the curve and need not be put
+// in that of the index, each thread adds its own terms, and there is room for twice as many.  The step waited for the longest of these particles, which now takes a third of the time.
 constexpr int MTERM = 256;      // the terms of this many candidates are made, and then added
 constexpr int MBLK = 256;       // the blocks for each chunk of particles
-struct ManySh
+template <bool PL> struct ManySh
 {
+  static constexpr int MCAP = 2048;     // the most candidates of a particle, and the most nodes of a level of the tree that its search opens
   double cd[MCAP];              // the squared distances of the candidates, in the order of the index
   unsigned ck[MCAP];            // 2*index+1 if the candidate is gas, 2*index if not
   double w[8 * MTERM];          // the terms of the sums (the k-th sum from k*MTERM); in a search the points that it finds (ck and the place of the record in a word), to put them in order
 };
-static_assert(2 * MCAP * sizeof(int) <= MCAP * sizeof(double) && MCAP * sizeof(unsigned long long) <= 8 * MTERM * sizeof(double) && (MCAP & (MCAP - 1)) == 0, "the room for a search");
+template <> struct ManySh<true>
+{
+  static constexpr int MCAP = 4096;
+  double cd[MCAP];
+  unsigned ck[MCAP];
+};
+static_assert(ManySh<false>::MCAP * sizeof(unsigned long long) <= 8 * MTERM * sizeof(double) && (ManySh<false>::MCAP & (ManySh<false>::MCAP - 1)) == 0, "the room for a search");
 
 // every particle at a squared distance up to Rc2, in S.cd and S.ck; returns their number, or -1 if there is no room for them
-__device__ int many_search(const View &V, ManySh &S, int lane, double xi, double yi, double zi, double Rc2)
+template <bool PL>
+__device__ int many_search(const View &V, ManySh<PL> &S, int lane, double xi, double yi, double zi, double Rc2)
 {
+  constexpr int MCAP = ManySh<PL>::MCAP;
   const unsigned full = 0xffffffffu, below = (1u << lane) - 1u;
   if (!(Rc2 < 1e300)) return -1;
   // (the margin of the tests in single precision: see collect)
@@ -1505,8 +2227,7 @@ __device__ int many_search(const View &V, ManySh &S, int lane, double xi, double
     l--;
     nt = BR * na;
   }
-  // the points of the leaves
-  unsigned long long *pq = (unsigned long long *)S.w;
+  // the points of the leaves (PL: they are in order already, because the leaves are)
   int m = 0;
   nt = LEAF * na;
   for (int q = lane; q < (nt + 31) / 32 * 32; q += 32)
@@ -1522,45 +2243,71 @@ __device__ int many_search(const View &V, ManySh &S, int lane, double xi, double
       {
         const D4 r = V.rec[p];
         const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
-        k = __float_as_uint(f.w);
+        k = PL ? (unsigned)p << 1 | (__float_as_uint(f.w) & 1u) : __float_as_uint(f.w);
         hit = dle((ex * ex + ey * ey) + ez * ez, Rc2);
       }
     }
     const unsigned hm = __ballot_sync(full, hit);
     if (m + __popc(hm) > MCAP) return -1;
-    if (hit) pq[m + __popc(hm & below)] = ((unsigned long long)k << 32) | (unsigned)p;
+    if (hit)
+    {
+      const int a = m + __popc(hm & below);
+      if constexpr (PL) S.ck[a] = k;
+      else ((unsigned long long *)S.w)[a] = ((unsigned long long)k << 32) | (unsigned)p;
+    }
     m += __popc(hm);
   }
-  // in the order of the index: a bitonic sort, the places up to the power of two filled with words larger than any
-  int np = 32;
-  while (np < m) np *= 2;
-  for (int a = lane; a < np; a += 32)
-    if (a >= m) pq[a] = ~0ULL;
-  for (int s = 2; s <= np; s *= 2)
-    for (int j = s / 2; j > 0; j /= 2)
-    {
-      __syncthreads();
-      for (int t = lane; t < np / 2; t += 32)
+  if constexpr (!PL)
+  {
+    // in the order of the index: a bitonic sort, the places up to the power of two filled with words larger than any
+    unsigned long long *pq = (unsigned long long *)S.w;
+    int np = 32;
+    while (np < m) np *= 2;
+    for (int a = lane; a < np; a += 32)
+      if (a >= m) pq[a] = ~0ULL;
+    for (int s = 2; s <= np; s *= 2)
+      for (int j = s / 2; j > 0; j /= 2)
       {
-        const int a = 2 * (t & ~(j - 1)) + (t & (j - 1)), b = j == s / 2 ? a ^ (s - 1) : a + j;
-        const unsigned long long u = pq[a], v = pq[b];
-        if (v < u) { pq[a] = v; pq[b] = u; }
+        __syncthreads();
+        for (int t = lane; t < np / 2; t += 32)
+        {
+          const int a = 2 * (t & ~(j - 1)) + (t & (j - 1)), b = j == s / 2 ? a ^ (s - 1) : a + j;
+          const unsigned long long u = pq[a], v = pq[b];
+          if (v < u) { pq[a] = v; pq[b] = u; }
+        }
       }
-    }
+  }
+  // the distances, in the place of the nodes
   __syncthreads();
   for (int a = lane; a < m; a += 32)
   {
-    const D4 r = V.rec[(int)(pq[a] & 0xffffffffULL)];
+    int p;
+    if constexpr (PL) p = (int)(S.ck[a] >> 1);
+    else
+    {
+      const unsigned long long w = ((const unsigned long long *)S.w)[a];
+      p = (int)(w & 0xffffffffULL);
+      S.ck[a] = (unsigned)(w >> 32);
+    }
+    const D4 r = V.rec[p];
     const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
-    S.ck[a] = (unsigned)(pq[a] >> 32);
     S.cd[a] = (ex * ex + ey * ey) + ez * ez;
   }
   __syncthreads();
   return m;
 }
 
+// PL: the sum of the threads' sums, the same for all of them
+__device__ __forceinline__ double many_sum(double v)
+{
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = v + __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
 // bfun, by the block (m candidates in S, which are every particle at a squared distance up to Rc2)
-__device__ bool many_fun(const View &V, ManySh &S, int lane, double xi, double yi, double zi, int &m, double &Rc2, double h, double &f, double &df)
+template <bool PL>
+__device__ bool many_fun(const View &V, ManySh<PL> &S, int lane, double xi, double yi, double zi, int &m, double &Rc2, double h, double &f, double &df)
 {
   const double h2 = h * h, r2 = 4.0 * h2;
   if (r2 > Rc2)
@@ -1570,6 +2317,27 @@ __device__ bool many_fun(const View &V, ManySh &S, int lane, double xi, double y
     if (m < 0) return false;
   }
   const double ctoh2 = V.ctab / h2;
+  if constexpr (PL)
+  {
+    double wn = 0.0, om0 = 0.0;
+    for (int q = lane; q < m; q += 32)
+    {
+      const double d2 = S.cd[q];
+      if (!dlt(d2, r2) || !(S.ck[q] & 1u)) continue;
+      double xq = ctoh2 * d2;
+      xq = dlt(xq, V.c4) ? xq : V.c4;
+      double fq;
+      const int it = tab_place(xq, fq);
+      const D4 g = V.gd[it];
+      wn = wn + (g.x + fq * g.y);
+      om0 = om0 - (g.z + fq * g.w);
+    }
+    f = many_sum(wn) - V.nnopt;
+    df = many_sum(om0) / h;
+    return true;
+  }
+  else
+  {
   const unsigned full = 0xffffffffu, below = (1u << lane) - 1u;
   double su = 0.0;      // (thread 0: wn; thread 1: 0mega)
   int c = 0;            // the terms that wait to be added, in the order of the index
@@ -1604,10 +2372,12 @@ __device__ bool many_fun(const View &V, ManySh &S, int lane, double xi, double y
   f = wn - V.nnopt;
   df = om0;
   return true;
+  }
 }
 
 // the particle at place tl of the chunk: its record and its list, as k_solve makes them, if it can be done
-__device__ __forceinline__ void many_particle(const View &V, ManySh &S, int lane, int tl)
+template <bool PL>
+__device__ __forceinline__ void many_particle(const View &V, ManySh<PL> &S, int lane, int tl)
 {
   const unsigned full = 0xffffffffu, below = (1u << lane) - 1u;
   int i;
@@ -1643,7 +2413,7 @@ __device__ __forceinline__ void many_particle(const View &V, ManySh &S, int lane
   const double h2 = hpi * hpi, ctoh2 = V.ctab / h2;
   const double hpt = hpi - V.hfloor, h2t = hpt * hpt, ctoh2t = V.ctab / h2t;
   const bool samet = V.hfloor == 0.0;
-  double su = 0.0;
+  double su = 0.0, sr = 0.0, sg = 0.0, sp = 0.0, sw = 0.0, so = 0.0;      // (PL: each thread has its part of them all; if not, su is the one that it adds)
   int nn = 0, nt = 0;
   __syncthreads();
   for (int q = lane, q1 = (m + 31) / 32 * 32; q < q1; q += 32)
@@ -1657,7 +2427,7 @@ __device__ __forceinline__ void many_particle(const View &V, ManySh &S, int lane
       nn++;
       if (in)
       {
-        const double amj = V.am[w >> 1];
+        const double amj = PL ? V.rec[w >> 1].w : V.am[w >> 1];
         const double xqr = ctoh2 * r2p;
         const double xq = dlt(xqr, V.c4) ? xqr : V.c4;
         double fq;
@@ -1688,27 +2458,33 @@ __device__ __forceinline__ void many_particle(const View &V, ManySh &S, int lane
         }
       }
     }
-    const unsigned im = __ballot_sync(full, in);
-    if (in)
+    if constexpr (PL) { sr = sr + tr; sg = sg + tg; sp = sp + tp; sw = sw + tw; so = so - to; }
+    else
     {
-      const int k = nt + __popc(im & below);
-      S.w[k] = tr;
-      S.w[MTERM + k] = tg;
-      S.w[2 * MTERM + k] = tp;
-      S.w[3 * MTERM + k] = tw;
-      S.w[4 * MTERM + k] = -to;
-    }
-    nt += __popc(im);
-    if (nt > MTERM - 32 || q + 32 >= q1)
-    {
-      __syncthreads();
-      if (lane < 5) for (int k = 0; k < nt; k++) su = su + S.w[lane * MTERM + k];
-      __syncthreads();
-      nt = 0;
+      const unsigned im = __ballot_sync(full, in);
+      if (in)
+      {
+        const int k = nt + __popc(im & below);
+        S.w[k] = tr;
+        S.w[MTERM + k] = tg;
+        S.w[2 * MTERM + k] = tp;
+        S.w[3 * MTERM + k] = tw;
+        S.w[4 * MTERM + k] = -to;
+      }
+      nt += __popc(im);
+      if (nt > MTERM - 32 || q + 32 >= q1)
+      {
+        __syncthreads();
+        if (lane < 5) for (int k = 0; k < nt; k++) su = su + S.w[lane * MTERM + k];
+        __syncthreads();
+        nt = 0;
+      }
     }
   }
-  double rho = __shfl_sync(full, su, 0), omg = __shfl_sync(full, su, 1), psi = __shfl_sync(full, su, 2), om0 = __shfl_sync(full, su, 4);
-  const double wn = __shfl_sync(full, su, 3);
+  if constexpr (PL) { sr = many_sum(sr); sg = many_sum(sg); sp = many_sum(sp); sw = many_sum(sw); so = many_sum(so); }
+  else { sr = __shfl_sync(full, su, 0); sg = __shfl_sync(full, su, 1); sp = __shfl_sync(full, su, 2); sw = __shfl_sync(full, su, 3); so = __shfl_sync(full, su, 4); }
+  double rho = sr, omg = sg, psi = sp, om0 = so;
+  const double wn = sw;
   if (gas)
   {
     const double h3 = hpi * h2, h4 = h2 * h2;
@@ -1743,18 +2519,27 @@ __device__ __forceinline__ void many_particle(const View &V, ManySh &S, int lane
     o.hp = hpi; o.rho = rho; o.omega = omg; o.om0 = om0; o.psi = psi; o.wn = wn;
     o.idx = i; o.nn = nn; o.first = base; o.flag = 0;
     V.out[V.tbase + tl] = o;
+    if (V.recs)
+    {
+      const float4 f = V.frec[V.tbase + tl];
+      Rec q;
+      q.cx = f.x; q.cy = f.y; q.cz = f.z; q.tl = tl; q.nt = 1; q.mask = 1; q.nu = 0; q.uo = 0;
+      const int k = atomicAdd(V.sgc + 1, 1);
+      V.recs[k] = q;
+      V.recq[atomicAdd(V.sgc + 3, 1)] = k;
+    }
   }
 }
 
-__global__ void k_many(View V)
+template <bool PL> __global__ void k_many(View V)
 {
-  __shared__ ManySh S;
+  __shared__ ManySh<PL> S;
   const int lane = threadIdx.x;
   for (;;)
   {
     int q = lane == 0 ? atomicAdd(V.nmany + 256, 1) : 0;
     q = __shfl_sync(0xffffffffu, q, 0);
-    if (q >= V.nmany[0]) return;
+    if (q >= V.nmany[0] || (V.flo && V.nmany[512] != 0)) return;      // (the call is made again)
     many_particle(V, S, lane, V.manyq[q]);
   }
 }
@@ -1823,16 +2608,27 @@ struct Dev
   int *ida = 0, *idb = 0;
   D4 *rec = 0;
   float4 *frec = 0, *box = 0;
+  float4 *flo = 0, *cubg = 0, *cubw = 0;      // ngpusphprec=2 (see View)
+  int flocap = 0;
   int *oflag = 0, *oscan = 0;
   int *tgt = 0, *cnt = 0;      // cnt[0]: number of particles of the rank
   SphOut *out = 0;
-  int *list = 0, *ccnt = 0;    // the lists of chunk c start at c*chunk*CAP, ccnt[c] entries; ccnt[256+c]: the particles of chunk c in manyq, ccnt[512+c]: those taken (see View)
+  int *list = 0, *ccnt = 0;    // the lists of chunk c start at c*chunk*g_lcap, ccnt[c] entries; ccnt[256+c]: the particles of chunk c in manyq, ccnt[512+c]: those taken, ccnt[768+c]: no room (see View)
   int *manyq = 0;              // the places of the particles of chunk c with many candidates start at c*chunk
+  int *sgc = 0;                // 4 counters of k_solve_sg for each chunk (see View)
+  int nsm = 0;                 // the multiprocessors of the device
+  bool lplace = false;         // the lists of the last call hold places of the curve, and it left the records of its groups (see View): those of chunk c start at c*chunk, its part of ulist at
+                               // c*chunk*g_ucap, that of uidx where that of list does
+  float4 *v4 = 0, *own = 0;
+  Rec *recs = 0;
+  int *ulist = 0, *recq = 0;
+  unsigned char *uidx = 0;
+  int rcap = 0, rchcap = 0, lplacen = 0;
   void *tmp = 0;
   size_t tmpbytes = 0;
   int nlev = 0, loff[MAXLEV], lcnt[MAXLEV], nbox = 0;
   SphOut *hout = 0;            // pinned
-  int *hcc = 0;                // pinned: the entries of the lists of each chunk; from 256 on, its particles with many candidates
+  int *hcc = 0;                // pinned: ccnt
   int houtcap = 0;
   HRec *hrecd = 0, *hrech = 0; // the results the CPU needs, in the order of the particles: on the device, and pinned
   int *fcntd = 0, *fcnth = 0;  // how many records the kernel left to the CPU: on the device, and pinned
@@ -1858,6 +2654,8 @@ bool g_move = false;      // the grid of the curve is another one at each step (
 // apart.  step, next: what the CPU said of this step (-1: the calls are not those of a step) and of the one after it, which the device begins by itself: 0 the order is made, 1 it may be held.  n: of how
 // many particles is the order that can be held (0: there is none; the calls outside the steps leave none); id: its number; last: the last build held it; made, held: how many steps did it
 struct Order { int step, next, n; long long id; bool last; long long made, held; } g_order = {-1, 0, 0, 0, false, 0, 0};
+int g_prec = 0;      // ngpusphprec: 2 the smoothing lengths, the densities and the lists in single precision too (k_solve_sg)
+int g_lcap = CAP, g_ucap = SG_ULIST;      // the entries of Dev::list and of Dev::ulist for each particle of a chunk (see more_room)
 
 // what the last call of the smoothing-length kernel left on the devices (the forces can use it if it is for the same particles): valid after a call
 // that made every particle on the GPU
@@ -1891,8 +2689,9 @@ void freedev(Dev &d)
   g_order.n = 0;
   cudaSetDevice(d.id);
   dfree(d.x); dfree(d.y); dfree(d.z); dfree(d.am); dfree(d.u); dfree(d.hp); dfree(d.divv); dfree(d.bbpart); dfree(d.bb);
-  dfree(d.keya); dfree(d.keyb); dfree(d.ida); dfree(d.idb); dfree(d.rec); dfree(d.frec); dfree(d.box);
-  dfree(d.oflag); dfree(d.oscan); dfree(d.tgt); dfree(d.cnt); dfree(d.out); dfree(d.list); dfree(d.ccnt); dfree(d.manyq); dfree(d.tmp);
+  dfree(d.keya); dfree(d.keyb); dfree(d.ida); dfree(d.idb); dfree(d.rec); dfree(d.frec); dfree(d.box); dfree(d.flo); d.flocap = 0;
+  dfree(d.oflag); dfree(d.oscan); dfree(d.tgt); dfree(d.cnt); dfree(d.out); dfree(d.list); dfree(d.ccnt); dfree(d.manyq); dfree(d.sgc); dfree(d.tmp);
+  dfree(d.v4); dfree(d.own); dfree(d.recs); dfree(d.ulist); dfree(d.recq); dfree(d.uidx); d.rcap = d.rchcap = 0; d.lplace = false;
   if (d.hout) { cudaFreeHost(d.hout); d.hout = 0; }
   if (d.hcc) { cudaFreeHost(d.hcc); d.hcc = 0; }
   dfree(d.hrecd); dfree(d.fcntd); dfree(d.flod);
@@ -1947,16 +2746,18 @@ void reserve(Dev &d, int n, int nown, int ch)
     dmalloc(d.oflag, ncap); dmalloc(d.oscan, ncap); dmalloc(d.tgt, ncap); dmalloc(d.cnt, 4);
     dmalloc(d.out, ocap);
     dmalloc(d.hrecd, ocap); dmalloc(d.fcntd, 4); dmalloc(d.flod, FLCAP);
-    dmalloc(d.list, ((size_t)ocap + chcap) * CAP);
-    dmalloc(d.ccnt, 3 * 256);
+    dmalloc(d.list, ((size_t)ocap + chcap) * g_lcap);
+    dmalloc(d.ccnt, 4 * 256);
     dmalloc(d.manyq, ocap);
+    dmalloc(d.sgc, 4 * 256);
+    CK(cudaDeviceGetAttribute(&d.nsm, cudaDevAttrMultiProcessorCount, d.id));
     size_t b1 = 0, b2 = 0;
     CK(cub::DeviceRadixSort::SortPairs(NULL, b1, (unsigned long long *)0, (unsigned long long *)0, (int *)0, (int *)0, ncap, 0, 63));
     CK(cub::DeviceScan::ExclusiveSum(NULL, b2, (int *)0, (int *)0, ncap));
     d.tmpbytes = std::max(b1, b2) + 256;
     CK(cudaMalloc(&d.tmp, d.tmpbytes));
     CK(cudaMallocHost((void **)&d.hout, (size_t)ocap * sizeof(SphOut)));
-    CK(cudaMallocHost((void **)&d.hcc, 2 * 256 * sizeof(int)));
+    CK(cudaMallocHost((void **)&d.hcc, 4 * 256 * sizeof(int)));
     CK(cudaMallocHost((void **)&d.hrech, (size_t)ocap * sizeof(HRec)));
     CK(cudaMallocHost((void **)&d.fcnth, 4 * sizeof(int)));
     CK(cudaMallocHost((void **)&d.floh, FLCAP * sizeof(int2)));
@@ -1976,6 +2777,22 @@ void reserve(Dev &d, int n, int nown, int ch)
     d.evS.push_back(a);
     d.evC.push_back(b);
   }
+}
+
+// the cubic of tab (a function of (r/h)^2, nt entries, the last one the guard) on interval q of NCUB of r/h, 0 to 2: through its values at the ends of the interval and at a third and two
+// thirds of it
+float4 table_cubic(const double *tab, size_t nt, int q)
+{
+  const double ct = (double)(nt - 2) / 4.0;
+  double v[4];
+  for (int m = 0; m < 4; m++)
+  {
+    const double u = (2.0 / NCUB) * ((double)q + (double)m / 3.0), x = ct * (u * u);
+    const size_t ix = std::min((size_t)x, nt - 2);
+    v[m] = tab[ix] + (x - (double)ix) * (tab[ix + 1] - tab[ix]);
+  }
+  return make_float4((float)v[0], (float)(-5.5 * v[0] + 9.0 * v[1] - 4.5 * v[2] + v[3]), (float)(9.0 * v[0] - 22.5 * v[1] + 18.0 * v[2] - 4.5 * v[3]),
+                     (float)(-4.5 * v[0] + 13.5 * v[1] - 13.5 * v[2] + 4.5 * v[3]));
 }
 
 // room for the Verlet lists of nown particles of the rank, n in all; false (and no lists) if the memory is not there
@@ -2059,12 +2876,47 @@ bool many_enabled()
   return e;
 }
 // the entries that the lists of a chunk of cn particles have room for: CAP for each, and most need less than half of it, so the long lists of k_many have room too.  What does not fit goes to the CPU
-// (SPHGPU_MANYROOM, a test: k_many finds this much for each particle)
-inline int list_room(int cn) { return cn * CAP; }
+// (SPHGPU_MANYROOM, a test: k_many finds this much for each particle; in single precision it is what the room begins with)
+inline int list_room(int cn) { return cn * g_lcap; }
 int many_room(int cn)
 {
   static const int r = getenv("SPHGPU_MANYROOM") ? std::min(CAP, std::max(0, atoi(getenv("SPHGPU_MANYROOM")))) : CAP;
-  return cn * r;
+  return g_prec >= 2 ? list_room(cn) : cn * r;
+}
+// In single precision (ngpusphprec=2) a particle that finds no room for its list cannot go to the CPU: the CPU solves it in double precision, and which particles are the last to ask for room is
+// not the same in two runs, so the bits would change from one to the other.  So a call in which some found none is made again (gpusph_rhoh in gpusph.f90) with room for all: the places for each
+// particle only grow, and the results do not depend on them.  It happens with more than CAP neighbours on average (nnopt=45, or hfloor larger than most of the smoothing lengths).
+int g_lneed = 0, g_uneed = 0;      // the entries for each particle that the last call asked for, if it did not find them
+bool room_short(const int *hcc, int c, int cn)
+{
+  if (g_prec < 2 || (hcc[c] <= list_room(cn) && hcc[768 + c] == 0)) return false;
+  g_lneed = std::max(g_lneed, (int)(((long long)hcc[c] + cn - 1) / cn));
+  g_uneed = std::max(g_uneed, (int)(((long long)hcc[768 + c] + cn - 1) / cn));
+  return true;
+}
+void more_room()
+{
+  const int l = g_lneed > g_lcap ? (g_lneed + g_lneed / 4 + 7) / 8 * 8 : g_lcap, u = g_uneed > g_ucap ? (g_uneed + g_uneed / 4 + 7) / 8 * 8 : g_ucap;
+  g_lneed = g_uneed = 0;
+  for (size_t k = 0; k < g_dev.size(); k++)
+  {
+    Dev &d = g_dev[k];
+    if (((size_t)d.nowncap + d.chcap) * (size_t)std::max(l, u) > 2000000000ULL) throw SphError(4, "the neighbour lists are too long for the room that their places can count");
+    CK(cudaSetDevice(d.id));
+    CK(cudaDeviceSynchronize());
+    dfree(d.list); dfree(d.own); dfree(d.recs); dfree(d.ulist); dfree(d.recq); dfree(d.uidx);      // (rec_room makes the others)
+    d.rcap = d.rchcap = 0;
+    d.lplace = false;
+  }
+  g_lcap = l;
+  g_ucap = u;
+  for (size_t k = 0; k < g_dev.size(); k++)
+  {
+    CK(cudaSetDevice(g_dev[k].id));
+    dmalloc(g_dev[k].list, ((size_t)g_dev[k].nowncap + g_dev[k].chcap) * g_lcap);
+  }
+  fprintf(stderr, "StarSmasher (SPH on the GPU): the neighbour lists did not fit: they are made again, with %d places for each particle and %d for the unions of the groups\n", g_lcap, g_ucap);
+  CK(cudaSetDevice(g_dev[0].id));
 }
 
 // The number of the data that the tree of the gravity is made from (the particles on the device in the order of the curve, and their records): another one whenever something writes them
@@ -2120,6 +2972,11 @@ void upload_and_build(Dev &d, int n, int nlow, int nup, const double *x, const d
   if (mk) mark("sort", d.st);
   CK(cudaStreamWaitEvent(d.st, d.evH, 0));
   k_gather<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.idb, d.x, d.y, d.z, d.am, d.u, d.bb, d.rec, d.frec);
+  if (g_prec >= 2)
+  {
+    if (d.flocap < d.ncap) { dfree(d.flo); d.flocap = 0; dmalloc(d.flo, d.ncap); d.flocap = d.ncap; }
+    k_gather_lo<<<nblocks(n, 256), 256, 0, d.st>>>(n, d.idb, d.x, d.y, d.z, d.am, d.bb, d.flo);
+  }
   if (mk) mark("gather", d.st);
   // the boxes
   const int nl = (n + LEAF - 1) / LEAF;
@@ -2161,10 +3018,15 @@ View makeview(const Dev &d, int ndev, int idev, int n, int nlow, int nup, const 
   for (int l = 0; l < d.nlev; l++) { V.loff[l] = d.loff[l]; V.lcnt[l] = d.lcnt[l]; }
   V.hp = d.hp; V.divv = d.divv; V.am = d.am; V.gd = d.gd; V.wd = d.wd; V.pd = d.pd;
   V.ctab = d.ctab; V.c4 = 4.0 * d.ctab; V.dt = ph.dt; V.dtp = ph.dtp; V.dxfrac = ph.dt > 0.0 ? g_hdrift : 0.5; V.hnr = g_hnr; V.hfloor = ph.hfloor; V.nnopt = ph.nnopt; V.nselfg = ph.nselfg;
+  V.f_hfloor = (float)V.hfloor; V.f_hnr = (float)V.hnr; V.f_dxfrac = (float)V.dxfrac; V.f_nnopt = (float)ph.nnopt; V.samet = V.hfloor == 0.0 ? 1 : 0;
   V.tgt = d.tgt; V.ntgt = d.cnt; V.bb = d.bb;
   V.flagmod = getenv("SPHGPU_FLAGMOD") ? atoi(getenv("SPHGPU_FLAGMOD")) : 0;
   V.dev = idev; V.ndev = ndev;
   V.out = d.out;
+  if (g_prec >= 2) V.flo = d.flo;
+  V.ltop = d.nlev - 1;
+  while (V.ltop > 0 && d.lcnt[V.ltop - 1] <= SG_TOP) V.ltop--;
+  V.cubg = d.cubg; V.cubw = d.cubw;
   return V;
 }
 
@@ -2182,6 +3044,22 @@ struct Host
   bool skiplist;             // the lists stay on the device (they are copied by gpu_sph_getlists_ if the CPU needs them)
 };
 
+// what the call of the smoothing lengths being launched is to do for the forces: here (the lists stay on the device), and the velocities that are there already (0: none), with the table of the
+// pressure and nav3 (see View::ownnow)
+struct ForF { bool here; const double *vx, *vy, *vz; const float4 *cub; int nav3; };
+ForF g_forf = {false, 0, 0, 0, 0, 0};
+
+// room for the velocities in the order of the curve, and (recs) for the records of the groups
+void rec_room(Dev &d, bool recs)
+{
+  if (!d.v4) dmalloc(d.v4, d.ncap);
+  if (!recs || (d.recs && d.rcap >= d.nowncap && d.rchcap >= d.chcap)) return;
+  dfree(d.own); dfree(d.recs); dfree(d.ulist); dfree(d.recq); dfree(d.uidx);
+  const size_t c = (size_t)d.nowncap + d.chcap;
+  dmalloc(d.own, d.ncap); dmalloc(d.recs, c * SG_RECS); dmalloc(d.recq, c * SG_RECS); dmalloc(d.ulist, c * g_ucap); dmalloc(d.uidx, c * g_lcap);
+  d.rcap = d.nowncap; d.rchcap = d.chcap;
+}
+
 // Launches the work of one device: for each chunk of its particles the kernel (on one of four streams, so that the tail of one chunk is
 // filled by the next), then an event.  Asynchronous.  ev: with SPHGPU_PROF=2 on the first device, the events between the kernels.
 void launch_chunks(Dev &d, const View &V0, int slice, int ch, std::vector<cudaEvent_t> *ev)
@@ -2189,7 +3067,20 @@ void launch_chunks(Dev &d, const View &V0, int slice, int ch, std::vector<cudaEv
   CK(cudaSetDevice(d.id));
   const int nch = (slice + ch - 1) / ch;
   if (nch > 250) throw SphError(3, "too many chunks");
-  CK(cudaMemsetAsync(d.ccnt, 0, 3 * 256 * sizeof(int), d.st));
+  CK(cudaMemsetAsync(d.ccnt, 0, 4 * 256 * sizeof(int), d.st));
+  CK(cudaMemsetAsync(d.sgc, 0, 4 * 256 * sizeof(int), d.st));
+  d.lplace = g_forf.here && V0.flo && V0.ndev == 1 && V0.nlow == 0 && V0.nup == V0.n && slice == V0.n;
+  d.lplacen = V0.n;
+  // (SPHGPU_NOROOM=K, a test: the K-th solve in single precision finds room for one neighbour of each particle, and is made again: see more_room)
+  static const int noroom = getenv("SPHGPU_NOROOM") ? atoi(getenv("SPHGPU_NOROOM")) : 0;
+  static int solves = 0;
+  const bool one = noroom > 0 && V0.flo && ++solves == noroom;
+  const ForF vs = g_forf;
+  if (V0.flo)
+  {
+    rec_room(d, d.lplace);
+    k_gather_v<<<nblocks(V0.n, 256), 256, 0, d.st>>>(V0.n, d.idb, vs.vx, vs.vy, vs.vz, d.flo, d.v4);
+  }
   CK(cudaEventRecord(d.evB, d.st));
   for (int c = 0; c < nch; c++)
   {
@@ -2198,18 +3089,34 @@ void launch_chunks(Dev &d, const View &V0, int slice, int ch, std::vector<cudaEv
     View V = V0;
     V.tbase = c * ch;
     V.cn = std::min(ch, slice - c * ch);
-    V.list = d.list + (size_t)c * ch * CAP;
+    V.list = d.list + (size_t)c * ch * g_lcap;
     V.ltot = d.ccnt + c;
     V.manyq = many_enabled() ? d.manyq + (size_t)c * ch : 0;
     V.nmany = d.ccnt + 256 + c;
-    V.lroom = many_room(V.cn);
+    V.lroom = one ? V.cn : many_room(V.cn);
     if (ev)
     {
       cudaEvent_t e;
       cudaEventCreate(&e); cudaEventRecord(e, sc); ev->push_back(e);
     }
-    k_solve<<<nblocks(V.cn, NTHR), NTHR, 0, sc>>>(V);
-    if (V.manyq) k_many<<<std::min(MBLK, nblocks(V.cn, 32)), 32, 0, sc>>>(V);
+    V.lplace = d.lplace ? 1 : 0;
+    V.sgc = d.sgc + 4 * c;
+    V.v4 = d.v4;
+    if (V.lplace)
+    {
+      const size_t b = (size_t)c * ch;
+      V.recs = d.recs + b * SG_RECS; V.recq = d.recq + b * SG_RECS; V.ulist = d.ulist + b * g_ucap; V.uidx = d.uidx + b * g_lcap; V.own = d.own; V.ucap = g_ucap;
+      V.ownnow = vs.vx && vs.cub ? 1 : 0; V.cubf = vs.cub; V.nav3 = vs.nav3;
+    }
+    if (V.flo)
+    {
+      const int nb = std::min(SG_BLK * d.nsm, nblocks(V.cn, SG_T * SGTHR / 32));
+      if (forms_on(V.hfloor)) k_solve_sg<true><<<nb, SGTHR, 0, sc>>>(V);
+      else k_solve_sg<false><<<nb, SGTHR, 0, sc>>>(V);
+    }
+    else k_solve<<<nblocks(V.cn, NTHR), NTHR, 0, sc>>>(V);
+    if (V.manyq && V.lplace) k_many<true><<<std::min(MBLK, nblocks(V.cn, 32)), 32, 0, sc>>>(V);
+    else if (V.manyq) k_many<false><<<std::min(MBLK, nblocks(V.cn, 32)), 32, 0, sc>>>(V);
     CK(cudaGetLastError());
     if (ev)
     {
@@ -2243,6 +3150,7 @@ void verlet_restore(Dev &d, const VerletSnap &s, int vmode)
 int verlet_prep(int ndev, int n, int nlow, int nown, double skin)
 {
   int vmode = 0;
+  if (g_prec >= 2) return 0;      // (k_solve_sg does not read them)
   if (skin > 0.0 && ndev == 1 && nown > 0 && g_dev[0].voff > 0)
   {
     // the lists were built again too soon (see below): they are not used for a number of calls, counted, and then tried again
@@ -2344,7 +3252,7 @@ void drain(int nown, int nlow, int ch, const Host &H, int *ltot, int *ierr, long
   }
   long long hb = 0;
   long nfl = 0;
-  bool full = false;
+  bool full = false, more = false;
   std::vector<std::vector<long long> > base(ndev, std::vector<long long>(nchmax + 1, 0)), tots(ndev, std::vector<long long>(nchmax + 1, 0));
   g_ls.valid = false;
   auto spread = [&](int c) {
@@ -2395,15 +3303,17 @@ void drain(int nown, int nlow, int ch, const Host &H, int *ltot, int *ierr, long
       CK(cudaEventSynchronize(d.evS[c]));
       CK(cudaMemcpyAsync(&d.hcc[c], d.ccnt + c, sizeof(int), cudaMemcpyDeviceToHost, d.st2));
       if (many_enabled()) CK(cudaMemcpyAsync(&d.hcc[256 + c], d.ccnt + 256 + c, sizeof(int), cudaMemcpyDeviceToHost, d.st2));
+      if (g_prec >= 2) CK(cudaMemcpyAsync(&d.hcc[768 + c], d.ccnt + 768 + c, sizeof(int), cudaMemcpyDeviceToHost, d.st2));
       CK(cudaStreamSynchronize(d.st2));
       const int o0 = c * ch, o1 = std::min(slice[k], (c + 1) * ch);
+      if (room_short(d.hcc, c, o1 - o0)) more = true;
       const int tot = std::min(d.hcc[c], list_room(o1 - o0));      // (more: what was asked for by k_many and did not fit)
       base[k][c] = hb;
-      if ((size_t)(hb + tot) > H.listcap) full = true;
+      if ((size_t)(hb + tot) > H.listcap || more) full = true;
       if (!full)
       {
         CK(cudaMemcpyAsync(d.hout + o0, d.out + o0, (size_t)(o1 - o0) * sizeof(SphOut), cudaMemcpyDeviceToHost, d.st2));
-        if (!H.skiplist) CK(cudaMemcpyAsync(H.list + hb, d.list + (size_t)c * ch * CAP, (size_t)tot * 4, cudaMemcpyDeviceToHost, d.st2));
+        if (!H.skiplist) CK(cudaMemcpyAsync(H.list + hb, d.list + (size_t)c * ch * g_lcap, (size_t)tot * 4, cudaMemcpyDeviceToHost, d.st2));
       }
       CK(cudaEventRecord(d.evC[c], d.st2));
       tots[k][c] = tot;
@@ -2418,7 +3328,7 @@ void drain(int nown, int nlow, int ch, const Host &H, int *ltot, int *ierr, long
     CK(cudaStreamSynchronize(g_dev[k].st));
     for (int q = 0; q < 4; q++) CK(cudaStreamSynchronize(g_dev[k].sc[q]));
   }
-  if (full) { *ierr = 2; return; }
+  if (full) { *ierr = more ? 5 : 2; return; }
   g_ls.valid = true; g_ls.ch = ch; g_ls.base = base; g_ls.tot = tots;
   if (nchmax > 0) spread(nchmax - 1);
   *ltot = (int)hb;
@@ -2547,7 +3457,7 @@ void queue_results(Dev &d, int nown, int nlow, int nch)
 {
   CK(cudaSetDevice(d.id));
   for (int c = 0; c < nch; c++) CK(cudaStreamWaitEvent(d.st2, d.evS[c], 0));
-  CK(cudaMemcpyAsync(d.hcc, d.ccnt, (size_t)(256 + nch) * sizeof(int), cudaMemcpyDeviceToHost, d.st2));
+  CK(cudaMemcpyAsync(d.hcc, d.ccnt, (size_t)((g_prec >= 2 ? 768 : 256) + nch) * sizeof(int), cudaMemcpyDeviceToHost, d.st2));
   CK(cudaMemsetAsync(d.fcntd, 0, sizeof(int), d.st2));
   if (g_dir.on)
   {
@@ -2619,9 +3529,10 @@ void drain_fast(Dev &d, int nown, int nlow, int ch, int nch, const Host &H, int 
   CK(cudaEventSynchronize(d.evC[0]));
   std::vector<std::vector<long long> > base(1, std::vector<long long>(nch + 1, 0)), tots(1, std::vector<long long>(nch + 1, 0));
   long long hb = 0;
-  bool full = false;
+  bool full = false, more = false;
   for (int c = 0; c < nch; c++)
   {
+    if (room_short(d.hcc, c, std::min(ch, nown - c * ch))) more = true;
     const long long tot = std::min(d.hcc[c], list_room(std::min(ch, nown - c * ch)));
     base[0][c] = hb;
     if ((size_t)(hb + tot) > H.listcap) full = true;
@@ -2633,7 +3544,7 @@ void drain_fast(Dev &d, int nown, int nlow, int ch, int nch, const Host &H, int 
   for (int q = 0; q < 4; q++) CK(cudaStreamSynchronize(d.sc[q]));
   g_ls.valid = false;
   g_lazy.pending = false;
-  if (full) { *ierr = 2; return; }
+  if (full || more) { *ierr = more ? 5 : 2; return; }
   g_ls.valid = true; g_ls.ch = ch; g_ls.base = base; g_ls.tot = tots;
   long nfl = 0;
   if (g_dir.on) nfl = direct_flags(d, nown, nlow, H);      // (the rest is there)
@@ -2754,6 +3665,12 @@ __device__ __forceinline__ double steep2(const FPar &P, double h, double om, dou
   const double s = 3.0 + h * om / rho;
   return s > 3.0 ? fmax(1.0, (P.sk + s) * (P.sk + s) * (P.sc - 0.5 / s) * P.sf) : 1.0;
 }
+__device__ __forceinline__ float steep2f(const FPar &P, float h, float om, float rho)
+{
+  if (!((float)P.sf > 0.0f) || !(rho > 0.0f)) return 1.0f;
+  const float s = 3.0f + h * om / rho, k = (float)P.sk + s;
+  return s > 3.0f ? fmaxf(1.0f, k * k * ((float)P.sc - 0.5f / s) * (float)P.sf) : 1.0f;
+}
 
 struct FOut
 {
@@ -2777,17 +3694,20 @@ struct FView
   const D4 *vel;                   // vx vy vz u
   const double *por2;
   const TPar *tpar;                // for each place of the work of this device (or, with inv, nothing)
-  const int *inv;                  // with the records of the smoothing-length kernel: the record of each place of the work (-1: not done by this device)
+  int *inv;                        // with the records of the smoothing-length kernel: the record of each place of the work (-1: not done by this device)
   const SphOut *sout;              // those records
   int sch;                         // and the places of a chunk of its lists
+  int lcap, ucap;                  // the entries of list and of ulist for each of them (g_lcap, g_ucap)
   const int *list;
   const int *act;
   const int *tp, *tiw;             // the particle (from 1) and its place in the work of the rank (from 1), for all targets
   int contig, p0;                  // contig=1: the target t (from 0) is the particle p0+t (from 1), and its place in the work is t+1 (tp and tiw hold the same)
   const int *eoff;                 // where the entries of the targets of this device start (nts+1 of them)
   const double2 *dw, *dg;          // the tables of the kernel: each entry with the next one less it
-  const float *dwf, *dgf;          // the same tables in single precision (ngpusphprec=1)
-  int prec;                        // 1: the terms of the pairs in single precision
+  // ngpusphprec=1 (see SPlace): the tables, the particles as k_fpack_sp makes them, and what is kept of every entry, in the room of c and at the same places: csij and csijgc, and what the second is made from
+  const float4 *cub, *pf, *vf;
+  float2 *cs, *ct;
+  int prec;                        // 1: the terms of the pairs and their sums in single precision
   FPar P;
   double2 *c;                      // csij and csijgc of every entry: at e (the entries of the places in order), or with cil at wbase[place / 32] + 32 * (place in the list) + place % 32
   int *key, *et, *val;             // for every entry: the particle it acts on (n: none), its target, its number (see vpack)
@@ -2806,6 +3726,20 @@ struct FView
   int nw;                          // (ahead) the warps of places
   int res;                         // (ahead) the entries set aside for a particle that the CPU solves
   long long ecap, ccap;            // (ahead) the room of the arrays of the entries, and of c
+  // both=1: each particle makes both terms of its pairs (k_rown, k_rsum): what they read of a particle (see k_rpack), 1 if hfloor is 0 (samet), the sums of what is given to others
+  int both, samet;
+  float4 *pq;
+  long long *fix;
+  // the records of the groups and what goes with them, on the curve as pq and fix are (see View and Rec); nch: the chunks
+  const float4 *frec, *flo;
+  float4 *v4, *own;
+  Rec *recs;
+  int *sgc, *recq;
+  const int *ulist;
+  const unsigned char *uidx;
+  int nch;
+  float4 *raw;      // (both) the results of k_rsum, two for each place: the sum and its correction (KSum) of x and y, and of z and du/dt
+  int an;           // (both) the functions of the kernel by formulas (see form_same)
 };
 
 // (ahead) The entries set aside for a particle that the CPU solves (FView::res): at least FLRES, and more than the longest list of the step before (see ahead_usable), so a place with this many is one of
@@ -2813,7 +3747,7 @@ struct FView
 constexpr int FLRES = 255;
 constexpr long long PORLATER = 0x7ff80a11ead00001LL;     // (ahead) in por2: the CPU makes the pressure of this particle (the bits of a NaN that no operation gives)
 static_assert(FLRES > CAP, "the entries set aside for a particle that the CPU solves");
-constexpr int NFLARGE = 5;
+constexpr int NFLARGE = 7;                             // (with both: [5] is 1 if a term did not fit in the sums in fixed point; [4] and [6] the places that k_blong has taken in each loop)
 constexpr int FLBLK = 256;                               // the blocks of k_fpair_long
 // (ahead) false if the lists did not fit: the host finds the same and makes the forces again from the start
 __device__ __forceinline__ bool ahead_fits(const FView &V)
@@ -2838,7 +3772,7 @@ __device__ __forceinline__ bool load_place(const FView &V, int tl, TPar &q)
   if (o < 0) return false;
   const SphOut s = V.sout[o];
   q.hp = s.hp; q.rho = s.rho; q.om = s.omega; q.om0 = s.om0; q.psi = s.psi;
-  q.p = s.idx; q.nn = s.nn; q.off = (o / V.sch) * V.sch * CAP + s.first; q.valid = 1;
+  q.p = s.idx; q.nn = s.nn; q.off = (o / V.sch) * V.sch * V.lcap + s.first; q.valid = 1;
   return true;
 }
 
@@ -3258,178 +4192,278 @@ __global__ void k_fpair_some(FView V, int m, const int *idx, const double *val)
   if (j < m) pair_terms_block(V, S, threadIdx.x, idx[j], val + j);
 }
 
-// The same as k_fpair with the terms of the pairs in single precision (ngpusphprec=1): div v and curl v stay in double precision
-__global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair_mix(FView V)
+// The forces in single precision (ngpusphprec=1).
+// A position is the sum of two floats (k_fpack_sp), so the difference of two positions is right to the last bit of a float however far from the origin they are.  One loop over the neighbours makes the
+// sums of div v, curl v and of the forces: the viscosity of a pair is a polynomial of second degree in the factor of Balsara over the speed of sound, which is known only when the loop is over, so its
+// sums are made for each power of it (NTS sums in all), and what a pair gives to its other particle is completed by a second loop over the numbers that the first one left (cs).  The sums of the
+// pressure and of the gravity keep what each addition loses (Kahan).  The kernel functions are cubic polynomials in r/h on NCUB intervals (tables of 4 KB, which stay in the cache of the threads).
+constexpr int NTS = 19;       // 0-2 the pressure, 3-5 the gravity correction, 6-8 and 9-11 the viscosity (first and second power), 12-14 curl v, 15 div v, 16-18 du/dt (pressure, viscosity)
+// The correction for the smoothing length divides dg/dh of a pair by the sum of dg/dh over the neighbours (bonet_0mega; times h it is the sum of -dg/du u, about 80 with nnopt=23).  Only the neighbours
+// between 1.5h and 2h count.  A particle can have one alone there, just inside the edge (often with nnopt=15; with nnopt=23 a few times in a whole run of a million particles): the sum and its only term
+// are then two numbers near zero, their ratio is 1, and in single precision it could be -10000.  Below this limit the correction is left out, as rho_and_h does where the sum is zero: there the
+// neighbours do not say what the smoothing length is.  Above it the ratio is right to half a part in a hundred, and to a part in a million where the sum is of the usual size
+constexpr double OM0_LEAST = 1.0e-4;
+struct KSum
 {
-  const int tl = blockIdx.x * FTHR + threadIdx.x;
-  if (tl >= V.nts) return;
-  const int t = V.t0 + tl;
+  float s, c;
+};
+__device__ __forceinline__ void kadd(KSum &k, float v)
+{
+  const float y = v - k.c, t = k.s + y;
+  k.c = (t - k.s) - y;
+  k.s = t;
+}
+__device__ __forceinline__ double kval(const KSum &k) { return (double)k.s - (double)k.c; }
+__device__ __forceinline__ void sadd(int a, KSum &k, float v)
+{
+  if (a < 6 || a == 16) kadd(k, v);
+  else k.s = k.s + v;
+}
+
+__global__ void k_fpack_sp(int n, const D4 *pos, const D4 *vel, float4 *pf, float4 *vf)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const D4 p = pos[i], v = vel[i];
+  const float x = (float)p.x, y = (float)p.y, z = (float)p.z;
+  pf[2 * i] = make_float4(x, y, z, (float)p.w);
+  pf[2 * i + 1] = make_float4((float)(p.x - (double)x), (float)(p.y - (double)y), (float)(p.z - (double)z), v.w != 0.0 ? (float)(1.0 / p.w) : 0.0f);      // (0: not gas)
+  vf[i] = make_float4((float)v.x, (float)v.y, (float)v.z, 0.0f);
+}
+
+// a particle whose pairs are made
+struct SPlace
+{
+  int p, nn, fo;
+  float4 a, b, v;
+  float xu, xut, ih5, h, por2, omr, psr;
+  double rho, por2d, st;      // (st: steep2)
+  bool gas, act;
+};
+struct STerm
+{
+  float t[NTS];
+  float2 c;       // the coefficients of the pressure and of the gravity correction
+  float2 v;       // the variable of the viscosity (0: the particles do not approach each other), dw/dh
+};
+
+__device__ __forceinline__ bool place_sp(const FView &V, int tl, const double *por2v, SPlace &L)
+{
   TPar tq;
   if (!load_place(V, tl, tq))
   {
     FOut o;
     o.udot = 0.0; o.uij = 0.0; o.divv = 0.0; o.p = -1; o.pad = 0;
     V.out[tl] = o;
-    return;
+    return false;
   }
-  const int p = tq.p;
-  const FPar &P = V.P;
-  const int nn = tq.nn, fo = tq.off;
-  const int e0 = V.eoff[tl];
-  const int cb = V.cil ? V.wbase[tl >> 5] + (tl & 31) : e0, cs = V.cil ? 32 : 1;      // where the terms of this thread go in c, and the distance between two of them
-  const D4 pp = V.pos[p], pv = V.vel[p];
-  const double hpi = tq.hp, rhoi = tq.rho, por2i = V.por2[p], omi = tq.om, om0i = tq.om0, psii = tq.psi;
-  const bool actp = P.blocks ? (V.act[p] != 0) : true;
-  const double h2 = hpi * hpi;
-  const double h5 = hpi * (h2 * h2);
-  // getderivs.f
-  double cx = 0.0, cy = 0.0, cz = 0.0, dvv = 0.0;
-  if (rhoi > 0.0)
+  L.p = tq.p; L.nn = tq.nn; L.fo = tq.off;
+  L.a = V.pf[2 * L.p]; L.b = V.pf[2 * L.p + 1]; L.v = V.vf[L.p];
+  const double h = tq.hp, ht = h - V.P.hfloor, h2 = h * h, iht2 = 1.0 / (ht * ht), q = fabs(tq.om0 * ht) < OM0_LEAST ? 0.0 : 1.0 / tq.om0 * iht2;
+  L.rho = tq.rho; L.por2d = por2v ? *por2v : V.por2[L.p]; L.st = steep2(V.P, h, tq.om, tq.rho);
+  L.h = (float)h; L.por2 = (float)L.por2d;
+  L.xu = (float)(0.5 * NCUB / h); L.xut = (float)(0.5 * NCUB / ht); L.ih5 = (float)(1.0 / (h * (h2 * h2)));
+  L.omr = (float)(tq.om * q * L.por2d); L.psr = V.P.ngr ? (float)(0.5 * tq.psi * q) : 0.0f;      // (the factors of dg/dh, over the mass of the neighbour)
+  L.gas = L.b.w != 0.0f;
+  L.act = V.P.blocks ? V.act[L.p] != 0 : true;
+  return true;
+}
+
+// the terms of the pair of L with the particle j (from 0); false if there is no term of the forces
+__device__ __forceinline__ bool term_sp(const FView &V, const SPlace &L, int j, STerm &T)
+{
+  const float4 a = V.pf[2 * j], b = V.pf[2 * j + 1], v = V.vf[j];
+  const float dx = (L.a.x - a.x) + (L.b.x - b.x), dy = (L.a.y - a.y) + (L.b.y - b.y), dz = (L.a.z - a.z) + (L.b.z - b.z);
+  const float dvx = L.v.x - v.x, dvy = L.v.y - v.y, dvz = L.v.z - v.z;
+  const float r2 = dx * dx + dy * dy + dz * dz, r = sqrtf(r2);
+  const float divin = dx * dvx + dy * dvy + dz * dvz;
+  const float x = fminf(r * L.xu, NCUB - 0.00002f), xt = r * L.xut;
+  const int it = (int)x, itt = min((int)xt, NCUB - 1);
+  const float q = x - (float)it, qt = xt - (float)itt;
+  const float4 w = V.cub[2 * it], g = V.cub[2 * itt + 1];
+  const float dw = b.w != 0.0f ? (((w.w * q + w.z) * q + w.y) * q + w.x) * L.ih5 : 0.0f;
+  const float mdw = a.w * dw;
+  T.t[12] = mdw * (dz * dvy - dy * dvz);
+  T.t[13] = mdw * (dx * dvz - dz * dvx);
+  T.t[14] = mdw * (dy * dvx - dx * dvy);
+  T.t[15] = -(mdw * divin);
+  const bool term = L.gas && b.w != 0.0f && (L.act || V.act[j] != 0);
+  float cp = 0.0f, cg = 0.0f, u = 0.0f;
+  if (term)
   {
-    const double ctoh2 = P.ctab / h2;
-    for (int k = 0; k < nn; k++)
-    {
-      const int j = V.list[fo + k] - 1;
-      const D4 vj = V.vel[j];
-      if (vj.w != 0.0)
-      {
-        const D4 pj = V.pos[j];
-        const double dx = pp.x - pj.x, dy = pp.y - pj.y, dz = pp.z - pj.z;
-        const double r2 = (dx * dx + dy * dy) + dz * dz;
-        double xq = ctoh2 * r2;
-        xq = xq < P.c4 ? xq : P.c4;
-        double fq;
-        const int it = tab_place(xq, fq);
-        const double2 w = V.dw[it];
-        const double dwi = w.x + fq * w.y;
-        const double dvx = pv.x - vj.x, dvy = pv.y - vj.y, dvz = pv.z - vj.z;
-        const double cxi = dz * dvy - dy * dvz;
-        const double cyi = dx * dvz - dz * dvx;
-        const double czi = dy * dvx - dx * dvy;
-        cx = cx + (pj.w * dwi) * cxi;
-        cy = cy + (pj.w * dwi) * cyi;
-        cz = cz + (pj.w * dwi) * czi;
-        const double divin = (dx * dvx + dy * dvy) + dz * dvz;
-        const double tij = dwi * divin;
-        dvv = dvv - pj.w * tij;
-      }
-    }
-    const double den = rhoi * h5;
-    cx = cx / den;
-    cy = cy / den;
-    cz = cz / den;
-    dvv = dvv / den;
+    const float dg = xt < (float)NCUB ? (((g.w * qt + g.z) * qt + g.y) * qt + g.x) * b.w : 0.0f;
+    cp = L.por2 * dw - L.omr * dg;
+    cg = -(L.psr * dg);
+    if (divin < 0.0f && r2 > 0.0f) u = V.P.nav3 ? divin / r : (L.h * divin) / r2;
   }
-  const double abscurl = sqrt((cx * cx + cy * cy) + cz * cz);
-  const double ci2 = (P.gam * por2i) * rhoi;
-  const double ci = sqrt(ci2);
-  // uvchunk with the terms of the pairs in single precision: the differences of positions and velocities are made in double and rounded to float, everything else of the
-  // term is float (the tables too), and what is added up (the accelerations, du/dt, the maximum) is double
-  const double hpt = hpi - P.hfloor;
-  const double h2t = hpt * hpt;
-  const double invh = 1.0 / hpi, invh2 = 1.0 / h2, invh2t = 1.0 / h2t, invh5 = 1.0 / h5;
-  const float invh2f = (float)invh2, invh5f = (float)invh5, invh2tf = (float)invh2t, invhf = (float)invh, h2t4f = (float)(4.0 * h2t), hpif = (float)hpi;
-  const float por2f = (float)por2i, cif = (float)ci, advf = (float)fabs(dvv), abscf = (float)abscurl, omf = (float)omi, om0f = (float)om0i, psif = (float)psii;
-  const float a1f = (float)P.alpha1, b1f = (float)P.beta1, rhof = (float)rhoi;
-  const bool gasp = pv.w != 0.0;
-  const float fi = advf / ((advf + abscf) + (0.00001f * cif) * invhf);      // (made once: see k_fpair)
-  double gx = 0.0, gy = 0.0, gz = 0.0, ggx = 0.0, ggy = 0.0, ggz = 0.0, ud = 0.0, um = 0.0;
-  for (int k = 0; k < nn; k++)
+  const float ep = -(a.w * cp), eg = -(a.w * cg), u1 = mdw * u, u2 = u1 * u;
+  T.t[0] = ep * dx; T.t[1] = ep * dy; T.t[2] = ep * dz;
+  T.t[3] = eg * dx; T.t[4] = eg * dy; T.t[5] = eg * dz;
+  T.t[6] = u1 * dx; T.t[7] = u1 * dy; T.t[8] = u1 * dz;
+  T.t[9] = u2 * dx; T.t[10] = u2 * dy; T.t[11] = u2 * dz;
+  T.t[16] = -(ep * divin); T.t[17] = u1 * divin; T.t[18] = u2 * divin;
+  T.c = make_float2(cp, cg);
+  T.v = make_float2(u, dw);
+  return term;
+}
+
+// the results of the particle from its sums (written if wr); f1 and f2: what the first and the second power of the viscosity are multiplied by.  umin: the least of its u, some: it has a term
+__device__ __forceinline__ void place_end_sp(const FView &V, const SPlace &L, int tl, const KSum *S, float umin, bool some, bool wr, float &f1, float &f2)
+{
+  const float ir = L.rho > 0.0 ? (float)(1.0 / L.rho) : 0.0f;
+  const float cx = S[12].s * ir, cy = S[13].s * ir, cz = S[14].s * ir, dvv = S[15].s * ir;
+  f1 = f2 = 0.0f;
+  if (umin < 0.0f)
   {
-    const int j = V.list[fo + k] - 1;
-    const D4 vj = V.vel[j];
-    int keyv = j;
-    double csij_d = 0.0, csijgc_d = 0.0;
-    bool term = gasp && vj.w != 0.0;
-    if (P.blocks)
-    {
-      const bool actj = V.act[j] != 0;
-      if (!(actp || actj)) term = false;
-      if (!actj) keyv = V.n;
-    }
-    if (term)
-    {
-      const D4 pj = V.pos[j];
-      const double dx = pp.x - pj.x, dy = pp.y - pj.y, dz = pp.z - pj.z;
-      const float dxf = (float)dx, dyf = (float)dy, dzf = (float)dz;
-      const float dvxf = (float)(pv.x - vj.x), dvyf = (float)(pv.y - vj.y), dvzf = (float)(pv.z - vj.z);
-      const float amj = (float)pj.w;
-      const float r2 = (dxf * dxf + dyf * dyf) + dzf * dzf;
-      const float q4 = r2 * invh2f;
-      const double xq = P.ctab * (double)(q4 < 4.0f ? q4 : 4.0f);
-      const int it = (int)xq;
-      const float fq = (float)(xq - (double)it);
-      float diwkin = 0.0f;
-      if (r2 < h2t4f)
-      {
-        const double xqt = P.ctab * (double)(r2 * invh2tf);
-        const int itt = (int)xqt;
-        const float fqt = (float)(xqt - (double)itt);
-        diwkin = (V.dgf[itt] + fqt * (V.dgf[itt + 1] - V.dgf[itt])) * invh2tf;
-      }
-      const float dwijin = (V.dwf[it] + fq * (V.dwf[it + 1] - V.dwf[it])) * invh5f;
-      const float divin = (dxf * dvxf + dyf * dvyf) + dzf * dvzf;
-      float pijin = 0.0f;
-      if (divin < 0.0f)
-      {
-        float udbij = 0.0f;
-        if (r2 > 0.0f)
-        {
-          if (P.nav3) udbij = divin / (cif * sqrtf(r2)) * fi;
-          else udbij = (hpif * divin) / (cif * r2) * fi;
-        }
-        if (fabsf(udbij) > 1.0e8f) atomicAdd(V.nlarge, 1);
-        pijin = (por2f * (a1f + b1f * udbij)) * udbij;
-      }
-      const float invbonnet = 1.0f / (om0f * amj);
-      float csij = por2f * (-(omf * invbonnet * diwkin) + dwijin);
-      float csijgc = (0.5f * pijin) * dwijin;
-      const float csiju = P.relaxnoheat ? csij : csij + csijgc;
-      if (P.nintvar2) ud = ud + (double)((amj * csiju) * divin);
-      else if (P.udotother) ud = ud + (double)(((amj * pijin) * dwijin) * divin);
-      if (actp)
-      {
-        const float uv = (por2f + 0.5f * pijin) * rhof;
-        um = um > (double)uv ? um : (double)uv;
-      }
-      if (P.ngr) csijgc = csijgc - ((0.5f * diwkin) * psif) * invbonnet;
-      csij_d = (double)csij;
-      csijgc_d = (double)csijgc;
-      const double sx = csij_d * dx, sy = csij_d * dy, sz = csij_d * dz;
-      const double sgx = csijgc_d * dx, sgy = csijgc_d * dy, sgz = csijgc_d * dz;
-      gx = gx - pj.w * sx;
-      gy = gy - pj.w * sy;
-      gz = gz - pj.w * sz;
-      ggx = ggx - pj.w * sgx;
-      ggy = ggy - pj.w * sgy;
-      ggz = ggz - pj.w * sgz;
-    }
-    else
-    {
-      keyv = V.n;
-    }
-    V.c[cb + k * cs] = make_double2(csij_d, csijgc_d);
-    if (V.wkeys)
-    {
-      V.key[e0 + k] = keyv;
-      if (V.vpack) V.val[e0 + k] = (t << V.kshift) | k;
-      else
-      {
-        V.et[e0 + k] = t;
-        V.val[e0 + k] = e0 + k;
-      }
-    }
+    const float ci = sqrtf(((float)V.P.gam * L.por2) * (float)L.rho);
+    const float fc = fabsf(dvv) / ((fabsf(dvv) + sqrtf(cx * cx + cy * cy + cz * cz)) + (0.00001f * ci) / L.h) / ci;
+    f1 = (0.5f * L.por2) * ((float)V.P.alpha1 * fc);
+    f2 = (0.5f * L.por2) * ((float)V.P.beta1 * (fc * fc));
+    if (wr && fabsf(umin * fc) > 1.0e8f) atomicAdd(V.nlarge, 1);
   }
+  if (!wr) return;
   const size_t n = (size_t)V.n;
-  V.acc[0 * n + p] = gx;
-  V.acc[1 * n + p] = gy;
-  V.acc[2 * n + p] = gz;
-  V.acc[3 * n + p] = ggx;
-  V.acc[4 * n + p] = ggy;
-  V.acc[5 * n + p] = ggz;
+  for (int a = 0; a < 3; a++) V.acc[a * n + L.p] = kval(S[a]);
+  for (int a = 3; a < 6; a++) V.acc[a * n + L.p] = kval(S[a]) - (double)(f1 * S[a + 3].s + f2 * S[a + 6].s);
+  const double v = (double)(f1 * S[17].s + f2 * S[18].s);
   FOut o;
-  o.udot = ud; o.uij = um * steep2(P, tq.hp, tq.om, tq.rho); o.divv = dvv; o.p = p; o.pad = 0;
+  o.udot = V.P.nintvar2 ? kval(S[16]) + (V.P.relaxnoheat ? 0.0 : v) : V.P.udotother ? 2.0 * v : 0.0;
+  const double uv = some && L.act ? (L.por2d + (double)(f1 * umin + f2 * (umin * umin))) * L.rho : 0.0;
+  o.uij = uv > 0.0 ? uv * L.st : 0.0;
+  o.divv = (double)dvv; o.p = L.p; o.pad = 0;
   V.out[tl] = o;
+}
+
+// where the k-th entry of the place tl is in cs: at the first of these + k * the second
+__device__ __forceinline__ void place_cs(const FView &V, int tl, int &cb, int &cst)
+{
+  cb = V.cil ? V.wbase[tl >> 5] + (tl & 31) : V.eoff[tl];
+  cst = V.cil ? 32 : 1;
+}
+__device__ __forceinline__ void entry_key(const FView &V, int t, int e0, int k, int key)
+{
+  V.key[e0 + k] = key;
+  if (V.vpack) V.val[e0 + k] = (t << V.kshift) | k;
+  else
+  {
+    V.et[e0 + k] = t;
+    V.val[e0 + k] = e0 + k;
+  }
+}
+__device__ __forceinline__ void entry_visc(const FView &V, int e, float f1, float f2)
+{
+  const float2 v = V.ct[e];
+  if (v.x < 0.0f) V.cs[e].y = V.cs[e].y + v.y * (f1 * v.x + f2 * (v.x * v.x));
+}
+
+__device__ __forceinline__ void pair_terms_sp(const FView &V, int tl)
+{
+  SPlace L;
+  if (!place_sp(V, tl, 0, L)) return;
+  const int t = V.t0 + tl, e0 = V.eoff[tl];
+  int cb, cst;
+  place_cs(V, tl, cb, cst);
+  KSum S[NTS];
+#pragma unroll
+  for (int a = 0; a < NTS; a++) S[a].s = S[a].c = 0.0f;
+  float umin = 0.0f;
+  bool some = false;
+  for (int k = 0; k < L.nn; k++)
+  {
+    const int j = V.list[L.fo + k] - 1;
+    STerm T;
+    const bool term = term_sp(V, L, j, T);
+#pragma unroll
+    for (int a = 0; a < NTS; a++) sadd(a, S[a], T.t[a]);
+    umin = fminf(umin, T.v.x);
+    some = some || term;
+    V.cs[cb + k * cst] = T.c;
+    V.ct[cb + k * cst] = T.v;
+    if (V.wkeys) entry_key(V, t, e0, k, term && (!V.P.blocks || V.act[j] != 0) ? j : V.n);
+  }
+  float f1, f2;
+  place_end_sp(V, L, tl, S, umin, some, true, f1, f2);
+  if (umin < 0.0f) for (int k = 0; k < L.nn; k++) entry_visc(V, cb + k * cst, f1, f2);
+}
+
+__global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair_sp(FView V)
+{
+  const int tl = blockIdx.x * FTHR + threadIdx.x;
+  if (tl >= V.nts) return;
+  if (V.ahead && (!ahead_fits(V) || ahead_later(V, tl, V.por2[tl]))) return;
+  if (V.longq && V.eoff[tl + 1] - V.eoff[tl] > CAP) return;      // (k_fpair_long)
+  pair_terms_sp(V, tl);
+}
+
+// The same made by the 32 threads of a block together (see pair_terms_block): the same operations in the same order for each sum, so the same bits.
+struct PairShF
+{
+  float t[32][NTS];
+  int on[32];
+};
+__device__ void pair_terms_block_sp(const FView &V, PairShF &H, int l, int tl, const double *por2v)
+{
+  SPlace L;
+  if (!place_sp(V, tl, por2v, L)) return;
+  const int t = V.t0 + tl, e0 = V.eoff[tl];
+  int cb, cst;
+  place_cs(V, tl, cb, cst);
+  KSum m = {0.0f, 0.0f};
+  float umin = 0.0f;
+  int some = 0;
+  for (int k0 = 0; k0 < L.nn; k0 += 32)
+  {
+    const int k = k0 + l;
+    __syncthreads();
+    H.on[l] = k < L.nn ? 1 : 0;
+    if (k < L.nn)
+    {
+      const int j = V.list[L.fo + k] - 1;
+      STerm T;
+      const bool term = term_sp(V, L, j, T);
+#pragma unroll
+      for (int a = 0; a < NTS; a++) H.t[l][a] = T.t[a];
+      umin = fminf(umin, T.v.x);
+      some |= term ? 1 : 0;
+      V.cs[cb + k * cst] = T.c;
+      V.ct[cb + k * cst] = T.v;
+      if (V.wkeys) entry_key(V, t, e0, k, term && (!V.P.blocks || V.act[j] != 0) ? j : V.n);
+    }
+    __syncthreads();
+    if (l < NTS) for (int q = 0; q < 32; q++) if (H.on[q]) sadd(l, m, H.t[q][l]);
+  }
+  KSum S[NTS];
+  for (int a = 0; a < NTS; a++) { S[a].s = __shfl_sync(0xffffffffu, m.s, a); S[a].c = __shfl_sync(0xffffffffu, m.c, a); }
+  for (int o = 16; o > 0; o >>= 1)
+  {
+    umin = fminf(umin, __shfl_xor_sync(0xffffffffu, umin, o));
+    some |= __shfl_xor_sync(0xffffffffu, some, o);
+  }
+  float f1, f2;
+  place_end_sp(V, L, tl, S, umin, some != 0, l == 0, f1, f2);
+  if (umin < 0.0f) for (int k = l; k < L.nn; k += 32) entry_visc(V, cb + k * cst, f1, f2);
+}
+
+__global__ void k_fpair_long_sp(FView V)
+{
+  __shared__ PairShF H;
+  if (V.ahead && !ahead_fits(V)) return;
+  for (;;)
+  {
+    int q = threadIdx.x == 0 ? atomicAdd(V.nlarge + 4, 1) : 0;
+    q = __shfl_sync(0xffffffffu, q, 0);
+    if (q >= V.nlarge[3]) return;
+    const int tl = V.longq[q];
+    if (V.ahead && ahead_later(V, tl, V.por2[tl])) continue;
+    pair_terms_block_sp(V, H, threadIdx.x, tl, 0);
+  }
+}
+
+__global__ void k_fpair_some_sp(FView V, int m, const int *idx, const double *val)
+{
+  __shared__ PairShF H;
+  const int j = blockIdx.x;
+  if (j < m) pair_terms_block_sp(V, H, threadIdx.x, idx[j], val + j);
 }
 
 // 1 in *flag if some particle has no energy (a particle that is not gas: it has no terms, and its entries have no key)
@@ -3574,6 +4608,489 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fscat(FView V)
   }
   for (int a = 0; a < 6; a++) tot[a] = tot[a] + b[a];
   for (int a = 0; a < 6; a++) V.acc[a * n + q] = tot[a];
+}
+
+// k_fscat in single precision (ngpusphprec=1): the scatter terms of a particle in one sum, added to what it gathered
+__global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fscat_sp(FView V)
+{
+  __shared__ int first[FTHR + 1];
+  const int qb = V.q0 + blockIdx.x * FTHR, q = qb + threadIdx.x;
+  if (threadIdx.x == 0) first[0] = lower_key(V.skey, V.nent, qb);
+  if (threadIdx.x == 1) first[FTHR] = lower_key(V.skey, V.nent, qb + FTHR);
+  __syncthreads();
+  if (threadIdx.x > 0) first[threadIdx.x] = first[0] + lower_key(V.skey + first[0], first[FTHR] - first[0], q);
+  __syncthreads();
+  if (q >= V.q1) return;
+  const int lo = first[threadIdx.x], hi = first[threadIdx.x + 1];
+  if (lo >= hi) return;
+  const size_t n = (size_t)V.n;
+  KSum b[6];
+  for (int a = 0; a < 6; a++) b[a].s = b[a].c = 0.0f;
+  const float4 qh = V.pf[2 * q], ql = V.pf[2 * q + 1];
+  for (int s = lo; s < hi; s += SB)
+  {
+    int t[SB], e[SB];
+    float2 c[SB];
+    float4 ph[SB], pl[SB];
+#pragma unroll
+    for (int u = 0; u < SB; u++) t[u] = V.sval[min(s + u, hi - 1)];
+#pragma unroll
+    for (int u = 0; u < SB; u++)
+    {
+      const int v = t[u];
+      if (V.vpack)
+      {
+        t[u] = v >> V.kshift;
+        const int tp = t[u] - V.t0, kk = v & ((1 << V.kshift) - 1);
+        e[u] = V.cil ? V.wbase[tp >> 5] + kk * 32 + (tp & 31) : V.eoff[tp] + kk;
+      }
+      else
+      {
+        e[u] = v;
+        t[u] = V.et[v];
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < SB; u++)
+    {
+      const int p = (V.contig ? V.p0 + t[u] : V.tp[t[u]]) - 1;
+      c[u] = V.cs[e[u]];
+      ph[u] = V.pf[2 * p];
+      pl[u] = V.pf[2 * p + 1];
+    }
+#pragma unroll
+    for (int u = 0; u < SB; u++)
+    {
+      if (s + u >= hi) break;
+      const float dx = (ph[u].x - qh.x) + (pl[u].x - ql.x), dy = (ph[u].y - qh.y) + (pl[u].y - ql.y), dz = (ph[u].z - qh.z) + (pl[u].z - ql.z);
+      const float a = ph[u].w * c[u].x, g = ph[u].w * c[u].y;
+      kadd(b[0], a * dx); kadd(b[1], a * dy); kadd(b[2], a * dz);
+      kadd(b[3], g * dx); kadd(b[4], g * dy); kadd(b[5], g * dz);
+    }
+  }
+  for (int a = 0; a < 6; a++) V.acc[a * n + q] += kval(b[a]);
+}
+
+// ---------------------------------------------------------------------------------------------------- both terms of every pair made by each particle
+// The forces in single precision with one device and without block steps (FView::both).  In single precision the terms of a pair cost less than the way that the reaction on the other particle took:
+// written for every entry of the lists, sorted by the particle, read again and added.  So each particle makes for itself also the term that the other one has in the pair (its pressure and its
+// viscosity, at its smoothing length), and nothing is written for the entries.  It takes two loops over the neighbours: the first makes div v and curl v, from which the factor of Balsara comes, the
+// second the forces.
+// The loops go by the records that k_solve_sg left (Rec): a warp reads once the particles that up to 8 targets have among their neighbours, and its threads are divided among the targets.  The first
+// loop is made by k_solve_sg itself when the velocities are there; k_rown makes it otherwise, with the same operations in the same order.
+// What is left to send are the pairs that only one of the two has in its list (at a distance between 2h of the one and 2h of the other: 2 to 12 in a hundred).  The particle that has it adds the
+// reaction to sums in fixed point, which do not depend on the order in which the terms arrive: one of multiples of 2^-24 for the terms from 1/2 on, one of multiples of 2^-52 for those below it.  So
+// a term is added once, those between 4e-9 and 3e10 (an acceleration in the units of the code) do not lose a bit, and a smaller one loses less than 3e-16.  Who has the pair is told by the distance;
+// within the rounding of the edge the list of the other particle is read (in_list_r): the term
+// that is lost or made twice otherwise is the one with the larger of the two smoothing lengths, which is not small there.
+constexpr int NBS = 5;         // the sums of the second loop: 0-2 the acceleration (all of it: the other sums, of the gravity correction and the viscosity, are zeros), 3 and 4 du/dt of the pressure and of the viscosity
+constexpr double BHI = 16777216.0, BLO = 4503599627370496.0;
+
+// an entry of a list: a place of the curve, from 1, or minus the number of a particle, from 1 (the lists that the CPU made)
+__device__ __forceinline__ int entry_r(const FView &V, int e) { return e > 0 ? e - 1 : V.inv[-e - 1]; }
+
+// is the particle at the place o in the list of the one at the place j?
+__device__ __forceinline__ bool in_list_r(const FView &V, int j, int o)
+{
+  const int fo = V.sout[j].first + j / V.sch * V.sch * V.lcap, nn = V.sout[j].nn;
+  for (int k = 0; k < nn; k++) if (entry_r(V, V.list[fo + k]) == o) return true;
+  return false;
+}
+
+// record number q of all the chunks (what=1), or number q of those whose first loop has not been made (what=3); -1: there are no more
+__device__ __forceinline__ int rec_number(const FView &V, int q, int what)
+{
+  for (int c = 0; c < V.nch; c++)
+  {
+    const int m = V.sgc[4 * c + what], r = c * V.sch * SG_RECS;
+    if (q < m) return r + (what == 3 ? V.recq[r + q] : q);
+    q -= m;
+  }
+  return -1;
+}
+
+// the velocities in the order of the curve, with the mass, as k_gather_v makes them
+__global__ void k_rvel(FView V)
+{
+  const int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= V.n) return;
+  const D4 v = V.vel[V.sout[o].idx];
+  V.v4[o] = make_float4((float)v.x, (float)v.y, (float)v.z, V.flo[o].w);
+}
+
+// the records of the particles that the CPU solved (each alone, with its list)
+__global__ void k_rpatch(FView V, int np, const int *pidx)
+{
+  const int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= np) return;
+  const int o = pidx[j], c = o / V.sch;
+  const float4 f = V.frec[o];
+  Rec q;
+  q.cx = f.x; q.cy = f.y; q.cz = f.z; q.tl = o - c * V.sch; q.nt = 1; q.mask = 1; q.nu = 0; q.uo = 0;
+  V.recs[c * V.sch * SG_RECS + atomicAdd(V.sgc + 4 * c + 1, 1)] = q;
+}
+
+// the first loop: all=1 every record, 0 those that wait for it
+struct RoSh { float4 un[SG_UN], uv[SG_UN]; };
+template <bool AN>
+__global__ void k_rown(FView V, int all)
+{
+  __shared__ RoSh S;
+  const unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x;
+  for (;;)
+  {
+    int q = lane == 0 ? atomicAdd(V.nlarge + 4, 1) : 0;
+    q = rec_number(V, __shfl_sync(full, q, 0), all ? 1 : 3);
+    if (q < 0) return;
+    const Rec R = V.recs[q];
+    const int nt = R.nt, tb = 31 - __clz(nt), me = lane & (nt - 1), j0 = lane >> tb, npl = 32 >> tb, cb = q / (V.sch * SG_RECS) * V.sch, o = cb + R.tl + me;
+    const bool alone = nt == 1, mine = (R.mask >> me & 1) != 0;
+    if (!alone)
+    {
+      for (int k = lane; k < R.nu; k += 32)
+      {
+        const int p = V.ulist[(size_t)cb * V.ucap + R.uo + k];
+        S.un[k] = from_centre(V.frec[p], V.flo[p], p, R.cx, R.cy, R.cz);
+        S.uv[k] = V.v4[p];
+      }
+      __syncthreads();
+    }
+    if (mine)
+    {
+      const SphOut s = V.sout[o];
+      const float4 t = from_centre(V.frec[o], V.flo[o], o, R.cx, R.cy, R.cz), vt = V.v4[o];
+      const float xu = (AN ? 0.5f : 0.5f * NCUB) / flt_rn(s.hp);
+      const int fo = cb * V.lcap + s.first;
+      float W[4] = {0.0f, 0.0f, 0.0f, 0.0f}, wm = 0.0f;
+      for (int k = j0; k < s.nn; k += npl)
+      {
+        if (alone)
+        {
+          const int p = entry_r(V, V.list[fo + k]);
+          own_pair<AN>(V.cub, V.P.nav3, t, vt, xu, from_centre(V.frec[p], V.flo[p], p, R.cx, R.cy, R.cz), V.v4[p], W, wm);
+        }
+        else
+        {
+          const int c = V.uidx[fo + k];
+          own_pair<AN>(V.cub, V.P.nav3, t, vt, xu, S.un[c], S.uv[c], W, wm);
+        }
+      }
+      // (the threads of a target: those of the others are not in the shuffles of these)
+      const unsigned gm = alone ? full : (nt == 8 ? 0x01010101u : nt == 4 ? 0x11111111u : 0x55555555u) << me;
+      for (int p = nt; p < 32; p <<= 1)
+      {
+        for (int a = 0; a < 4; a++) W[a] += __shfl_xor_sync(gm, W[a], p);
+        wm = fminf(wm, __shfl_xor_sync(gm, wm, p));
+      }
+      if (j0 == 0) V.own[o] = own_end<AN>(W, wm);
+    }
+    __syncthreads();
+  }
+}
+
+struct EosPar { double g, munit, runit, runit3, qconst, boltz, arad, punit, cq, cr, ct; };      // (the last three: eos_quick_const in getTemperature.f)
+// The equation of state with ngpusphprec>0 (see EosState): root_quick and eos_quick of getTemperature.f, operation by operation, so the bits are the CPU's and nothing is left to it.  Most devices make double precision many times
+// more slowly than single: Newton's method is in single precision, and only the numerator of its last step is not
+__device__ __forceinline__ double root_quick(double q, double s)
+{
+  const float fq = (float)q, fs = (float)s;
+  if (fs > 1.0e-30f && fs < 1.0e37f && fq >= 0.0f && fq < 1.0e37f)
+  {
+    float x = sqrtf(sqrtf(fs));
+    if (fq > 0.0f) x = fminf(x, fs / fq);
+    for (int k = 0; k < 8; k++)
+    {
+      const float x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
+      const float d = ((x4 + fq * x) - fs) / (4.0f * x3 + fq);
+      x = x - d;
+      if (fabsf(d) <= 1.0e-5f * x) break;
+    }
+    const double t = (double)x, t2 = t * t, t4 = t2 * t2, dx = (t4 + q * t) - s;
+    const float x3 = (x * x) * x;
+    return t - (double)((float)dx / (4.0f * x3 + fq));
+  }
+  double t = sqrt(sqrt(s));
+  if (q > 0.0) t = fmin(t, s / q);
+  for (int k = 0; k < 50; k++)
+  {
+    const double t2 = t * t, dx = (t2 * t2 + q * t - s) / (4.0 * (t2 * t) + q);
+    t = t - dx;
+    if (fabs(dx) <= 1.0e-15 * t) break;
+  }
+  return t;
+}
+__device__ __forceinline__ void eos_quick(const EosPar &e, double rho, double u, double rmu, double &p, double &t)
+{
+  const double q = (e.cq * rho) * rmu, s = (e.cr * u) * rho;
+  p = t = 0.0;
+  if (__double_as_longlong(s) <= 0) return;      // (s <= 0: the comparison of the integers)
+  t = root_quick(q, s);
+  p = (u * (1.0 / 3.0) + e.ct * (t * rmu)) / rho;
+}
+
+// what k_rpack needs to make the pressures too (on=0: they are there)
+struct RpEos { int on; EosPar e; const double *u, *rmu; double *por2, *temp; };
+
+// What the second loop reads of a particle, 16 floats at pq + 4 * (its place on the curve): x y z from the corner of the box and the mass (0 if it is not gas); what the rounding of x y z left, and
+// NCUB/2h; the velocity and p/(rho^2 h^5); the factors of dg/dh in the pressure and in the gravity correction, those of the first and of the second power of the viscosity.  And its results that do not
+// need the second loop, the place of each particle, which the tree of the gravity reads if the CPUs made it (k_tree_fill), the zeros of the sums in fixed point and, if E.on, the pressures
+__global__ void k_rpack(FView V, RpEos E)
+{
+  const int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= V.n) return;
+  longlong2 *fix = (longlong2 *)V.fix + 3 * (size_t)o;
+#pragma unroll
+  for (int q = 0; q < 3; q++) fix[q] = make_longlong2(0, 0);
+  const SphOut s = V.sout[o];
+  const float4 f = V.frec[o], g = V.flo[o], v = V.v4[o], w = V.own[o];
+  const int i = s.idx;
+  const bool gas = (__float_as_uint(f.w) & 1u) != 0u;
+  double p2;
+  if (E.on)
+  {
+    double t = 0.0;
+    p2 = 0.0;
+    // (a particle that the CPU has to solve has no density: the forces are made again then)
+    if (gas && !s.flag) eos_quick(E.e, s.rho, E.u[i], E.rmu[i], p2, t);
+    E.por2[i] = p2;
+    E.temp[i] = t;
+  }
+  else p2 = V.por2[i];
+  const float h = flt_rn(s.hp), por2 = flt_rn(p2), rho = flt_rn(s.rho), ht = V.samet ? h : flt_rn(s.hp - V.P.hfloor), hs = V.P.nav3 ? 1.0f : h;
+  const float om0 = flt_rn(s.om0), ih = 1.0f / h, ih5 = ((ih * ih) * (ih * ih)) * ih, qd = fabsf(om0 * ht) < (float)OM0_LEAST ? 0.0f : 1.0f / (om0 * (ht * ht)), ir = rho > 0.0f ? ih5 / rho : 0.0f;
+  const float curl = w.x * ir, dvv = w.y * ir, umin = gas ? hs * w.z : 0.0f;
+  float f1 = 0.0f, f2 = 0.0f;
+  if (umin < 0.0f)
+  {
+    const float ci = sqrtf(((float)V.P.gam * por2) * rho);
+    const float fc = fabsf(dvv) / ((fabsf(dvv) + curl) + (0.00001f * ci) * ih) / ci;
+    f1 = (0.5f * por2) * ((float)V.P.alpha1 * fc);
+    f2 = (0.5f * por2) * ((float)V.P.beta1 * (fc * fc));
+    if (fabsf(umin * fc) > 1.0e8f) atomicAdd(V.nlarge, 1);
+  }
+  V.pq[4 * o] = make_float4(f.x, f.y, f.z, gas ? g.w : 0.0f);
+  // (with the formulas: the factor of dw/dr/r, and that of dg/du/u, -4 h/r, but for the 1/r)
+  const float cd = V.an ? (float)C4D : 1.0f, cg = V.an ? -4.0f * h : 1.0f;
+  V.pq[4 * o + 1] = make_float4(g.x, g.y, g.z, (V.an ? 0.5f : 0.5f * NCUB) * ih);
+  V.pq[4 * o + 2] = make_float4(v.x, v.y, v.z, gas ? cd * (por2 * ih5) : 0.0f);
+  V.pq[4 * o + 3] = make_float4(gas ? cg * ((flt_rn(s.omega) * qd) * por2) : 0.0f, gas && V.P.ngr ? cg * ((0.5f * flt_rn(s.psi)) * qd) : 0.0f, cd * ((f1 * hs) * ih5), cd * ((f2 * (hs * hs)) * ih5));
+  FOut r;
+  const float uv = gas ? (por2 + (f1 * umin + f2 * (umin * umin))) * rho : 0.0f;
+  r.udot = 0.0;
+  r.uij = uv > 0.0f ? dbl_of(uv * steep2f(V.P, h, flt_rn(s.omega), rho)) : 0.0;
+  r.divv = dbl_of(dvv); r.p = i; r.pad = 0;
+  V.out[i] = r;
+  V.inv[i] = o;
+}
+
+// The coefficients of a particle in a pair at the distance r, with its xu, xt, p5 and c: those of the mass of the other particle (pm of the pressure, vm of the viscosity) and those without it (pg, vg)
+// (AN: ir is 1/r, and the constants of the formulas are in the factors: see k_rpack)
+template <bool AN>
+__device__ __forceinline__ void coef_r(const FView &V, float r, float ir, float w, float xu, float p5, const float4 &c, float &pm, float &pg, float &vm, float &vg)
+{
+  if (AN)
+  {
+    const float q = r * xu, p = fmaxf(1.0f - q, 0.0f), p2 = p * p, cw = ((p2 * p2) * p) * fmaf(5.0f, q, 1.0f);
+    float s, t;
+    g1_st<float>(q, s, t);
+    const float dg = g1_d<float>(s, t) * ir;
+    pm = p5 * cw; pg = c.x * dg;
+    vm = cw * (fmaf(c.w, w, c.z) * w); vg = c.y * dg;
+    return;
+  }
+  const float x = fminf(r * xu, NCUB - 0.00002f);
+  const int it = (int)x;
+  const float q = x - (float)it, cw = cubic_f(V.cub[2 * it], q);
+  float dg;
+  if (V.samet) dg = cubic_f(V.cub[2 * it + 1], q);
+  else
+  {
+    // (the number density has the smoothing length without hfloor)
+    const float y = r * ((0.5f * NCUB) / ((0.5f * NCUB) / xu - (float)V.P.hfloor));
+    const int iy = min((int)y, NCUB - 1);
+    dg = y < (float)NCUB ? cubic_f(V.cub[2 * iy + 1], y - (float)iy) : 0.0f;
+  }
+  pm = p5 * cw; pg = c.x * dg;
+  vm = cw * (fmaf(c.w, w, c.z) * w); vg = c.y * dg;
+}
+
+// Adds v to the sums in fixed point of a component.  By operations between integers: the conversions of the device go through its few units in double precision, and these terms are few but scattered,
+// so that most of the threads of a warp would wait for one of them
+__device__ __forceinline__ void give1_r(const FView &V, long long *f, float v)
+{
+  const unsigned b = __float_as_uint(v);
+  const int e = (int)(b >> 23 & 255u), big = e >= 126 ? 1 : 0, k = e - (big ? 126 : 98);      // (|v| = m 2^(e-150))
+  if (e >= 162) { V.nlarge[5] = 1; return; }                                                  // (2^35 or more, or not a number)
+  if (k <= -24) return;                                                                       // (less than 2^-52)
+  const unsigned m = (b & 0x7fffffu) | 0x800000u;
+  const unsigned long long q = k >= 0 ? (unsigned long long)m << k : (unsigned long long)(m >> -k), g = (b >> 31) != 0u ? ~0ULL : 0ULL;
+  atomicAdd((unsigned long long *)f + (1 - big), (q ^ g) - g);
+}
+
+struct RsSh { float4 a[SG_UN], v[SG_UN], c[SG_UN]; float h[SG_UN]; };      // of the particles of a union: x y z from the centre and the mass; the velocity and p/(rho^2 h^5); the factors; NCUB/2h
+struct RsT { float4 a, v, c; float xu, im; int o, fo; size_t ub; bool alone; };      // the target: the same, its NCUB/2h, the inverse of its mass, its place, where its list and the union are
+
+// The second loop: the terms of the pair of the target with entry k of its list, added to T, and the reaction, if that particle has not the target in its own list.  Who has the pair is told by the
+// distance.  Within the rounding of the edge the list has to be read: those pairs are left to a loop of their own (EDGE), so that the one that makes all the others has nothing in it that is not
+// needed (a search of the list there, even one that is hardly ever made, took as long as the rest); returns true if the pair was left
+template <bool EDGE, bool AN>
+__device__ __forceinline__ bool rsum_pair(const FView &V, const RsSh &S, const Rec &R, const RsT &A, int k, KSum *T)
+{
+  float4 aj, vj, cj;
+  float xj;
+  int e;
+  if (A.alone)
+  {
+    e = entry_r(V, V.list[A.fo + k]);
+    const float4 f = V.pq[4 * e], g = V.pq[4 * e + 1];
+    aj = make_float4((f.x - R.cx) + g.x, (f.y - R.cy) + g.y, (f.z - R.cz) + g.z, f.w);
+    vj = V.pq[4 * e + 2]; cj = V.pq[4 * e + 3]; xj = g.w;
+  }
+  else
+  {
+    e = V.uidx[A.fo + k];
+    aj = S.a[e]; vj = S.v[e]; cj = S.c[e]; xj = S.h[e];
+  }
+  if (aj.w == 0.0f) return false;
+  const float dx = A.a.x - aj.x, dy = A.a.y - aj.y, dz = A.a.z - aj.z;
+  constexpr float YE = AN ? 1.0f : (float)NCUB;      // (r xu at the distance 2h)
+  const float r2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz)), ir = AN ? rsqrt_a(fmaxf(r2, 1.0e-30f)) : 0.0f, r = AN ? r2 * ir : sqrt_a(r2), y = r * xj;
+  const bool edge = fabsf(y - YE) < 2.0e-5f * YE;
+  if (edge != EDGE) return edge;
+  const int j = A.alone ? e : V.ulist[A.ub + e];
+  const bool both = EDGE ? in_list_r(V, j, A.o) : y < YE;
+  const float ux = A.v.x - vj.x, uy = A.v.y - vj.y, uz = A.v.z - vj.z, dv = fmaf(dx, ux, fmaf(dy, uy, dz * uz));
+  const float w = dv < 0.0f && r2 > 0.0f ? (AN ? dv * (V.P.nav3 ? ir : ir * ir) : dv * rcp_a(V.P.nav3 ? r : r2)) : 0.0f;
+  float pm, pg, vm, vg;
+  coef_r<AN>(V, r, ir, w, A.xu, A.v.w, A.c, pm, pg, vm, vg);
+  const float fp = fmaf(-aj.w, pm, pg);
+  kadd(T[3], -(fp * dv));
+  T[4].s += (aj.w * vm) * dv;
+  float fa = fp + fmaf(-aj.w, vm, vg);
+  if (both)
+  {
+    coef_r<AN>(V, r, ir, w, xj, vj.w, cj, pm, pg, vm, vg);
+    fa = fmaf(aj.w, fmaf(pg + vg, A.im, -(pm + vm)), fa);
+  }
+  else
+  {
+    const float ga = A.a.w * fmaf(-(pg + vg), 1.0f / aj.w, pm + vm);
+    long long *f = V.fix + 6 * (size_t)j;
+    give1_r(V, f, ga * dx); give1_r(V, f + 2, ga * dy); give1_r(V, f + 4, ga * dz);
+  }
+  kadd(T[0], fa * dx); kadd(T[1], fa * dy); kadd(T[2], fa * dz);
+  return false;
+}
+
+template <bool AN>
+__global__ void k_rsum(FView V)
+{
+  __shared__ RsSh S;
+  const unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x;
+  for (;;)
+  {
+    int q = lane == 0 ? atomicAdd(V.nlarge + 6, 1) : 0;
+    q = rec_number(V, __shfl_sync(full, q, 0), 1);
+    if (q < 0) return;
+    const Rec R = V.recs[q];
+    const int nt = R.nt, tb = 31 - __clz(nt), me = lane & (nt - 1), j0 = lane >> tb, npl = 32 >> tb, cb = q / (V.sch * SG_RECS) * V.sch, o = cb + R.tl + me;
+    const bool alone = nt == 1, mine = (R.mask >> me & 1) != 0;
+    const size_t ub = (size_t)cb * V.ucap + R.uo;
+    if (!alone)
+    {
+      for (int k = lane; k < R.nu; k += 64)
+      {
+        const int k1 = k + 32, p0 = V.ulist[ub + k], p1 = k1 < R.nu ? V.ulist[ub + k1] : p0;
+        const float4 a0 = V.pq[4 * p0], b0 = V.pq[4 * p0 + 1], v0 = V.pq[4 * p0 + 2], c0 = V.pq[4 * p0 + 3];
+        const float4 a1 = V.pq[4 * p1], b1 = V.pq[4 * p1 + 1], v1 = V.pq[4 * p1 + 2], c1 = V.pq[4 * p1 + 3];
+        S.a[k] = make_float4((a0.x - R.cx) + b0.x, (a0.y - R.cy) + b0.y, (a0.z - R.cz) + b0.z, a0.w);
+        S.v[k] = v0; S.c[k] = c0; S.h[k] = b0.w;
+        if (k1 < SG_UN)
+        {
+          S.a[k1] = make_float4((a1.x - R.cx) + b1.x, (a1.y - R.cy) + b1.y, (a1.z - R.cz) + b1.z, a1.w);
+          S.v[k1] = v1; S.c[k1] = c1; S.h[k1] = b1.w;
+        }
+      }
+      __syncthreads();
+    }
+    KSum T[NBS];
+#pragma unroll
+    for (int u = 0; u < NBS; u++) T[u].s = T[u].c = 0.0f;
+    const float4 a0 = V.pq[4 * o], b = V.pq[4 * o + 1], v = V.pq[4 * o + 2], c = V.pq[4 * o + 3];
+    const SphOut s = V.sout[o];
+    if (mine && a0.w != 0.0f)
+    {
+      const RsT A = {make_float4((a0.x - R.cx) + b.x, (a0.y - R.cy) + b.y, (a0.z - R.cz) + b.z, a0.w), v, c, b.w, 1.0f / a0.w, o, cb * V.lcap + s.first, ub, alone};
+      bool left = false;
+      for (int k = j0; k < s.nn; k += npl) if (rsum_pair<false, AN>(V, S, R, A, k, T)) left = true;
+      if (left)
+        for (int k = j0; k < s.nn; k += npl) rsum_pair<true, AN>(V, S, R, A, k, T);
+    }
+    // the sums of the threads of a target
+    for (int p = nt; p < 32; p <<= 1)
+    {
+#pragma unroll
+      for (int u = 0; u < NBS; u++)
+      {
+        const float x = __shfl_xor_sync(full, T[u].s, p), y = __shfl_xor_sync(full, T[u].c, p);
+        // (the thread with the lower number has its sum first: both have the same result)
+        KSum L = {lane & p ? x : T[u].s, lane & p ? y : T[u].c};
+        const float z = lane & p ? T[u].s : x, w = lane & p ? T[u].c : y;
+        kadd(L, z);
+        L.c += w;
+        T[u] = L;
+      }
+    }
+    if (mine && j0 == 0)
+    {
+      // (k_rend makes them double)
+      if (!V.P.nintvar2) { T[3].s = V.P.udotother ? 2.0f * T[4].s : 0.0f; T[3].c = 0.0f; }
+      else if (!V.P.relaxnoheat) kadd(T[3], T[4].s);
+      V.raw[2 * o] = make_float4(T[0].s, T[0].c, T[1].s, T[1].c);
+      V.raw[2 * o + 1] = make_float4(T[2].s, T[2].c, T[3].s, T[3].c);
+    }
+    __syncthreads();
+  }
+}
+
+// the results of k_rsum in double precision, with what the other particles gave
+__device__ __forceinline__ double raw_d(float s, float c) { return dbl_of(s) - dbl_of(c); }
+__global__ void k_rend(FView V)
+{
+  const int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= V.n) return;
+  const size_t n = (size_t)V.n;
+  const int i = V.sout[o].idx;
+  const float4 a = V.raw[2 * o], b = V.raw[2 * o + 1];
+  double r[3] = {raw_d(a.x, a.y), raw_d(a.z, a.w), raw_d(b.x, b.y)};
+  const bool bad = V.nlarge[5] != 0;      // (a term out of the range of the sums in fixed point)
+#pragma unroll
+  for (int q = 0; q < 3; q++)
+  {
+    const longlong2 f = ((const longlong2 *)V.fix)[3 * (size_t)o + q];
+    if (f.x != 0) r[q] += (double)f.x * (1.0 / BHI);
+    if (f.y != 0) r[q] += (double)f.y * (1.0 / BLO);
+    V.acc[q * n + i] = bad ? __longlong_as_double(0x7ff8000000000000LL) : r[q];
+  }
+  V.out[i].udot = raw_d(b.z, b.w);
+}
+
+// The lists of the last call with the places of the curve (View::lplace) made lists of the numbers of the particles, for the kernels of the entries
+__global__ void k_plain(int n, int ch, int lcap, const SphOut *out, int *list)
+{
+  const int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= n) return;
+  int *l = list + (size_t)(o / ch) * ch * lcap + out[o].first;
+  for (int k = 0; k < out[o].nn; k++) l[k] = l[k] > 0 ? out[l[k] - 1].idx + 1 : -l[k];
+}
+void plain_lists(Dev &d, int ch, cudaStream_t st)
+{
+  if (!d.lplace) return;
+  k_plain<<<nblocks(d.lplacen, 256), 256, 0, st>>>(d.lplacen, ch, g_lcap, d.out, d.list);
+  CK(cudaGetLastError());
+  d.lplace = false;
 }
 
 // The particles a device touches in the forces with the data of the smoothing-length kernel (useb): its own targets (the gather sums are written for them) and the keys of
@@ -3724,15 +5241,15 @@ __global__ void k_ftpar_u(int nts, int t0, const int *tp, const double *hp, cons
 
 #ifdef SPH_FTPAR_SCATTER
 // the same from what the smoothing-length kernel left on this device (the records of its slice, whose lists are in chunks of ch places of
-// CAP entries): the place of the work of a particle is its index minus the first of the rank
-__global__ void k_ftpar_r(int sl, int nlow, int ch, const SphOut *out, TPar *tpar)
+// lcap entries): the place of the work of a particle is its index minus the first of the rank
+__global__ void k_ftpar_r(int sl, int nlow, int ch, int lcap, const SphOut *out, TPar *tpar)
 {
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= sl) return;
   const SphOut s = out[o];
   TPar q;
   q.hp = s.hp; q.rho = s.rho; q.om = s.omega; q.om0 = s.om0; q.psi = s.psi;
-  q.p = s.idx; q.nn = s.nn; q.off = (o / ch) * ch * CAP + s.first; q.valid = 1;
+  q.p = s.idx; q.nn = s.nn; q.off = (o / ch) * ch * lcap + s.first; q.valid = 1;
   tpar[s.idx - nlow] = q;
 }
 #endif
@@ -3757,7 +5274,9 @@ struct FDev
   double2 *c = 0;
   int *ka = 0, *kb = 0, *va = 0, *vb = 0, *et = 0;
   double2 *dw = 0, *dg = 0;
-  float *dwf = 0, *dgf = 0;
+  float4 *cub = 0, *pf = 0;    // (ngpusphprec=1) the tables; the particles: 2 * ncap for pf and ncap for vf of FView, or 4 * ncap for pq
+  long long *fix = 0;          // (both_view) the sums in fixed point: 12 numbers for each particle
+  size_t fixcap = 0;
   void *tmp = 0;
   size_t tmpbytes = 0;
   double *hacc = 0;      // pinned: the 6 arrays of n that come back
@@ -3778,15 +5297,20 @@ struct FDev
   SphOut *prec = 0;                                   // the records of the particles the CPU solved (see k_patch) and the places of the records
   int *pidx = 0;
   size_t pcap = 0;
+  const double *gz[2] = {0, 0};      // the buffers of the sums (acc, acc2) whose second half holds zeros, for so many particles (see acc_zero)
+  int gzn[2] = {0, 0};
 };
 std::vector<FDev> g_fdev;
+// are the last three sums of acc zeros, for n particles? (see acc_zero)
+bool acc_iszero(const FDev &f, int n) { return (f.gz[0] == f.acc && f.gzn[0] == n) || (f.gz[1] == f.acc && f.gzn[1] == n); }
 
 void ffree(FDev &f)
 {
   double **dd[] = {&f.x, &f.y, &f.z, &f.vx, &f.vy, &f.vz, &f.am, &f.u, &f.hp, &f.rho, &f.por2, &f.om, &f.om0, &f.psi, &f.acc, &f.acc2};
   for (size_t k = 0; k < sizeof dd / sizeof dd[0]; k++) dfree(*dd[k]);
   dfree(f.tpar); dfree(f.inv); if (f.hE) { cudaFreeHost(f.hE); f.hE = 0; }
-  dfree(f.pos); dfree(f.vel); dfree(f.nn); dfree(f.first); dfree(f.act); dfree(f.tp); dfree(f.tiw); dfree(f.eoff); dfree(f.cnt); dfree(f.out);
+  dfree(f.fix); f.fixcap = 0;
+  dfree(f.pf); dfree(f.pos); dfree(f.vel); dfree(f.nn); dfree(f.first); dfree(f.act); dfree(f.tp); dfree(f.tiw); dfree(f.eoff); dfree(f.cnt); dfree(f.out);
   dfree(f.wsz); dfree(f.wbase);
   dfree(f.list); dfree(f.c); dfree(f.ka); dfree(f.kb); dfree(f.va); dfree(f.vb); dfree(f.et); dfree(f.tmp); dfree(f.nlarge); dfree(f.longq);
   if (f.hacc) { cudaFreeHost(f.hacc); f.hacc = 0; }
@@ -3898,7 +5422,6 @@ inline int key_bits(int n)
 // energy.  sqrt(sqrt()) is within one unit in the last place of it, so the iteration is made from that and from its two neighbours: where the three end at the same temperature, so does the
 // CPU's.  The particles for which they do not (a few in a hundred of those that start from the power) are listed, and the CPU makes their pressure (few) while it waits for the count of the
 // entries of the lists.
-struct EosPar { double g, munit, runit, runit3, qconst, boltz, arad, punit; };
 enum { EOSHEAD = 2, EOSLIST = 1022 };   // the list: its count, the number of particles with an impossible Gamma_1, the particles; and how many of those always come back (more take another copy)
 struct EosState
 {
@@ -3911,7 +5434,7 @@ struct EosState
   bool late = false;                    // the gravity of the step has not been started: grav does it, called when the kernels of the forces are queued
   void (*grav)(void) = 0;
   void (*after)(void) = 0;              // what the CPU still has to do, called when the device has been started on the next step or is still at work on the gravity
-  double *dmu = 0;                      // the copy of the device, and what it was made from
+  double *dmu = 0, *drmu = 0;           // the copy of the device, and what it was made from; one over it
   int *dlist = 0, *hlist = 0;           // the count and the list of the particles the CPU has to make (device, pinned)
   double *dval = 0, *hval = 0;          // their pressures
   double *dtemp = 0, *hback = 0;        // the temperatures, and the pressures and temperatures for the CPU (pinned, the two one after the other)
@@ -3934,8 +5457,9 @@ __device__ inline double eos_newton(double q, double r, double t)
   return t;
 }
 
+// quick (ngpusphprec>0): the above
 // later (see FAhead): the particles that the CPU solves have no density yet, and those of the list get PORLATER instead of the first guess, so that the pair kernel leaves both
-__global__ void k_eos(int nown, const SphOut *out, const double *u, const double *mu, EosPar e, double *por2, double *temp, int *list, int later)
+__global__ void k_eos(int nown, const SphOut *out, const double *u, const double *mu, const double *rmu, EosPar e, double *por2, double *temp, int *list, int later, int quick)
 {
   const int o = blockIdx.x * blockDim.x + threadIdx.x;
   if (o >= nown) return;
@@ -3944,6 +5468,7 @@ __global__ void k_eos(int nown, const SphOut *out, const double *u, const double
   bool few = false;
   const double rho = out[o].rho, ui = u[i];
   if (ui == 0.0) { por2[i] = 0.0; temp[i] = 0.0; return; }
+  if (quick) { eos_quick(e, rho, ui, rmu[i], por2[i], temp[i]); return; }
   const double rhocgs = rho * e.munit / e.runit3;
   const double ucgs = ui * e.g * e.munit / e.runit;
   const double q = e.qconst * rhocgs / mu[i], r = -ucgs * rhocgs / e.arad;
@@ -3977,14 +5502,14 @@ void eos_room(Dev &d, int n)
 {
   if ((size_t)n <= g_eos.cap) return;
   cudaStreamSynchronize(d.st);
-  dfree(g_eos.dmu); dfree(g_eos.dlist); dfree(g_eos.dval); dfree(g_eos.dtemp);
+  dfree(g_eos.dmu); dfree(g_eos.drmu); dfree(g_eos.dlist); dfree(g_eos.dval); dfree(g_eos.dtemp);
   if (g_eos.hback) { cudaFreeHost(g_eos.hback); g_eos.hback = 0; }
   if (g_eos.hlist) { cudaFreeHost(g_eos.hlist); g_eos.hlist = 0; }
   if (g_eos.hval) { cudaFreeHost(g_eos.hval); g_eos.hval = 0; }
   g_eos.hmu.clear();
   g_eos.cap = 0;
   const size_t cap = (size_t)n + n / 8 + 1024;
-  dmalloc(g_eos.dmu, cap); dmalloc(g_eos.dlist, cap + EOSHEAD); dmalloc(g_eos.dval, cap); dmalloc(g_eos.dtemp, cap);
+  dmalloc(g_eos.dmu, cap); dmalloc(g_eos.drmu, cap); dmalloc(g_eos.dlist, cap + EOSHEAD); dmalloc(g_eos.dval, cap); dmalloc(g_eos.dtemp, cap);
   CK(cudaMallocHost((void **)&g_eos.hlist, (cap + EOSHEAD) * sizeof(int)));
   CK(cudaMallocHost((void **)&g_eos.hback, 2 * cap * sizeof(double)));
   if (!g_eos.st) { CK(cudaStreamCreateWithFlags(&g_eos.st, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&g_eos.ev, cudaEventDisableTiming)); }
@@ -4020,6 +5545,10 @@ void eos_mu(Dev &d, int n)
   cudaStreamSynchronize(d.st);
   g_eos.hmu.assign(g_eos.mu, g_eos.mu + n);
   copy_in(g_eos.dmu, g_eos.hmu.data(), (size_t)n * 8);
+  std::vector<double> r(n);
+#pragma omp parallel for schedule(static)
+  for (int i = 0; i < n; i++) r[i] = 1.0 / g_eos.hmu[i];
+  copy_in(g_eos.drmu, r.data(), (size_t)n * 8);
 }
 
 // Copies the lists the last call left on the devices to list() (the places drain would have given them). ierr: 0 ok, 3 error of CUDA or no lists
@@ -4037,7 +5566,7 @@ void getlists(int *list, int *ierr)
       for (size_t c = 0; c < g_ls.tot[k].size(); c++)
       {
         const long long tot = g_ls.tot[k][c];
-        if (tot > 0) CK(cudaMemcpyAsync(list + g_ls.base[k][c], d.list + (size_t)c * g_ls.ch * CAP, (size_t)tot * 4, cudaMemcpyDeviceToHost, d.st2));
+        if (tot > 0) CK(cudaMemcpyAsync(list + g_ls.base[k][c], d.list + (size_t)c * g_ls.ch * g_lcap, (size_t)tot * 4, cudaMemcpyDeviceToHost, d.st2));
       }
     }
     for (int k = 0; k < ndev; k++)
@@ -4046,6 +5575,19 @@ void getlists(int *list, int *ierr)
       CK(cudaStreamSynchronize(g_dev[k].st2));
     }
     CK(cudaSetDevice(g_dev[0].id));
+    if (g_dev[0].lplace)
+    {
+      // (they hold places of the curve: see View::lplace.  Between them there can be room that was taken and not used, with anything in it)
+      const SphOut *o = g_dev[0].hout;
+      const int m = g_dev[0].lplacen;
+#pragma omp parallel for schedule(static)
+      for (int k = 0; k < m; k++)
+      {
+        if (o[k].flag || o[k].wn == PATCHED) continue;      // (the CPU solved it: its list is there)
+        int *l = list + g_ls.base[0][k / g_ls.ch] + o[k].first;
+        for (int e = 0; e < o[k].nn; e++) l[e] = o[l[e] - 1].idx + 1;
+      }
+    }
   }
   catch (const SphError &e)
   {
@@ -4295,7 +5837,7 @@ __device__ inline void int_drag(const IntK &K, int i)
   K.az[i] = __dadd_rn(K.az[i], -__ddiv_rn(K.vz[i], K.tdrag));
 }
 
-__global__ void k_int_acc(IntK K)
+__global__ void k_int_acc(IntK K)      // (mgx=0: those sums are zeros, see acc_zero)
 {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= K.n) return;
@@ -4305,9 +5847,9 @@ __global__ void k_int_acc(IntK K)
     const double px = __dadd_rn(__dmul_rn(K.ga1, K.g1[t]), __dmul_rn(K.ga2, K.g2[t]));
     const double py = __dadd_rn(__dmul_rn(K.ga1, K.g1[t + K.gn]), __dmul_rn(K.ga2, K.g2[t + K.gn]));
     const double pz = __dadd_rn(__dmul_rn(K.ga1, K.g1[t + 2 * K.gn]), __dmul_rn(K.ga2, K.g2[t + 2 * K.gn]));
-    K.ax[t] = __dadd_rn(__dadd_rn(K.mvx[t], px), K.mgx[t]);
-    K.ay[t] = __dadd_rn(__dadd_rn(K.mvy[t], py), K.mgy[t]);
-    K.az[t] = __dadd_rn(__dadd_rn(K.mvz[t], pz), K.mgz[t]);
+    K.ax[t] = __dadd_rn(__dadd_rn(K.mvx[t], px), K.mgx ? K.mgx[t] : 0.0);
+    K.ay[t] = __dadd_rn(__dadd_rn(K.mvy[t], py), K.mgx ? K.mgy[t] : 0.0);
+    K.az[t] = __dadd_rn(__dadd_rn(K.mvz[t], pz), K.mgx ? K.mgz[t] : 0.0);
     if (K.drag) int_drag(K, t);
   }
   else if (K.grav)
@@ -4315,18 +5857,18 @@ __global__ void k_int_acc(IntK K)
     // (a thread for each place of the tree of the gravity, which holds the particle gind(t) from 1: the places are a permutation of the particles, each is written once)
     const double *g = K.gout + 4 * (size_t)t;
     const int i = K.ginv[t] - 1;
-    K.ax[i] = __dadd_rn(__dadd_rn(K.mvx[i], g[0]), K.mgx[i]);
-    K.ay[i] = __dadd_rn(__dadd_rn(K.mvy[i], g[1]), K.mgy[i]);
-    K.az[i] = __dadd_rn(__dadd_rn(K.mvz[i], g[2]), K.mgz[i]);
+    K.ax[i] = __dadd_rn(__dadd_rn(K.mvx[i], g[0]), K.mgx ? K.mgx[i] : 0.0);
+    K.ay[i] = __dadd_rn(__dadd_rn(K.mvy[i], g[1]), K.mgx ? K.mgy[i] : 0.0);
+    K.az[i] = __dadd_rn(__dadd_rn(K.mvz[i], g[2]), K.mgx ? K.mgz[i] : 0.0);
     if (K.gs) { K.gs[i] = g[0]; K.gs[i + K.gn] = g[1]; K.gs[i + 2 * K.gn] = g[2]; }
     if (K.gd) { K.gd[i] = g[0]; K.gd[i + K.gdn] = g[1]; K.gd[i + 2 * K.gdn] = g[2]; K.gd[i + 3 * K.gdn] = g[3]; }
     if (K.drag) int_drag(K, i);
   }
   else
   {
-    K.ax[t] = __dadd_rn(K.mvx[t], K.mgx[t]);
-    K.ay[t] = __dadd_rn(K.mvy[t], K.mgy[t]);
-    K.az[t] = __dadd_rn(K.mvz[t], K.mgz[t]);
+    K.ax[t] = __dadd_rn(K.mvx[t], K.mgx ? K.mgx[t] : 0.0);
+    K.ay[t] = __dadd_rn(K.mvy[t], K.mgx ? K.mgy[t] : 0.0);
+    K.az[t] = __dadd_rn(K.mvz[t], K.mgx ? K.mgz[t] : 0.0);
     if (K.drag) int_drag(K, t);
   }
 }
@@ -4782,6 +6324,7 @@ int int_prepare(bool early)
     }
   }
   K.mvx = f.acc; K.mvy = f.acc + (size_t)n; K.mvz = f.acc + 2 * (size_t)n; K.mgx = f.acc + 3 * (size_t)n; K.mgy = f.acc + 4 * (size_t)n; K.mgz = f.acc + 5 * (size_t)n;
+  if (acc_iszero(f, n)) K.mgx = 0;
   K.gout = g_it.gout; K.ginv = tgind ? tgind : g_it.ginv;
   K.ax = g_it.dax; K.ay = g_it.day; K.az = g_it.daz;
   K.drag = g_it.drag; K.ospin = g_it.ospin; K.tdrag = g_it.tdrag;
@@ -4841,6 +6384,7 @@ cudaError_t direct_rest()
 struct FAhead
 {
   bool can = false;                 // the last forces were of the kind that can be made in advance, with the parameters P
+  int prec = 0;                     // ngpusphprec
   FPar P;
   bool valid = false;               // the forces of the call made in advance (IntState) are queued
   int n = 0, ch = 0;
@@ -4872,6 +6416,71 @@ bool fa_enabled()
   return e;
 }
 
+// Each particle makes both terms of its pairs (see Rec): in single precision, if the smoothing lengths left the records of their groups (nothing that depends on what happened before, like the size of a
+// buffer, may decide it: the last digits are others)
+bool both_ok(int prec)
+{
+  return prec && g_dev[0].lplace;
+}
+// The forces by records leave the sums of the gravity correction and of the viscosity zero (they are in the first three): cleared once, and again after another kernel has written in that buffer
+void acc_zero(FDev &f, int n, cudaStream_t st)
+{
+  if (acc_iszero(f, n)) return;
+  CK(cudaMemsetAsync(f.acc + 3 * (size_t)n, 0, 3 * (size_t)n * sizeof(double), st));
+  const int k = f.gz[0] == f.acc || (f.gz[1] != f.acc && f.gz[0] != f.acc2) ? 0 : 1;
+  f.gz[k] = f.acc; f.gzn[k] = n;
+}
+void acc_other(FDev &f) { for (int k = 0; k < 2; k++) if (f.gz[k] == f.acc) f.gz[k] = 0; }
+
+void both_view(FView &V, FDev &f, cudaStream_t st)
+{
+  Dev &d = g_dev[0];
+  if (10 * (size_t)V.n > f.fixcap)      // (6 numbers of 8 bytes for each particle and 8 of 4 bytes)
+  {
+    cudaStreamSynchronize(st);
+    f.fixcap = 0;
+    dfree(f.fix);
+    dmalloc(f.fix, 10 * (size_t)std::max(V.n, f.ncap));
+    f.fixcap = 10 * (size_t)std::max(V.n, f.ncap);
+  }
+  V.both = 1;
+  V.samet = V.P.hfloor == 0.0 ? 1 : 0;
+  V.an = forms_on(V.P.hfloor) ? 1 : 0;
+  V.pq = f.pf;
+  V.fix = f.fix;
+  V.raw = (float4 *)(f.fix + 6 * (size_t)V.n);
+  V.frec = d.frec; V.flo = d.flo; V.v4 = d.v4; V.own = d.own; V.recs = d.recs; V.sgc = d.sgc; V.recq = d.recq; V.ulist = d.ulist; V.uidx = d.uidx;
+  V.nch = (V.n + V.sch - 1) / V.sch;
+}
+template <class F>
+int warps_of(const Dev &d, F *const kernel)
+{
+  int occ = 0;
+  CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, 32, 0));
+  return std::max(1, std::min(std::max(occ, 1) * d.nsm, nblocks(d.nowncap, SG_T)));
+}
+// the two loops (all: the first one is to be made for every record; else k_solve_sg has made it, but for the records in recq).  eos: the pressures of the step are to be made too; g_eos.ev is recorded
+// then when they, and the places of the particles, are there
+void both_queue(const FView &V, bool all, cudaStream_t st, bool eos)
+{
+  const int n = V.n;
+  Dev &d = g_dev[0];
+  if (all) k_rvel<<<nblocks(n, 256), 256, 0, st>>>(V);
+  if (V.an) k_rown<true><<<all ? warps_of(d, k_rown<true>) : 64, 32, 0, st>>>(V, all ? 1 : 0);
+  else k_rown<false><<<all ? warps_of(d, k_rown<false>) : 64, 32, 0, st>>>(V, all ? 1 : 0);
+  const RpEos E = {eos ? 1 : 0, g_eos.p, g_fdev[0].u, g_eos.drmu, g_fdev[0].por2, g_eos.dtemp};
+  k_rpack<<<nblocks(n, 256), 256, 0, st>>>(V, E);
+  if (eos)
+  {
+    CK(cudaEventRecord(g_eos.ev, st));
+    CK(cudaStreamWaitEvent(g_eos.st, g_eos.ev, 0));
+  }
+  if (V.an) k_rsum<true><<<warps_of(d, k_rsum<true>), 32, 0, st>>>(V);
+  else k_rsum<false><<<warps_of(d, k_rsum<false>), 32, 0, st>>>(V);
+  k_rend<<<nblocks(n, 256), 256, 0, st>>>(V);
+  CK(cudaGetLastError());
+}
+
 // the counts and the list of k_eos to the memory of the host, by the device itself: a copy would wait for the engine that copies the results of the smoothing lengths, and the pair kernel with it
 __global__ void k_ahead_publish(const int *eoffn, const int *wbasen, const int *nlarge, const int *dlist, int nlist, int *hE, int *hlist)
 {
@@ -4890,16 +6499,26 @@ void ahead_drop()
   g_fa.valid = false;
 }
 
+// the pressures and the temperatures on their way to the CPU (with Direct the forces queue them, see there)
+void eos_copies(int n)
+{
+  if (g_dir.on) return;
+  CK(cudaMemcpyAsync(g_eos.hback, g_fdev[0].por2, (size_t)n * 8, cudaMemcpyDeviceToHost, g_eos.st));
+  CK(cudaMemcpyAsync(g_eos.hback + n, g_eos.dtemp, (size_t)n * 8, cudaMemcpyDeviceToHost, g_eos.st));
+}
+
 void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
 {
   g_fa.valid = false;
-  if (!fa_enabled() || !g_fa.can || !f.x || !f.stc || n > f.ncap || n > f.ntcap || (size_t)n > g_eos.cap || g_eos.hmu.size() != (size_t)n || f.fastdp < 0 || (f.fastdp > 0 && !f.st3)) return;
+  const bool both = both_ok(g_fa.prec);
+  if (!fa_enabled() || !g_fa.can || !f.x || !f.stc || n > f.ncap || n > f.ntcap || (size_t)n > g_eos.cap || g_eos.hmu.size() != (size_t)n) return;
+  if (!both && (f.fastdp < 0 || ((f.fastdp > 0 || g_fa.prec) && !f.st3))) return;
   int tb = 1;
   while ((1LL << tb) <= (long long)n) tb++;
   // (a quarter more than the step before needed; the bits of a place in a list are what this takes)
   int res = g_fa.nnmax + g_fa.nnmax / 4 > FLRES ? g_fa.nnmax + g_fa.nnmax / 4 : FLRES, lb = 1;
   while ((1 << lb) <= res) lb++;
-  if (tb + lb > 31) return;
+  if (!both && tb + lb > 31) return;
   if (f.ccap < f.ecap)      // (ahead_grow and the allocation of the forces keep it so: an entry may have its coefficients at its own number)
   {
     static bool said = false;
@@ -4925,36 +6544,57 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
   CK(cudaStreamWaitEvent(st, g_fa.eve, 0));
   for (int c = 0; c < nch; c++) CK(cudaStreamWaitEvent(st, d.evS[c], 0));
   if (f.acc2) std::swap(f.acc, f.acc2);      // (the sums of the step before may be wanted still, see Direct)
-  CK(cudaMemsetAsync(f.acc, 0, 6 * (size_t)n * sizeof(double), st));
   CK(cudaMemsetAsync(f.nlarge, 0, NFLARGE * sizeof(int), st));
-  CK(cudaMemsetAsync(g_eos.dlist, 0, EOSHEAD * sizeof(int), st));
-  k_eos<<<nblocks(n, 256), 256, 0, st>>>(n, d.out, f.u, g_eos.dmu, g_eos.p, f.por2, g_eos.dtemp, g_eos.dlist, 1);
-  CK(cudaEventRecord(g_eos.ev, st));
-  CK(cudaStreamWaitEvent(g_eos.st, g_eos.ev, 0));
-  if (!g_dir.on)      // (with Direct the forces queue them, see there)
+  if (both) acc_zero(f, n, st);      // (k_rpack makes the pressures, and k_rsum writes every sum)
+  else
   {
-    CK(cudaMemcpyAsync(g_eos.hback, f.por2, (size_t)n * 8, cudaMemcpyDeviceToHost, g_eos.st));
-    CK(cudaMemcpyAsync(g_eos.hback + n, g_eos.dtemp, (size_t)n * 8, cudaMemcpyDeviceToHost, g_eos.st));
+    acc_other(f);
+    CK(cudaMemsetAsync(f.acc, 0, 6 * (size_t)n * sizeof(double), st));
+    CK(cudaMemsetAsync(g_eos.dlist, 0, EOSHEAD * sizeof(int), st));
+    k_eos<<<nblocks(n, 256), 256, 0, st>>>(n, d.out, f.u, g_eos.dmu, g_eos.drmu, g_eos.p, f.por2, g_eos.dtemp, g_eos.dlist, 1, g_fa.prec);
+    CK(cudaEventRecord(g_eos.ev, st));
+    CK(cudaStreamWaitEvent(g_eos.st, g_eos.ev, 0));
+    eos_copies(n);
   }
-  k_fcontig<<<nblocks(n, 256), 256, 0, st>>>(n, 1, f.tp, f.tiw);
-  CK(cudaMemsetAsync(f.inv, 0xff, (size_t)n * sizeof(int), st));
-  k_finv<<<nblocks(n, 256), 256, 0, st>>>(n, 0, d.out, f.inv);
+  if (!both) plain_lists(d, ch, st);
+  if (!both) k_fcontig<<<nblocks(n, 256), 256, 0, st>>>(n, 1, f.tp, f.tiw);
+  if (g_fa.prec && !both) k_fpack_sp<<<nblocks(n, 256), 256, 0, st>>>(n, f.pos, f.vel, f.pf, f.pf + 2 * f.ncap);
+  if (!both)
+  {
+    CK(cudaMemsetAsync(f.inv, 0xff, (size_t)n * sizeof(int), st));
+    k_finv<<<nblocks(n, 256), 256, 0, st>>>(n, 0, d.out, f.inv);
+  }
   FView &V = g_fa.V;
   memset(&V, 0, sizeof V);
   V.n = n; V.nts = n; V.t0 = 0;
   V.pos = f.pos; V.vel = f.vel; V.por2 = f.por2; V.tpar = f.tpar;
-  V.inv = f.inv; V.sout = d.out; V.sch = ch;
+  V.inv = f.inv; V.sout = d.out; V.sch = ch; V.lcap = g_lcap; V.ucap = g_ucap;
   V.list = d.list; V.act = f.act; V.tp = f.tp; V.tiw = f.tiw; V.eoff = f.eoff;
-  V.dw = f.dw; V.dg = f.dg; V.dwf = f.dwf; V.dgf = f.dgf;
+  V.dw = f.dw; V.dg = f.dg; 
+  V.prec = g_fa.prec; V.cub = f.cub; V.pf = f.pf; V.vf = f.pf + 2 * f.ncap; V.cs = (float2 *)f.c; V.ct = (float2 *)f.c + f.ccap;
   V.P = g_fa.P; V.P.ctab = d.ctab; V.P.c4 = 4.0 * d.ctab;
   V.c = f.c; V.key = f.ka; V.et = f.et; V.val = f.va; V.skey = f.kb; V.sval = f.vb;
   V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge; V.longq = f.longq;
   V.q0 = 0; V.q1 = n; V.contig = 1; V.p0 = 1;
   V.vpack = 1; V.kshift = lb;
   V.ahead = 1; V.res = res; V.ecap = (long long)f.ecap; V.ccap = (long long)f.ccap; V.nw = (n + 1 + 31) / 32;
-  V.cil = f.fastdp > 0 ? 1 : 0;
+  V.cil = f.fastdp > 0 || g_fa.prec ? 1 : 0;
   V.wbase = f.wbase;
-  g_fa.keys = f.fastdp > 0;
+  g_fa.nsort = 0;
+  if (both)
+  {
+    both_view(V, f, st);
+    g_eos.hlist[0] = g_eos.hlist[1] = 0;      // (nothing is left to the CPU)
+    both_queue(V, g_forf.vx == 0, st, true);
+    eos_copies(n);
+    g_fa.keys = false;
+    g_fa.n = n;
+    g_fa.ch = ch;
+    g_fa.valid = true;
+    g_fa.n_queued++;
+    return;
+  }
+  g_fa.keys = f.fastdp > 0 || g_fa.prec;
   if (V.cil) CK(cudaMemsetAsync(f.wsz, 0, ((size_t)V.nw + 1) * sizeof(int), st));
   k_fcount<<<nblocks(n + 1, 256), 256, 0, st>>>(V, f.cnt, f.nlarge + 1, V.cil ? f.wsz : (int *)0);
   size_t bytes = f.tmpbytes;
@@ -4988,9 +6628,11 @@ void ahead_queue(Dev &d, FDev &f, int n, int nch, int ch)
   }
   // the places with a long list beside the others, and everything after the pair terms behind both
   CK(cudaStreamWaitEvent(g_fa.st, g_fa.ev, 0));
-  k_fpair_long<<<FLBLK, 32, 0, g_fa.st>>>(V);
+  if (V.prec) k_fpair_long_sp<<<FLBLK, 32, 0, g_fa.st>>>(V);
+  else k_fpair_long<<<FLBLK, 32, 0, g_fa.st>>>(V);
   CK(cudaEventRecord(g_fa.evl, g_fa.st));
-  k_fpair<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
+  if (V.prec) k_fpair_sp<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
+  else k_fpair<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
   CK(cudaStreamWaitEvent(st, g_fa.evl, 0));
   CK(cudaGetLastError());
   g_fa.n = n;
@@ -5007,8 +6649,10 @@ bool ahead_usable(const FPar &P, bool ok, int n, const std::vector<SphOut> &psre
   if (!g_fa.valid) return false;
   const FDev &f = g_fdev[0];
   if (!ok || g_fa.n != n || g_bs.ch != g_fa.ch || memcmp(&P, &g_fa.P, sizeof(FPar)) != 0 || !eos_mu_same(n)) return false;
-  if (g_fa.nnmax > g_fa.V.res) return false;
+  if (g_fa.V.both && !psrec.empty()) return false;      // (the first loop has read the lists of the particles that the CPU solved)
+  if (!g_fa.V.both && g_fa.nnmax > g_fa.V.res) return false;
   CK(cudaSetDevice(g_dev[0].id));
+  if (g_fa.V.both) return true;
   CK(cudaEventSynchronize(g_fa.ev));
   g_fa.nnmax = std::max(g_fa.nnmax, f.hE[1]);
   if (f.hE[1] >= g_fa.V.res) return false;
@@ -5062,6 +6706,11 @@ void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pi
   V = g_fa.V;
   V.nent = f.hE[0];
   g_fa.n_used++;
+  if (V.both)
+  {
+    g_fa.later = false;
+    return;
+  }
   const int np = (int)psrec.size();
   if (np != nflag) throw SphError(3, "the particles solved by the CPU are not the ones the forces were told of");
   int m = g_eos.hlist[0];
@@ -5093,7 +6742,7 @@ void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pi
     }
     h2d_staged(f.prec, o_prec, (size_t)np * sizeof(SphOut), sf, "f.prec");
     h2d_staged(f.pidx, o_pidx, (size_t)np * sizeof(int), sf, "f.pidx");
-    if (nlist > 0) h2d_staged(d.list + (size_t)V.nts * CAP, o_plist, nlist * sizeof(int), sf, "the lists of the particles solved by the CPU");
+    if (nlist > 0) h2d_staged(d.list + (size_t)V.nts * g_lcap, o_plist, nlist * sizeof(int), sf, "the lists of the particles solved by the CPU");
     // (where the keys are made apart: their kernel looks at all the records, and the sort queued in advance, which is not used now, would write out of its arrays if the keys changed while it reads them)
     if (g_fa.keys) CK(cudaStreamWaitEvent(sf, g_fa.nsort > 0 ? f.evsort : f.evk, 0));
     k_patch<<<nblocks(np, 128), 128, 0, sf>>>(np, f.pidx, f.prec, d.out);
@@ -5109,7 +6758,8 @@ void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pi
   {
     FView W = V;
     W.wkeys = 0;
-    k_fpair_some<<<m, 32, 0, sf>>>(W, m, g_eos.dlist + EOSHEAD, g_eos.dval);
+    if (W.prec) k_fpair_some_sp<<<m, 32, 0, sf>>>(W, m, g_eos.dlist + EOSHEAD, g_eos.dval);
+    else k_fpair_some<<<m, 32, 0, sf>>>(W, m, g_eos.dlist + EOSHEAD, g_eos.dval);
     CK(cudaEventRecord(g_fa.evq, sf));
     CK(cudaGetLastError());
   }
@@ -5129,7 +6779,7 @@ void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pi
 
 // The gravity that is started from the forces (EosState::late) needs the particles of this step: tsrc_n is their number while the device holds the positions, the masses and the final smoothing
 // lengths of all of them (f.pos, and d.out through f.inv), tsrc_ev what has to be waited for (0: nothing): the records of the particles that the CPU solved are put right by kernels of this call, on a
-// stream that may still have work of its own (tsrc_eva; with the forces in advance g_fa.evp).  SPHGPU_NOTREESRC=1 turns it off (the same bits).
+// stream that may still have work of its own (tsrc_eva; with the forces in advance g_fa.evp, or g_eos.ev).  SPHGPU_NOTREESRC=1 turns it off (the same bits).
 int tsrc_n = 0;
 cudaEvent_t tsrc_ev = 0, tsrc_eva = 0;
 bool tsrc_enabled()
@@ -5142,6 +6792,13 @@ bool tsrc_enabled()
 void ahead_join(cudaStream_t st)
 {
   if (g_fa.later) CK(cudaStreamWaitEvent(st, g_fa.evq, 0));
+}
+
+// SPHGPU_NOOWNEARLY=1: the first loop of the forces is not made with the smoothing lengths (the same bits)
+bool own_early()
+{
+  static const bool e = getenv("SPHGPU_NOOWNEARLY") == NULL;
+  return e;
 }
 
 // Stage B: the corrector of this step, the predictor of the next one with the sum of the check, the tree of boxes and the kernel of the smoothing lengths of the next step, and the copies
@@ -5189,6 +6846,9 @@ void int_launch(double dt, double dthnew, const double *dtp)
   CK(cudaEventRecord(g_it.evB, st));
   const int vmode = verlet_prep(1, n, nlow, nown, A.skin);
   g_it.vmode = vmode;
+  // (the first loop of the forces, with the smoothing lengths: the velocities of the next step are those that the predictor has just made)
+  g_forf = ForF{A.skiplist != 0, 0, 0, 0, 0, 0};
+  if (g_fa.can && own_early()) { g_forf.vx = f.vx; g_forf.vy = f.vy; g_forf.vz = f.vz; g_forf.cub = f.cub; g_forf.nav3 = g_fa.P.nav3; }
   launch_all(1, n, nlow, nup, ph, vmode, A.skin, nown, ch, 0);
   const bool fastdrain = fast_drain_enabled() && A.skiplist != 0 && nown > 0;
   if (fastdrain) queue_results(d, nown, nlow, nch);
@@ -5481,6 +7141,7 @@ extern "C"
       if (!g_ready) throw SphError(3, "gpu_sph_tables_ called before gpu_sph_setup_");
       if (*ntab >= TABMAX) throw SphError(3, "the tables of the kernel have more entries than tab_place can count");
       const int nt = *ntab + 1;
+      g_form[0] = form_same(gtab, nt, 0) && form_same(dgdhtab, nt, 1) && form_same(wtab, nt, 2) && form_same(dwdhtab, nt, 3) && form_same(dphidhtab, nt, 4) ? 1 : 0;
       std::vector<D4> gd(nt), wd(nt);
       std::vector<double2> pd(nt);
       for (int k = 0; k < nt; k++)
@@ -5499,6 +7160,19 @@ extern "C"
         copy_in(d.gd, gd.data(), nt * sizeof(D4));
         copy_in(d.wd, wd.data(), nt * sizeof(D4));
         copy_in(d.pd, pd.data(), nt * sizeof(double2));
+        std::vector<float4> cg(2 * NCUB), cw(3 * NCUB);
+        for (int q = 0; q < NCUB; q++)
+        {
+          cg[2 * q] = table_cubic(gtab, nt, q);
+          cg[2 * q + 1] = table_cubic(dgdhtab, nt, q);
+          cw[3 * q] = table_cubic(wtab, nt, q);
+          cw[3 * q + 1] = table_cubic(dwdhtab, nt, q);
+          cw[3 * q + 2] = table_cubic(dphidhtab, nt, q);
+        }
+        dfree(d.cubg); dfree(d.cubw);
+        dmalloc(d.cubg, cg.size()); dmalloc(d.cubw, cw.size());
+        copy_in(d.cubg, cg.data(), cg.size() * sizeof(float4));
+        copy_in(d.cubw, cw.data(), cw.size() * sizeof(float4));
         d.ctab = *ctab;
         d.ntab = *ntab;
       }
@@ -5515,7 +7189,8 @@ extern "C"
   // GPU as rho_and_h does it on the CPU: hp (the guess on entry), rho, omega, 0mega, psi, wn, zeta, nn and first are set for every
   // particle that the GPU did (not wn of a point particle), the lists are written to list(1:ltot).  sflag(i-nlow+1) is 1 for a
   // particle that the GPU did not do, which is left as it was.  ierr: 0 ok, 2 the lists do not fit in list(1:listcap), 3 error of
-  // CUDA, 4 no memory.  With ierr 2 the arrays hp... may have been changed (the caller keeps the guesses of h).
+  // CUDA, 4 no memory, 5 the lists did not fit on the device and there is more room for them now: the call is to be made again (see
+  // more_room).  With ierr 2 and 5 the arrays hp... may have been changed (the caller keeps the guesses of h).
   // skin > 0 (one device for the rank): Verlet lists, the candidates of the first search kept from the call that built them with a margin of skin of the radius
   // and used while they are complete (the same lists and sums, the same bits); skin <= 0: every call searches from the root.
   // work: a function (or NULL) that is called on the calling thread once the kernels are queued and before their results are collected.
@@ -5587,7 +7262,11 @@ extern "C"
       double t1 = 0;
       if (plev) { for (int k = 0; k < ndev; k++) { CK(cudaSetDevice(g_dev[k].id)); CK(cudaStreamSynchronize(g_dev[k].st)); } t1 = now_ms(); }
       std::vector<cudaEvent_t> ev;
-      if (!adopt) launch_all(ndev, n, nlow, nup, ph, vmode, skin, nown, ch, plev >= 2 ? &ev : 0);
+      if (!adopt)
+      {
+        g_forf = ForF{*skiplist_ != 0, 0, 0, 0, 0, 0};
+        launch_all(ndev, n, nlow, nup, ph, vmode, skin, nown, ch, plev >= 2 ? &ev : 0);
+      }
       Host H;
       H.hp = hp; H.rho = rho; H.omega = omega; H.om0 = om0; H.psi = psi; H.wn = wn; H.zeta = zeta; H.u = u;
       H.nn = nn; H.first = first; H.sflag = sflag; H.list = list; H.listcap = listcap; H.skiplist = (*skiplist_ != 0);
@@ -5624,6 +7303,7 @@ extern "C"
       if (g_order.step < 0) g_order.n = 0;
       else if (*ierr == 0) (g_order.last ? g_order.held : g_order.made)++;
       if (!adopt || *ierr != 0) ahead_drop();
+      if (*ierr == 5) more_room();
       if (*ierr == 0 && (nfl == 0 || keepres))
       {
         g_bs.valid = true; g_bs.n = n; g_bs.nlow = nlow; g_bs.nown = nown; g_bs.ch = ch;
@@ -5689,18 +7369,22 @@ extern "C"
       if (!g_ready) throw SphError(3, "gpu_sph_ftables_ called before gpu_sph_setup_");
       if (g_fdev.size() != g_dev.size()) g_fdev.resize(g_dev.size());
       const size_t nt = (size_t)*ntab + 1;
+      g_form[1] = form_same(dwtab, nt, 5) && form_same(dgtab, nt, 6) ? 1 : 0;
       for (size_t k = 0; k < g_dev.size(); k++)
       {
         FDev &f = g_fdev[k];
         CK(cudaSetDevice(g_dev[k].id));
         dfree(f.dw); dfree(f.dg);
-        dfree(f.dwf); dfree(f.dgf);
-        dmalloc(f.dw, nt); dmalloc(f.dg, nt); dmalloc(f.dwf, nt); dmalloc(f.dgf, nt);
+        dfree(f.cub);
+        dmalloc(f.dw, nt); dmalloc(f.dg, nt); dmalloc(f.cub, 2 * NCUB);
         {
-          std::vector<float> a(nt), b(nt);
-          for (size_t q = 0; q < nt; q++) { a[q] = (float)dwtab[q]; b[q] = (float)dgtab[q]; }
-          copy_in(f.dwf, a.data(), nt * sizeof(float));
-          copy_in(f.dgf, b.data(), nt * sizeof(float));
+          std::vector<float4> a(2 * NCUB);
+          for (int q = 0; q < NCUB; q++)
+          {
+            a[2 * q] = table_cubic(dwtab, nt, q);
+            a[2 * q + 1] = table_cubic(dgtab, nt, q);
+          }
+          copy_in(f.cub, a.data(), a.size() * sizeof(float4));
         }
         {
           std::vector<double2> a(nt), b(nt);
@@ -5747,7 +7431,7 @@ extern "C"
     g_it.early_queued = false;
     if (g_dir.got) direct_quiet();
     g_dir.now = false;
-    const int n = *n_, nt = *nt_, nloop = *nloop_, contig = *contig_, blocks = *blocks_, prec = *prec_;
+    const int n = *n_, nt = *nt_, nloop = *nloop_, contig = *contig_, blocks = *blocks_, prec = *prec_ > 0 ? 1 : 0;
     try
     {
       if (!g_ready) throw SphError(3, "gpu_sph_forces_ called before gpu_sph_setup_");
@@ -5775,19 +7459,19 @@ extern "C"
         for (int k = 0; k < ndev && fits; k++)
         {
           Dev &d = g_dev[k];
-          const size_t pb = (size_t)slice_of(nt, ndev, k) * CAP;
+          const size_t pb = (size_t)slice_of(nt, ndev, k) * g_lcap;
           for (size_t a = 0; a < g_bs.frec[k].size(); a++)
           {
             const int o = g_bs.frec[k][a];
             const int i = d.hout[o].idx;
             SphOut r = d.hout[o];
             r.hp = hp[i]; r.rho = rho[i]; r.omega = om[i]; r.om0 = om0[i]; r.psi = psi[i]; r.wn = PATCHED; r.nn = nn[i]; r.flag = 0;
-            r.first = (int)(pb + plist[k].size() - (size_t)(o / g_bs.ch) * g_bs.ch * CAP);
-            for (int e = 0; e < nn[i]; e++) plist[k].push_back(list[(size_t)first[i] + e]);
+            r.first = (int)(pb + plist[k].size() - (size_t)(o / g_bs.ch) * g_bs.ch * g_lcap);
+            for (int e = 0; e < nn[i]; e++) plist[k].push_back(g_dev[k].lplace ? -list[(size_t)first[i] + e] : list[(size_t)first[i] + e]);
             psrec[k].push_back(r);
             pidx[k].push_back(o);
           }
-          if (pb + plist[k].size() > ((size_t)d.nowncap + d.chcap) * CAP || pb + plist[k].size() > 2000000000ULL) fits = false;
+          if (pb + plist[k].size() > ((size_t)d.nowncap + d.chcap) * g_lcap || pb + plist[k].size() > 2000000000ULL) fits = false;
         }
         if (!fits)
         {
@@ -5803,7 +7487,7 @@ extern "C"
       P.nav3 = (*nav == 3); P.nintvar2 = (*nintvar == 2); P.relaxnoheat = *relaxnoheat; P.udotother = *udotother; P.ngr = (*ngr != 0);
       P.blocks = blocks; P.sk = g_steep[0]; P.sc = g_steep[1]; P.sf = g_steep[2];
       // the pressure terms and the pair kernel may have been queued already, behind the smoothing lengths (FAhead): they are used if they are what this call would make
-      const bool ahead = ahead_usable(P, useb && g_eos.on && ndev == 1 && !prec && p0 == 1 && nt == n && g_fe.valid && g_fe.n == n, n, psrec[0]);
+      const bool ahead = ahead_usable(P, useb && g_eos.on && ndev == 1 && prec == g_fa.V.prec && p0 == 1 && nt == n && g_fe.valid && g_fe.n == n, n, psrec[0]);
       if (!ahead) ahead_drop();
       // the longest list reached (the part of list() to send), and the work of each device: whole chunks of pb_chunk places (or, with the
       // data of the smoothing-length kernel, its slice of the particles)
@@ -5933,7 +7617,8 @@ extern "C"
           double **dd[] = {&f.x, &f.y, &f.z, &f.vx, &f.vy, &f.vz, &f.am, &f.u, &f.hp, &f.rho, &f.por2, &f.om, &f.om0, &f.psi};
           for (size_t q = 0; q < sizeof dd / sizeof dd[0]; q++) dmalloc(*dd[q], ncap);
           dmalloc(f.acc, 6 * ncap);
-          dmalloc(f.pos, ncap); dmalloc(f.vel, ncap);
+          f.gz[0] = f.gz[1] = 0;
+          dmalloc(f.pos, ncap); dmalloc(f.vel, ncap); dmalloc(f.pf, 4 * ncap);
           dmalloc(f.nn, ncap); dmalloc(f.first, ncap); dmalloc(f.act, ncap);
           dmalloc(f.tp, ntcap); dmalloc(f.tiw, ntcap); dmalloc(f.eoff, ntcap + 2); dmalloc(f.cnt, ntcap + 2); dmalloc(f.out, ntcap);
           dmalloc(f.tpar, ntcap);
@@ -5973,6 +7658,7 @@ extern "C"
         cudaStream_t st = d.st;
         if (mk) mark("f start", st);
         CK(cudaMemsetAsync(f.acc, 0, 6 * (size_t)n * sizeof(double), st));
+        acc_other(f);
         CK(cudaMemsetAsync(f.nlarge, 0, NFLARGE * sizeof(int), st));
         if (cmp) CK(cudaMemsetAsync(f.tmask, 0, (size_t)n * sizeof(int), st));
         if (useb && !psrec[k].empty())
@@ -5988,7 +7674,7 @@ extern "C"
           }
           H2S(f.prec, o_prec[k], np * sizeof(SphOut));
           H2S(f.pidx, o_pidx[k], np * sizeof(int));
-          if (!plist[k].empty()) h2d_staged(d.list + (size_t)slice_of(nt, ndev, k) * CAP, o_plist[k], plist[k].size() * sizeof(int), st, "the lists of the particles solved by the CPU");
+          if (!plist[k].empty()) h2d_staged(d.list + (size_t)slice_of(nt, ndev, k) * g_lcap, o_plist[k], plist[k].size() * sizeof(int), st, "the lists of the particles solved by the CPU");
           k_patch<<<nblocks((int)np, 128), 128, 0, st>>>((int)np, f.pidx, f.prec, d.out);
         }
         if (!fe)
@@ -5999,7 +7685,7 @@ extern "C"
         if (eos)
         {
           CK(cudaMemsetAsync(g_eos.dlist, 0, EOSHEAD * sizeof(int), st));
-          k_eos<<<nblocks(nt, 256), 256, 0, st>>>(nt, d.out, f.u, g_eos.dmu, g_eos.p, f.por2, g_eos.dtemp, g_eos.dlist, 0);
+          k_eos<<<nblocks(nt, 256), 256, 0, st>>>(nt, d.out, f.u, g_eos.dmu, g_eos.drmu, g_eos.p, f.por2, g_eos.dtemp, g_eos.dlist, 0, prec);
           CK(cudaMemcpyAsync(g_eos.hlist, g_eos.dlist, (size_t)(EOSHEAD + EOSLIST) * sizeof(int), cudaMemcpyDeviceToHost, st));
           CK(cudaEventRecord(g_eos.ev, st));
           CK(cudaStreamWaitEvent(g_eos.st, g_eos.ev, 0));
@@ -6033,10 +7719,11 @@ extern "C"
         V.n = n; V.nts = nts[k]; V.t0 = t0[k];
         V.pos = f.pos; V.vel = f.vel; V.por2 = f.por2; V.tpar = f.tpar;
         V.list = useb ? d.list : f.list; V.act = f.act; V.tp = f.tp; V.tiw = f.tiw; V.eoff = f.eoff;
-        V.dw = f.dw; V.dg = f.dg; V.dwf = f.dwf; V.dgf = f.dgf;
+        V.dw = f.dw; V.dg = f.dg; 
+        V.prec = prec; V.cub = f.cub; V.pf = f.pf; V.vf = f.pf + 2 * f.ncap; V.cs = (float2 *)f.c; V.ct = (float2 *)f.c + f.ccap;
         V.P = P; V.P.ctab = d.ctab; V.P.c4 = 4.0 * d.ctab;
         V.c = f.c; V.key = f.ka; V.et = f.et; V.val = f.va; V.skey = f.kb; V.sval = f.vb;
-        V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge; V.longq = prec ? 0 : f.longq;
+        V.acc = f.acc; V.out = f.out; V.nlarge = f.nlarge; V.longq = f.longq;
         V.q0 = 0; V.q1 = n; V.contig = contig ? 1 : 0; V.p0 = p0;
         if (!useb)
         {
@@ -6047,11 +7734,11 @@ extern "C"
           const int sl = slice_of(nt, ndev, k);
 #ifdef SPH_FTPAR_SCATTER
           CK(cudaMemsetAsync(f.tpar, 0, (size_t)nt * sizeof(TPar), st));
-          k_ftpar_r<<<nblocks(sl, 256), 256, 0, st>>>(sl, g_bs.nlow, g_bs.ch, d.out, f.tpar);
+          k_ftpar_r<<<nblocks(sl, 256), 256, 0, st>>>(sl, g_bs.nlow, g_bs.ch, g_lcap, d.out, f.tpar);
 #else
           CK(cudaMemsetAsync(f.inv, 0xff, (size_t)nt * sizeof(int), st));
           k_finv<<<nblocks(sl, 256), 256, 0, st>>>(sl, g_bs.nlow, d.out, f.inv);
-          V.inv = f.inv; V.sout = d.out; V.sch = g_bs.ch;
+          V.inv = f.inv; V.sout = d.out; V.sch = g_bs.ch; V.lcap = g_lcap; V.ucap = g_ucap;
 #endif
         }
         if (mk) mark("f places", st);
@@ -6061,6 +7748,13 @@ extern "C"
           if (!tsrc_eva) CK(cudaEventCreateWithFlags(&tsrc_eva, cudaEventDisableTiming));
           CK(cudaEventRecord(tsrc_eva, st));
         }
+        if (useb && ndev == 1 && contig && !blocks && p0 == 1 && nt == n && both_ok(prec))
+        {
+          both_view(V, f, st);
+          if (!psrec[k].empty()) k_rpatch<<<nblocks((int)psrec[k].size(), 128), 128, 0, st>>>(V, (int)psrec[k].size(), f.pidx);
+          continue;
+        }
+        if (useb && ndev == 1) plain_lists(d, g_bs.ch, st);
         if (f.fastdp < 0)
         {
           // does the device make double precision at a good fraction of single (see the use of k_fkeys)?
@@ -6072,7 +7766,7 @@ extern "C"
         }
         // What only the devices with fast double precision use (the layout by warps with one device, the sort beside the pair kernel) is not prepared for the others, or with
         // several devices: the host that launches the work of a device after another loses the time of every launch.
-        const bool lay = f.fastdp > 0 && ndev == 1;
+        const bool light = f.fastdp > 0 || prec, lay = light && ndev == 1;
         const int nw = (nts[k] + 1 + 31) / 32;
         if (lay) CK(cudaMemsetAsync(f.wsz, 0, ((size_t)nw + 1) * sizeof(int), st));
         k_fcount<<<nblocks(nts[k] + 1, 256), 256, 0, st>>>(V, f.cnt, f.nlarge + 1, lay ? f.wsz : (int *)0);
@@ -6087,7 +7781,7 @@ extern "C"
           CK(cub::DeviceScan::ExclusiveSum(f.tmp, bytes2, f.wsz, f.wbase, nw + 1, st));
           CK(cudaMemcpyAsync(f.hE + 3, f.wbase + nw, sizeof(int), cudaMemcpyDeviceToHost, st));
         }
-        if (f.fastdp > 0 && !cmp)
+        if (light && !cmp)
         {
           k_fnogas<<<nblocks(n, 256), 256, 0, st>>>(n, f.vel, f.nlarge + 2);
           CK(cudaMemcpyAsync(f.hE + 2, f.nlarge + 2, sizeof(int), cudaMemcpyDeviceToHost, st));
@@ -6105,6 +7799,12 @@ extern "C"
       // the rest of the results straight to the arrays of the CPU too, if everything goes as it should: the copies that only the other way needs are left out, and made below when it does not
       g_dir.now = g_dir.on && g_dir.ask && eos && g_eos.late && useb && ndev == 1 && contig && !blocks && p0 == 1 && used[0] && nts[0] == nt && nt == n && g_fdev[0].acc2 && g_it.arm.armed &&
                   g_it.arm.n == n && g_it.arm.ngrav == 1 && g_it.gevery == 1;
+      auto results_streams = [&](FDev &f) {
+        if (f.evp) return;
+        CK(cudaStreamCreateWithFlags(&f.stc, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&f.evp, cudaEventDisableTiming));
+        for (int q = 0; q < FSLICES; q++) CK(cudaEventCreateWithFlags(&f.evs[q], cudaEventDisableTiming));
+      };
       auto plain_copies = [&]() {
         FDev &f = g_fdev[0];
         CK(cudaSetDevice(g_dev[0].id));
@@ -6123,6 +7823,24 @@ extern "C"
         cudaStream_t st = d.st;
         const bool mk = (k == 0);
         FView &V = views[k];
+        if (V.both)
+        {
+          ent[k] = 1;
+          if (!ahead) both_queue(V, true, st, false);
+          if (mk) mark("f pairs", st);
+          results_streams(f);
+          CK(cudaEventRecord(f.evp, st));
+          for (int q = 0; q < FSLICES; q++) CK(cudaEventRecord(f.evs[q], st));
+          CK(cudaStreamWaitEvent(f.stc, f.evp, 0));
+          if (!g_dir.now)
+          {
+            CK(cudaMemcpyAsync(f.hout, f.out, (size_t)nts[k] * sizeof(FOut), cudaMemcpyDeviceToHost, f.stc));
+            CK(cudaMemcpyAsync(f.hacc, f.acc, 6 * (size_t)n * sizeof(double), cudaMemcpyDeviceToHost, f.stc));
+          }
+          CK(cudaMemcpyAsync(f.hnlarge, f.nlarge, sizeof(int), cudaMemcpyDeviceToHost, f.stc));
+          if (mk) mark("f d2h", f.stc);
+          continue;
+        }
         if (!ahead)
         {
           CK(cudaStreamSynchronize(st));
@@ -6142,7 +7860,7 @@ extern "C"
           while ((1LL << tb2) <= (long long)nt) tb2++;
           V.vpack = (kb2 + tb2 <= 31) ? 1 : 0;
           V.kshift = kb2;
-          V.cil = (f.fastdp > 0 && ndev == 1 && V.vpack && ent[k] < 1000000000LL && f.hE[3] >= 0 && (size_t)f.hE[3] <= f.ccap) ? 1 : 0;
+          V.cil = ((f.fastdp > 0 || prec) && ndev == 1 && V.vpack && ent[k] < 1000000000LL && f.hE[3] >= 0 && (size_t)f.hE[3] <= f.ccap) ? 1 : 0;
           V.wbase = f.wbase;
         }
         // On a device that makes double precision at least an eighth as fast as single (the Tesla and the A100, H100 and the like; not the GeForce and the Ada and Blackwell
@@ -6153,7 +7871,7 @@ extern "C"
         // csij and csijgc.  The same keys are sorted, so everything after the sort is the same.
         bool ovl = ahead && g_fa.keys;
         if (!ahead) V.wkeys = 1;
-        if (!ahead && f.fastdp && f.hE[2] == 0 && !blocks && !cmp && !prec && ent[k] > 0)
+        if (!ahead && (f.fastdp || prec) && f.hE[2] == 0 && !blocks && !cmp && ent[k] > 0)
         {
           ovl = true;
           V.wkeys = 0;
@@ -6171,7 +7889,12 @@ extern "C"
           CK(cudaEventRecord(f.evsort, f.st3));
         }
         if (ahead) { }      // (it is on its way)
-        else if (prec) k_fpair_mix<<<nblocks(nts[k], FTHR), FTHR, 0, st>>>(V);
+        else if (prec)
+        {
+          k_fpack_sp<<<nblocks(n, 256), 256, 0, st>>>(n, f.pos, f.vel, f.pf, f.pf + 2 * f.ncap);
+          if (V.longq) k_fpair_long_sp<<<FLBLK, 32, 0, st>>>(V);
+          k_fpair_sp<<<nblocks(nts[k], FTHR), FTHR, 0, st>>>(V);
+        }
         else
         {
           if (V.longq) k_fpair_long<<<FLBLK, 32, 0, st>>>(V);
@@ -6182,12 +7905,7 @@ extern "C"
         if (!cmp)
         {
           // The results of the targets and the count of the large terms are final now: they go back on their stream while the sort and the scatter run.
-          if (!f.evp)
-          {
-            CK(cudaStreamCreateWithFlags(&f.stc, cudaStreamNonBlocking));
-            CK(cudaEventCreateWithFlags(&f.evp, cudaEventDisableTiming));
-            for (int q = 0; q < FSLICES; q++) CK(cudaEventCreateWithFlags(&f.evs[q], cudaEventDisableTiming));
-          }
+          results_streams(f);
           CK(cudaEventRecord(f.evp, st));
           CK(cudaStreamWaitEvent(f.stc, f.evp, 0));
           if (ahead) ahead_join(f.stc);
@@ -6228,7 +7946,8 @@ extern "C"
             for (int sl = 0; sl < FSLICES; sl++)
             {
               V.q0 = (int)(((long long)n * sl) / FSLICES); V.q1 = (int)(((long long)n * (sl + 1)) / FSLICES);
-              if (V.q1 > V.q0) k_fscat<<<nblocks(V.q1 - V.q0, FTHR), FTHR, 0, st>>>(V);
+              if (V.q1 > V.q0 && prec) k_fscat_sp<<<nblocks(V.q1 - V.q0, FTHR), FTHR, 0, st>>>(V);
+              else if (V.q1 > V.q0) k_fscat<<<nblocks(V.q1 - V.q0, FTHR), FTHR, 0, st>>>(V);
               CK(cudaGetLastError());
               if (sl == FSLICES - 1 && mk) mark("f scatter", st);
               CK(cudaEventRecord(f.evs[sl], st));
@@ -6241,7 +7960,8 @@ extern "C"
           }
           else
           {
-            k_fscat<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
+            if (prec) k_fscat_sp<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
+            else k_fscat<<<nblocks(n, FTHR), FTHR, 0, st>>>(V);
             CK(cudaGetLastError());
             if (mk) mark("f scatter", st);
           }
@@ -6265,7 +7985,8 @@ extern "C"
         CK(cudaEventRecord(g_it.evF, g_dev[0].st));
       }
       // (the forces of the next step may be queued by the integration, with the parameters of these)
-      g_fa.can = eos && useb && ndev == 1 && !prec && contig && !blocks && p0 == 1 && nt == n && ent[0] > 0;
+      g_fa.prec = prec;
+      g_fa.can = eos && useb && ndev == 1 && contig && !blocks && p0 == 1 && nt == n && ent[0] > 0;
       g_fa.P = P;
       g_fa.valid = false;
       // the gravity, if it was left for now (EosState::late), and the start of the integration behind both
@@ -6275,7 +7996,7 @@ extern "C"
         if (useb && ndev == 1 && !cmp && contig && !blocks && p0 == 1 && nt == n)
         {
           tsrc_n = n;
-          tsrc_ev = !ahead ? tsrc_eva : g_fa.later ? g_fa.evp : 0;
+          tsrc_ev = !ahead ? tsrc_eva : g_fa.V.both ? g_eos.ev : g_fa.later ? g_fa.evp : 0;
         }
         gpu_tree_leave_(g_dir.now ? 1 : 0);
         (*g_eos.grav)();
@@ -6772,6 +8493,19 @@ extern "C"
 
   // the numbers of steepfac (balAV3.f), for the forces made from now on
   void gpu_sph_steep_(double *sk, double *sc, double *sf) { g_steep[0] = *sk; g_steep[1] = *sc; g_steep[2] = *sf; }
+
+  // ngpusphprec: 0 the sums in double precision, 1 the forces in single precision, 2 the smoothing lengths, the densities and the lists too
+  void gpu_sph_prec_(int *prec)
+  {
+    g_prec = *prec;
+    // (a test: the room for the lists, before there is any)
+    if (g_prec >= 2 && getenv("SPHGPU_MANYROOM") && (g_dev.empty() || !g_dev[0].list))
+    {
+      const int r = atoi(getenv("SPHGPU_MANYROOM"));
+      g_lcap = std::max(1, std::min(CAP, r));
+      g_ucap = std::max(1, std::min(SG_ULIST, r / 4));
+    }
+  }
 
   // on=1: the tree of the gravity is made of the cells of the curve (ngravdevtree=1), and their grid moves (k_bbox_final)
   void gpu_sph_tree_grid_(int *on) { g_move = *on != 0; }

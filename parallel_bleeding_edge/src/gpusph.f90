@@ -331,6 +331,7 @@
             call gpu_sph_setup(myrank/((nprocs+ppn-1)/ppn),ngpuperrank,ngravprocs,ierr)
             if(ierr.eq.0) call gpu_sph_tables(ntab,gtab,dgdhtab,wtab,dwdhtab,dphidhtab,ctab,ierr)
             if(ierr.eq.0) call gpu_sph_ftables(ntab,dwtab,dgtab,ierr)
+            call gpu_sph_prec(ngpusphprec)
             call gpu_sph_tree_grid(merge(1,0,gt_devorder()))
             if(ierr.eq.0) then
                gs_state=1
@@ -382,7 +383,7 @@
       logical done,checking
       integer nflag,ltot
       integer why,ierr,nown,listcap,i,io,skiplist
-      integer nthl,tid,tlo,thi,c,k
+      integer nthl,tid,tlo,thi,c,k,ntry
       integer, allocatable :: tcnt(:)
       real*8 skinarg
       type(c_funptr) :: workfn
@@ -433,10 +434,18 @@
       if(hnewton.gt.0.d0) hdarg=1.d-2
       call gpu_sph_hnewton(hnarg,hdarg)
       if(.not.gs_dirset) call gpusph_dset
-      call gpu_sph_rhoh(n,n_lower,n_upper,nmax,x,y,z,am,u,hp,divv,rho,bonet_omega,bonet_0mega,bonet_psi,bonet_wn,zeta,nn,first,&
-           gs_flag,list,listcap,ltot,dt,hfloor,nnopt,nselfgravity,skinarg,skiplist,workfn,ierr)
-      gi_pending=.false.
-      gw_fsend=.false.
+      do ntry=1,20
+         call gpu_sph_rhoh(n,n_lower,n_upper,nmax,x,y,z,am,u,hp,divv,rho,bonet_omega,bonet_0mega,bonet_psi,bonet_wn,zeta,nn,first,&
+              gs_flag,list,listcap,ltot,dt,hfloor,nnopt,nselfgravity,skinarg,skiplist,workfn,ierr)
+         gi_pending=.false.
+         gw_fsend=.false.
+         if(ierr.ne.5) exit
+!        ngpusphprec=2: the lists did not fit on the device, and now there is more room for them (more_room in sph_gpu.cu).  The call again, from the guesses of h and with the arrays of
+!        the CPU; the work of the CPUs has been done
+         call gi_shere
+         hp(n_lower:n_upper)=hp0(1:nown)
+         workfn=c_null_funptr
+      enddo
       if(ierr.ne.0) then
          call gi_shere
          if(ierr.eq.2) then
@@ -1010,7 +1019,7 @@
       real*8 sk,sc,sf
       logical allact
       type(c_funptr) :: workfn
-      real*8 eosc(8)
+      real*8 eosc(11)
       integer eoson
       character(len=32) what
       what='the pair sums (forces)'
@@ -1092,6 +1101,7 @@
       eosc(6)=boltz
       eosc(7)=arad
       eosc(8)=punit
+      call eos_quick_const(eosc(9))
       eoson=0
       if(gw_pres) eoson=1
       if(gw_gravl) eoson=2

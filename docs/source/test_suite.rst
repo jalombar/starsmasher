@@ -85,7 +85,12 @@ something changed.  These tell you whether the answer is right.
        with ``ngpusphcheck = 2`` the accelerations differ from the CPU's by less
        than 1e-4 and du/dt by less than 1e-3 of the largest at every step, and the
        energies are within 1e-4 of those in double precision; the CPU build says in
-       ``log0.sph`` that it has no GPU code and gives the same bits.
+       ``log0.sph`` that it has no GPU code and gives the same bits.  With ``ngpusphprec`` 1 and 2 the
+       particles after one step are compared with those of double precision: smoothing lengths and
+       densities to 2e-5, accelerations and du/dt to 1e-4 of the largest, for a polytrope with several settings (``hfloor``, ``nav``, ``nintvar``,
+       ``nnopt``), for particles with many candidates and for two stars 1e4 apart, whose coordinates have no digits left in single precision for the
+       distance of two neighbours, also with particles scattered around them.  A star with ``nnopt = 13``, where the divisor of the correction for the
+       smoothing length is nearly zero, keeps its energy as well as in double precision.
    * - ``sph_auto``
      - ``ngpusph = -1`` chooses from the configuration, writes the
        choice and the reason in ``log0.sph`` (the CPU build chooses 0, a GPU build
@@ -152,7 +157,9 @@ something changed.  These tell you whether the answer is right.
      - The particles with more than 128 candidates, which 32 threads of the GPU solve together: two snapshots with many of them (particles far from a star, whose
        spheres reach a good part of it, and three regions drawn together) run a few tens of steps with ``ngpusph`` 1, 3 and 7, with block steps, with two devices
        (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
-       particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.
+       particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.  In single precision (``ngpusphprec = 2``) the room for the lists grows when they do not
+       fit: the dumps are the same bytes with a small room at the start, and for a star with 140 neighbours for each particle also with one thread and
+       when a solve in the middle of the run finds no room (``SPHGPU_NOROOM``).
    * - ``gpu_direct``
      - With one device the results go straight to the arrays of the CPU: an unrelaxed polytrope gives the bytes of ``SPHGPU_NODIRECT = 1`` with 1 and 4 threads, with
        ``ngravorder = 4``, ``ngravrebuild``, ``nvpred`` 2 and 3 and ``hnewton``, with the forces in single precision, with particles left to the CPU, with the switches of the
@@ -171,7 +178,7 @@ something changed.  These tell you whether the answer is right.
        one that went on, with ``ngravrebuild`` 1 and 3.  Where the CPUs make the tree the bytes are those of ``ngravdevtree = 0``, and a line of the log says it.
    * - ``gpu_error``
      - An error of the GPU in the middle of a run (``SPHGPU_ERROR``, in the forces or in the smoothing lengths): the CPUs go on with the SPH, ``log0.sph`` says so, and the
-       steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU.
+       steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU, and in single precision, with ``ngravevery`` and with a room for the lists that had to grow.
    * - ``gravity_device``
      - The device makes the particles of the visit of the gravity tree from what it holds: an
        unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make
@@ -215,7 +222,7 @@ something changed.  These tell you whether the answer is right.
        within 2e-2 with the three kernels, with ``cn1`` 0.3 and 0.4 and with ``nvpred`` 1 and 3; without it the
        energy is lost with each kernel.  A star with no such particle keeps the bytes of a run without the option;
        the bytes are the same with 1 and 3 threads.  With a GPU build the forces of the device hold the energy too,
-       in double precision and with the pairs in single precision, in as many steps.  Values that cannot be used are refused.
+       in double and in single precision, in as many steps.  Values that cannot be used are refused.
    * - ``point_mass``
      - With the tree (``ngravtree = 1`` and 2) the potential and the acceleration of a black
        hole at three radii from the centre of a star are the exact sums over the particles of the

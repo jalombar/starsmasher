@@ -797,6 +797,42 @@ def clumped(x):
             x[k] = [b + 0.2 * (a - b) for a, b in zip(x[k], c)]
     return x
 
+def one_step(ctx, tag, exe, env={}, files={}, **kw):
+    """The snapshot after the first step of a run in whose folder the files (name: bytes) are: its bytes and its particles (read_dump with full).
+
+    There is a dump after every step, and the first one is read.  A run whose tf is before the middle of its first step ends without having made it: it is done again with the dt that it has written.
+    """
+    saved = {k: os.environ.get(k) for k in env}
+    for again in (False, True):
+        d = ctx.dir(tag)
+        for name, b in files.items():
+            open(os.path.join(d, name), 'wb').write(b)
+        os.environ.update(env)
+        try:
+            p, _ = run(exe, d, np=1, **dict(kw, dtout=-1))
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k) if v is None else os.environ.update({k: v})
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        dt = re.search(r'trelax=.* dt= *([-+.0-9E]+)', open(os.path.join(d, 'log0.sph'), errors='replace').read()) if os.path.exists(os.path.join(d, 'log0.sph')) else None
+        if f or again or not dt:
+            break
+        kw['tf'] = ('%.6e' % (0.6 * float(dt.group(1)))).replace('e', 'd')
+    if p.returncode != 0 or not f:
+        raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+    return open(os.path.join(d, f[0]), 'rb').read(), read_dump(os.path.join(d, f[0]), full=True)[1]
+
+def step_off(a, b):
+    """The largest differences of h and of rho (relative) between the particles a and b, and those of the acceleration and of du/dt, relative to the largest in a."""
+    off = []
+    for i in (4, 5, slice(9, 12), slice(13, 14)):
+        x, y = [[q[i] if isinstance(i, slice) else (q[i],) for q in r] for r in (a, b)]
+        size = [max(abs(w) for w in q) for q in x]
+        if isinstance(i, slice):
+            size = [max(size)] * len(size)
+        off.append(max(max(abs(v - w) for v, w in zip(p, q)) / z for p, q, z in zip(x, y, size)))
+    return off
+
 def t_gpu_search(ctx):
     """The search of the neighbours on the GPU gives the bits of the CPU where the particles are far from even.
 
@@ -839,27 +875,30 @@ def t_gpu_many(ctx):
     SPHGPU_NOMANY=1, which leaves those particles to the CPUs: the energies and the dumps must have the same bytes.  So must they with ngpusph=7 when only some of the lists find room, or none
     (SPHGPU_MANYROOM), with the pair kernels of the other kind of GPU (SPHGPU_FASTDP), with the forces not queued in advance (SPHGPU_NOAHEAD) and with single precision for the pairs against itself.
     Which lists find no room can change from run to run: with one search of the tree for each particle (hgroup=0) and little room the bytes must be the same too.
-    log0.sph counts the particles: with SPHGPU_NOMANY=1 all are left to the CPUs, without it none, or only those with more than 2048 candidates.  With block steps the CPUs find the neighbours of all the
-    particles, and only the sums of the forces with many terms are at stake.
+    log0.sph counts the particles: with SPHGPU_NOMANY=1 all are left to the CPUs, without it none, or only those with more than 2048 candidates (4096 in single precision).  With block steps the CPUs find the
+    neighbours of all the particles, and only the sums of the forces with many terms are at stake.  With the sums in single precision (ngpusphprec=2) the CPUs, which work in double precision, do not give the same
+    bits: the run that leaves particles to them (SPHGPU_NOMANY=1) must make the same steps with the same energies to 2e-6.  So lists that find no room are not left to them there: the room grows and the call is
+    made again.  The dumps must have the same bytes when the room is small at the start (SPHGPU_MANYROOM), and a star with 140 neighbours for each particle, more than there is room for, must give the same bytes in every
+    run: also with one thread and when a solve in the middle of the run finds no room (SPHGPU_NOROOM).
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf='0.1d0', dtout='0.05d0')
-    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV')
+    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'SPHGPU_NOROOM')
     saved = {k: os.environ.get(k) for k in names_env}
-    def go(tag, start=None, env={}, **kw):
+    def go(tag, start=None, env={}, threads=None, **kw):
         for k in names_env:
             os.environ.pop(k, None)
         os.environ.update(env)
         d = ctx.dir('gm_%s' % tag)
         if start:
             open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
-        p, e = run(ctx.exe, d, np=1, **dict(base, **kw))
+        p, e = run(ctx.exe, d, np=1, threads=threads, **dict(base, **kw))
         f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
         if p.returncode != 0 or not f:
             raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
         m = re.search(r'more than 128 candidates: (\d+); particles left to the CPUs: (\d+)', open(os.path.join(d, 'log0.sph'), errors='replace').read())
-        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else None
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else None, (p.stdout + p.stderr).count('the neighbour lists did not fit')
     out = []
     try:
         first = go('start')[1][0][1]
@@ -882,6 +921,26 @@ def t_gpu_many(ctx):
                         raise Fail('%s, %s %s: %s particles with more than 128 candidates and left to the CPUs' % (name, mode, sub, b[2]))
                     if not sub:
                         out.append('%s %s: %d in %d rows, %d of them left' % (name, mode, b[2][0], len(b[0]), b[2][1]))
+            single = dict(ngpusph=7, ngpusphprec=2)
+            a, b = go('%s_single' % name, start, **single), go('%s_single_nomany' % name, start, {'SPHGPU_NOMANY': '1'}, **single)
+            off = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(a[0][0][4])
+            if abs(len(a[0]) - len(b[0])) > 1 or off > 2e-6 or b[2] is None or b[2][1] == 0:
+                raise Fail('%s, single precision, SPHGPU_NOMANY=1: %d rows instead of %d, the energies differ by %.1e, %s particles with many candidates and left to the CPUs' % (name, len(b[0]), len(a[0]), off, b[2]))
+            out.append('%s in single precision: the same steps with %d particles left, energies within %.1e' % (name, b[2][1], off))
+            for room in ('40', '1'):
+                b = go('%s_single_%s' % (name, room), start, {'SPHGPU_MANYROOM': room}, **single)
+                if b[3] == 0 or a[1] != b[1] or a[2] != b[2]:
+                    raise Fail('%s, single precision, room for %s neighbours at the start: it grew %d times, the dumps are %s, %s particles with many candidates and left to the CPUs (%s)'
+                               % (name, room, b[3], 'the same' if a[1] == b[1] else 'others', b[2], a[2]))
+        crowd = dict(ngpusph=7, ngpusphprec=2, ngravtree=2, nnopt=100, nkernel=2, n=4000, tf='0.3d0', dtout='0.05d0')
+        for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1))):
+            tag, a = name.replace(' ', '_'), None
+            for sub, threads, env, more in (('', 4, {}, 0), ('one thread', 1, {}, 0), ('small room', 4, {'SPHGPU_MANYROOM': '40'}, 0), ('no room in the 9th solve', 4, {'SPHGPU_NOROOM': '9'}, 1)):
+                b = go('%s_%s' % (tag, sub.replace(' ', '_')), None, env, threads, **dict(crowd, **kw))
+                a = a or b
+                if b[3] < 1 + more or b[1] != a[1] or b[2] is None or b[2][1] != 0:
+                    raise Fail('%s, %s: the room for the lists grew %d times, the dumps are %s, %s particles left to the CPUs' % (name, sub, b[3], 'the same' if a[1] == b[1] else 'others', b[2]))
+            out.append('%s: the same %d dumps in every run, the room grew' % (name, len(a[1])))
     finally:
         for k, v in saved.items():
             if v is None:
@@ -1031,11 +1090,19 @@ def t_gpu_resident(ctx):
     return 'ngpusph=7 gives the bits of 3, also with the check against the CPU: ' + '; '.join(out)
 
 def t_gpu_mixed(ctx):
-    """ngpusphprec=1 (the terms of the pairs of the forces on the GPU in single precision, sums in double) stays within the tolerances given below.
+    """ngpusphprec=1 and 2 (the forces on the GPU in single precision, and with 2 the smoothing lengths and the densities too) stay within the tolerances given below.
 
     An unrelaxed polytrope is run with ngpusph=3, ngpusphprec=1 and ngpusphcheck=2 (the CPUs make the forces too and the differences go to log0.sph; the run goes on with the CPU
     forces): the accelerations must differ by less than 1e-4 of the particle's and du/dt by less than 1e-3 of the largest, at every step.  The same run without the check must end with
     energies within 1e-4 of those of ngpusph=3 in double precision.  The CPU build says it has no GPU code and gives the same bits.
+
+    With ngpusph=7 the particles after one step with ngpusphprec=1 and 2 are compared with those of double precision: h and rho must be within 2e-5, and the acceleration and du/dt within 1e-4 of the
+    largest.  The cases: the polytrope, with a floor of the smoothing lengths, with nav=1, 2 and 3, with nintvar=1, with three times the neighbours; particles that see a good part of the star and
+    regions drawn together (more than 128 candidates); and two stars 1e4 apart, whose coordinates have no digits left in single precision for the distance of two neighbours, as they are and with
+    particles scattered around them (each of these is solved by itself, not with a group).
+
+    With nnopt=13 most particles of the lattice have their 12 neighbours just at 1.5h, where the sum that the correction for the smoothing length divides by is nearly zero.  The energy of such a star
+    changes by 0.09 in double precision; with ngpusphprec=1 it must not change by more than 0.2 (by more than 1 if the correction were not left out there: OM0_LEAST).
     """
     out = []
     for tag, exe in (('gpu', ctx.exe), ('cpu', ctx.cpu_exe)):
@@ -1070,7 +1137,28 @@ def t_gpu_mixed(ctx):
                             raise Fail('%s build, np=%d: ngpusphprec=1 changes %s' % (tag, np_, name))
                     else:
                         close(r2[k], r1[k], tol, '%s, np=%d, ngpusphprec=1 against 0' % (name, np_))
-    return 'ngpusphprec=1 within the tolerances' + (': ' + '; '.join(out) if out else ' (CPU build: the same bits)')
+    if ctx.exe:
+        base = dict(POLY, n=4000, nrelax=0, ngpusph=7, ngravtree=2, tf='0.005d0')
+        first = one_step(ctx, 'gm_first', ctx.exe, **base)[0]
+        far = dict(init="'hyp'", startfile1="'star.sph'", startfile2="'star.sph'", sep0='1d4', e0='1d0', rp='0.3d0')
+        spread, clumps = [{'restartrad.sph': moved(first, how)} for how in (far_points, clumped)]
+        for tag, files, kw in (('plain', {}, {}), ('floor', {}, dict(hfloor='4d-3')), ('nav1', {}, dict(nav=1)), ('nav2', {}, dict(nav=2)), ('nav3', {}, dict(nav=3)), ('nintvar1', {}, dict(nintvar=1)),
+                               ('dense', {}, dict(nnopt=60)), ('spread', spread, dict(tf='0.012d0')), ('clumps', clumps, dict(tf='0.012d0')),
+                               ('far', {'star.sph': first}, far), ('far spread', {'star.sph': moved(first, far_points)}, far)):
+            x = one_step(ctx, 'gm_%s_0' % tag.replace(' ', '_'), ctx.exe, files=files, **dict(base, **kw))
+            for prec in (1, 2):
+                y = one_step(ctx, 'gm_%s_%d' % (tag.replace(' ', '_'), prec), ctx.exe, files=files, **dict(base, ngpusphprec=prec, **kw))
+                off = step_off(x[1], y[1])
+                if x[0] == y[0] or len(x[1]) != len(y[1]) or max(off[:2]) > 2e-5 or max(off[2:]) > 1e-4:
+                    raise Fail('%s, one step with ngpusphprec=%d: h and rho differ by %.1e and %.1e (limit 2e-5), the acceleration and du/dt by %.1e and %.1e (limit 1e-4; not 0 all of them)' % ((tag, prec) + tuple(off)))
+                out.append('%s, ngpusphprec=%d: %.0e %.0e %.0e %.0e' % ((tag, prec) + tuple(off)))
+        p, e = run(ctx.exe, ctx.dir('gm_few'), np=1, **dict(POLY, n=2000, nnopt=13, nrelax=0, ngpusph=7, ngravtree=2, ngpusphprec=1, tf=1, dtout=1))
+        rows = energies(e) if p.returncode == 0 else []
+        change = max(abs(r[4] / rows[0][4] - 1) for r in rows) if len(rows) > 1 else 9e99
+        if not change < 0.2:
+            raise Fail('nnopt=13, ngpusphprec=1: return code %d, the energy changes by %.1e (limit 0.2)' % (p.returncode, change))
+        out.append('nnopt=13: the energy to %.0e' % change)
+    return 'single precision within the tolerances' + (': ' + '; '.join(out) if out else ' (CPU build: the same bits)')
 
 def t_sph_auto(ctx):
     """ngpusph=-1 chooses from the configuration, says so in log0.sph, and gives exactly the bits of the value it chose, set by hand.
@@ -1822,14 +1910,15 @@ def t_gravity_device(ctx):
     When the forces start the gravity (one device, ngpusph=7, ngravtree=2) the CPUs send the order of the particles in the tree, the nodes and the leaves, and the device makes the rest: the
     positions about the centre of mass, the masses, 2h and the largest 2h of the nodes.  An unrelaxed polytrope is run so and with SPHGPU_NOTREESRC=1 (the CPUs make all of it), and
     the energies and the dumps must have the same bytes: as it is, with 1 and 4 threads, with the construction of the tree never and always interrupted by the forces (SPHGPU_TREESPLIT), with ngravorder=4, with the structure of the tree kept (ngravrebuild=4)
-    and the gravity found every 4 steps (ngravevery=4), with particles left to the CPU (SPHGPU_FLAGMOD), with heavy leaves (STARSMASHER_TREE_HEAVY) and in a relaxation.  log0.sph counts the visits
+    and the gravity found every 4 steps (ngravevery=4), with particles left to the CPU (SPHGPU_FLAGMOD), with the forces in single precision (ngpusphprec=1 and 2, each
+    against itself; also not queued in advance, SPHGPU_NOAHEAD), with heavy leaves (STARSMASHER_TREE_HEAVY) and in a relaxation.  log0.sph counts the visits
     made this way: some with the default, none with the switch.  Where it cannot be done there are none and the bytes are the same too: with a point particle, whose
     force is not the visit's alone, with block steps, and with two devices (SPHGPU_NDEV).
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
-    names_env = ('SPHGPU_NOTREESRC', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'STARSMASHER_TREE_HEAVY')
+    names_env = ('SPHGPU_NOTREESRC', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'STARSMASHER_TREE_HEAVY')
     saved = {k: os.environ.get(k) for k in names_env}
     out, star = [], []
     def go(tag, env, th=None, init=None, **kw):
@@ -1850,7 +1939,9 @@ def t_gravity_device(ctx):
     cases = (('plain', {}, {}, True), ('t1', {}, dict(th=1), True), ('t4', {}, dict(th=4), True), ('split0', {'SPHGPU_TREESPLIT': '0'}, {}, True), ('split1', {'SPHGPU_TREESPLIT': '1'}, {}, True),
              ('order4', {}, dict(ngravorder=4, treeacc=0.6), True), ('rebuild4', {}, dict(ngravrebuild=4), True), ('every4', {}, dict(ngravevery=4), True),
              ('all', {'SPHGPU_TREESPLIT': '1'}, dict(ngravorder=4, treeacc=0.6, ngravrebuild=3, ngravevery=4, th=3), True),
-             ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('fm100', {'SPHGPU_FLAGMOD': '100'}, {}, True), ('heavy', {'STARSMASHER_TREE_HEAVY': '24'}, {}, True),
+             ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('fm100', {'SPHGPU_FLAGMOD': '100'}, {}, True), ('prec1', {}, dict(ngpusphprec=1), True), ('prec2', {}, dict(ngpusphprec=2), True),
+             ('prec2_fast', {}, dict(ngpusphprec=2, ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4'), True), ('prec2_noahead', {'SPHGPU_NOAHEAD': '1'}, dict(ngpusphprec=2), True),
+             ('prec2_fm7', {'SPHGPU_FLAGMOD': '7'}, dict(ngpusphprec=2), True), ('heavy', {'STARSMASHER_TREE_HEAVY': '24'}, {}, True),
              ('relax', {}, dict(nrelax=1, trelax=1.0), True), ('point', {}, hole, False), ('block', {}, dict(nblock=1), False), ('ndev2', {'SPHGPU_NDEV': '2'}, {}, False))
     try:
         for tag, env, kw, some in cases:
@@ -2019,7 +2110,7 @@ def t_gpu_devtree(ctx):
     _NOINT, _NOAHEAD), with heavy leaves and a pool without room for them (STARSMASHER_TREE_HEAVY, and _POOL, which must not change it), with room for too few nodes, so that the tree is made again (STARSMASHER_TREE_NODES).
     The visits whose stack has room for few entries only (STARSMASHER_TREE_STACK=k: the groups of leaves leave nothing, the leaves are divided, and a particle alone asks for the longer stack) have
     other last digits, and the same bytes as with the longer stack from the first visit on (-k), also when the pool of the heavy leaves has no room in the same call.
-    So with ngravorder=3 and 4, with nvpred=3 and a wider first step of the smoothing lengths, with particles left to the CPU (SPHGPU_FLAGMOD), with ngravevery=4, in a
+    So with ngravorder=3 and 4, with nvpred=3 and the sums in single precision, with particles left to the CPU (SPHGPU_FLAGMOD), with ngravevery=4, in a
     relaxation, and with a point particle.  So with ngravrebuild=k too, which makes the order of the curve, and with it the structure of the tree, every k steps: other bytes than those of k=1 and
     the same energy, whatever the path (with SPHGPU_NOGRAVAHEAD and _DTWRONG too), and log0.sph counts the steps that kept the order; -1 is 16.  A run started from the checkpoint
     gives the last dump of the one that went on, also with k=3, which does not divide the 1000 steps between two of them.  log0.sph counts the trees made by the device: all but
@@ -2050,7 +2141,7 @@ def t_gpu_devtree(ctx):
         m = re.search(r'the device made the tree of (\d+) of the (\d+) visits', open(os.path.join(d, 'log0.sph'), errors='replace').read())
         return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else (0, 0), d, p.stdout + p.stderr
     o4 = dict(ngravorder=4, treeacc=0.6)
-    fast = dict(o4, nvpred=3, cn3='0.3d0', hnewton='3d-4')
+    fast = dict(o4, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
     hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
     first, few = {'SPHGPU_GRAVFIRST': '1'}, {'STARSMASHER_TREE_NODES': '40'}
     heavy = {'STARSMASHER_TREE_HEAVY': '24'}      # (a leaf that is divided has other last digits than one that is not: these runs are compared with each other)
@@ -2172,15 +2263,15 @@ def t_gpu_error(ctx):
     """An error of the GPU in the middle of a run: the CPUs go on with the SPH, and the run ends as it would have.
 
     SPHGPU_ERROR=40 makes the 40th call of the forces end with an error, like the one of a device without memory, and -40 the 40th call of the smoothing lengths.  An unrelaxed polytrope is run so with
-    ngpusph=7, with the tree of the gravity made by the device too (ngravdevtree=1) and
-    with a gravity that is predicted in every other step too (ngravevery=4, and gravevtol=0: the two runs then predict it in the same
-    steps, whatever the error of the tree, which is not the same on the device and on the CPUs).  log0.sph must say that the CPUs have taken over, and the steps, the
+    ngpusph=7, with the tree of the gravity made by the device too (ngravdevtree=1), with single precision (ngpusphprec=2), with a
+    gravity that is predicted in most steps (ngravevery=4), and with a room for the lists that had to grow (SPHGPU_MANYROOM).  log0.sph must say that the CPUs have taken over, and the steps, the
     energies and the last positions must be those of the run without the error, but for the rounding: the gravity too is that of the particles of each step.
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf=1, dtout=1, n=4000, ngravtree=2, nleafgrav=24, ngpusph=7)
-    names_env = ('SPHGPU_ERROR',)
+    fast = dict(ngravdevtree=1, ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
+    names_env = ('SPHGPU_ERROR', 'SPHGPU_MANYROOM')
     saved = {k: os.environ.get(k) for k in names_env}
     def go(tag, env, **kw):
         for k in names_env:
@@ -2194,7 +2285,8 @@ def t_gpu_error(ctx):
         return energies(e), read_dump(os.path.join(d, f[-1]))[1], open(os.path.join(d, 'log0.sph'), errors='replace').read()
     out = []
     try:
-        for tag, env, kw in (('double', {}, {}), ('devtree', {}, dict(ngravdevtree=1)), ('devtree_every4', {}, dict(ngravdevtree=1, ngravevery=4, gravevtol='0.d0'))):
+        for tag, env, kw in (('double', {}, {}), ('devtree', {}, dict(ngravdevtree=1)), ('fast', {}, fast), ('fast_every4', {}, dict(fast, ngravevery=4)),
+                             ('fast_room', {'SPHGPU_MANYROOM': '30'}, fast)):
             a = go(tag, env, **kw)
             for name, k, what in (('forces', 40, 'the pair sums (forces)'), ('smoothing lengths', -40, 'h, rho and neighbour lists')):
                 b = go('%s_%s' % (tag, name[:6]), dict(env, SPHGPU_ERROR=str(k)), **kw)
@@ -2555,8 +2647,8 @@ def t_steep_step(ctx):
     A polytrope settles for six time units; then one of its particles is made 200 times lighter and 3000 times hotter, and the run goes on from there.  The particle
     pushes its neighbours to the edge of its kernel and swings in the hole.  With nvpred=3 and cn3=0.3, and cnsteep=0.6, the energy must hold within 2.d-2 with the three kernels, with
     cn1=0.3 and 0.4, and with nvpred=1 and cn3=0.1; without cnsteep it must be lost with each kernel (more than 0.1: if it is not, this test sees nothing).  cnsteep=0, and cnsteep=0.6 in
-    the star with no hot particle, must give the bytes of a run without the option; the bytes must be the same with 1 and 3 threads.  On a GPU the forces of the device in double precision and with the
-    pairs in single precision must hold the energy too, in the same number of steps within 3%.  Values that cannot be used are refused.
+    the star with no hot particle, must give the bytes of a run without the option; the bytes must be the same with 1 and 3 threads.  On a GPU the forces of the device in double and in
+    single precision must hold the energy too, in the same number of steps within 3%.  Values that cannot be used are refused.
     """
     if not ctx.exe:
         raise Fail('no executable')
@@ -2601,12 +2693,12 @@ def t_steep_step(ctx):
         raise Fail('cnsteep=0 changes a bit of a run without the option')
     out.append('a star with no hot particle keeps its bytes')
     if not cpu:
-        for tag, kw in (('double', dict(ngpusphprec=0)), ('mixed', dict(ngpusphprec=1))):
+        for tag, kw in (('double', dict(ngpusphprec=0)), ('mixed', dict(ngpusphprec=1)), ('single', dict(ngpusphprec=2))):
             for k in (0, 2):
                 q = go('%s%d' % (tag, k), case[k], nkernel=k, tf=end[k], cn3='0.3d0', ngpusph=7, ngravtree=2, **dict(on, **kw))
                 if q[0].returncode or q[3] > 2e-2 or abs(len(q[1]) / steps['k%d' % k][0] - 1) > 0.03:
                     raise Fail('on the device (%s, nkernel=%d): return code %d, the energy moves by %.1e of itself, %d steps against %d of the CPUs' % (kw, k, q[0].returncode, q[3], len(q[1]), steps['k%d' % k][0]))
-        out.append('so does the device, in double precision and with the pairs in single precision')
+        out.append('so does the device, in double and in single precision')
     for tag, kw, say in (('small', dict(cnsteep='0.05d0'), 'cnsteep must be 0 (off) or at least 0.1'), ('cn4', dict(cnsteep='0.6d0', cn4='1.d0'), 'cnsteep does not work with cn4')):
         q = go(tag, tf='1.d0', nkernel=2, **kw)
         if q[1] or say not in q[0].stdout + q[0].stderr:

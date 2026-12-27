@@ -36,7 +36,7 @@ evaluations by itself, and when at most three threads of its warp are not done t
 the terms of the sum are made at once and added in the order of the index, so the sums and the results are the same bits.  On an L40S the kernel takes 28 to 65% less time on dumps of the code (29% at the 500000-particle star, 55% at the pericentre of the collision), on an H100 9 to 49% less (33% at the pericentre).
 
 A particle with more than 128 candidates (one heated by the shock, with a large smoothing length, beside a dense region: some tens of them in a step while two stars collide) has 32 threads for itself: they make the terms of
-its sums at once and add them in the order of the index, so the bits are those of the CPU.  There is room for 2048 candidates.
+its sums at once and add them in the order of the index, so the bits are those of the CPU.  There is room for 2048 candidates (4096 in single precision, see below).
 
 A particle that needs more than that is left to the CPU, which solves it with the code that always did
 it; the CPU tree is then made, for those particles only.  With one rank the CPUs make that tree while the GPU solves the other
@@ -309,14 +309,36 @@ densities, the pressures, ``div v``, ``du/dt``, the accelerations and the potent
 When the device has gone on by itself with the right dt it has also made the corrector of the step and the predictor of the next one, which the CPU would make again.  If nothing reads the particles between the two (no output,
 no checkpoint, no point particle), the CPU makes neither and takes the particles from the device.  ``SPHGPU_NOSTATE=1`` turns it off.  ``log0.sph`` counts the steps at the end of the run.  No bit changes.
 
-Single precision for the forces (``ngpusphprec = 1``)
------------------------------------------------------
+Single precision (``ngpusphprec = 1`` and ``2``)
+------------------------------------------------
 
-Never the default.  The terms of the pairs of the forces are made in single precision: the differences of positions and velocities are made in double
-precision and rounded to float, the term is float (the kernel tables too), and what is added up (accelerations, du/dt, ``uijmax``) is double.  ``div v`` and
-``curl v``, the smoothing lengths and the densities stay in double precision.  The results are not the bits of ``ngpusphprec = 0`` but differ from them, and from
-the CPU's, by about 1e-6 of the acceleration of a particle (``ngpusphcheck = 2`` writes the differences); the run is as repeatable as the double precision one
-(the same bits every time).  The tolerances it is qualified with are those of the test ``gpu_mixed`` (see :doc:`../test_suite`).
+Never the default: the results are not the bits of ``ngpusphprec = 0``, and they are as repeatable (the same bits every time, with any number of threads).  Most GPUs, all but the ones for computing centres like the A100 and the H100,
+make double precision 32 or 64 times more slowly than single.
+
+``ngpusphprec = 1`` makes the terms of the pairs of the forces in single precision.  The smoothing lengths, the densities and the lists of the neighbours keep the bits of the CPU.
+
+``ngpusphprec = 2`` makes the smoothing lengths, the densities and all the sums over the neighbours in single precision too.  The positions stay in double precision: a position is given to the kernels as the sum of two floats, so that
+the distance of two particles is right to the last bit of a float wherever they are.  The integration, the pressure and the sums of the energies are in double precision, as always.  With one device the work is
+organized in another way as well:
+
+* A warp does eight particles that follow each other on the curve.  It walks the tree of boxes once for the eight, and reads once the particles that they need (about 110, for some 38 neighbours each).
+* The same kernel finds the smoothing lengths, the densities and, when the velocities are there, ``div v`` and ``curl v``.  The functions of the default kernel of the SPH (``nkernel = 2``) and of the one that defines the
+  smoothing length are computed from their polynomials; with ``hfloor`` other than 0 or with another ``nkernel`` they are read from the tables, as the CPU does.
+* The lists of the neighbours have room for 128 of them for each particle, on average.  If they do not fit (many neighbours, or an ``hfloor`` larger than most of the smoothing lengths) the smoothing lengths are found again with
+  more room, and a line of the error output says so.  The results do not depend on the room.  (In double precision the particles that find none are left to the CPU, which gives the same bits.)
+  The CPU solves a particle with more than 4096 candidates, in double precision here too: the last digits depend on which particles these are, and that depends on their positions only.
+* Each particle makes both terms of its pairs, its own and the one that the other particle has, and no list of the reactions has to be sorted.  The few pairs that only one of the two has among its neighbours (2 to 12 in a hundred)
+  give their reaction to sums in fixed point, which do not depend on the order in which the terms arrive.
+
+What ``ngpusphprec = 2`` changes in one evaluation, against double precision on the same particles (the collision of two Suns near the pericentre and later, stars of 499860 and 1999440 particles): the smoothing lengths by
+4e-6 at most, the densities by 1.2e-5 at most (2e-7 in the mean), the acceleration that the gas gives a particle by 1e-6 in the median and 4e-6 for 99 particles in a hundred, with 1.5e-4 for the worst particle of all.
+
+The tolerances of the tests are those of ``gpu_mixed``, ``gpu_many`` and ``gpu_devtree`` (see :doc:`../test_suite`).
+
+The correction of the forces for the smoothing length needs neighbours between 1.5 and 2 smoothing lengths.  A particle can have none, or one at the very edge: it then has no correction in single precision, as it has none in double precision when
+there is no such neighbour.  This is frequent with ``nnopt`` of 15 or less.  With the default ``nnopt`` it is rare: it happened to a particle 6 times in the 21,626 steps of a collision of 1.4 million particles, and never in two others.
+
+``SPHGPU_NOFORM=1`` (a test) reads the tables in place of the polynomials: other last digits.
 
 Checking and measuring
 ----------------------
@@ -343,6 +365,8 @@ Checking and measuring
   ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE`` (the sections above),
   ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance),
   ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
-  each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
+  ``SPHGPU_NOOWNEARLY`` (``div v`` and ``curl v`` made after the smoothing lengths and not with them),
+  each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates (with ``ngpusphprec = 2`` it is the room for each particle at the start of the run, which then
+  grows), ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
 * ``SPHGPU_ERROR=K`` (a test of the code, not for a run): the K-th call of the forces ends with an error, like the one of a device without memory (``-K``: the K-th call of the smoothing lengths).  The CPUs make the
   smoothing lengths and the forces from there on, as after any error of CUDA.
