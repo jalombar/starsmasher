@@ -219,6 +219,25 @@ of the test ``gpu_mixed`` (see :doc:`../test_suite`).  If the neighbor lists do 
 memory set aside for them, the smoothing lengths are solved for again with more memory, and a
 message is written to the standard error.
 
+Keeping the particles on the GPU
+--------------------------------
+
+If the sums over neighbors are in single precision (``ngpusphprec`` of 1 or 2) and the GPU
+builds the gravity tree (``ngravdevtree = 1``, see :doc:`gravity`), nothing on the CPUs needs
+the particles at most steps.  They then stay on the GPU, which sends only the quantities that
+are written to ``log0.sph`` and ``energy0.sph`` and the limits on the time step.  The number of
+threads hardly matters in such a run.
+
+The CPUs receive the particles when they are needed: for a snapshot or a checkpoint, at the
+end of the run, and when a particle must be done by the CPUs.  This also requires:
+
+* that the GPU advances the particles (see above), with ``ngpusph = 7``;
+* ``neos = 1``, and no point particles;
+* ``cn2``, ``cn4`` and ``reat`` left at their defaults.
+
+The snapshots are identical to those of a run in which the particles return to the CPUs at
+every step.  In ``energy0.sph`` the last digit of a sum can differ.
+
 Waiting threads
 ---------------
 
@@ -287,5 +306,11 @@ The following environment variables are for timing and testing the code.
   run out of memory for the neighbor lists.  ``SPHGPU_NOOWNEARLY=1`` calculates the divergence
   and curl of the velocity after the smoothing lengths instead of along with them, and
   ``SPHGPU_NOFORM=1`` takes the kernel from its tables instead of from its formula.
+* ``SPHGPU_NOKEEP=1`` returns the particles to the CPUs at every step.  ``SPHGPU_KEEPCHECK=1``
+  fills the arrays that the CPUs should not be reading with NaN, and ``SPHGPU_KEEPCHECK=2``
+  compares the sums of the GPU with those of the CPUs.
+* ``SPHGPU_NORATE=1`` returns the particles to the CPUs at every step if ``ngravevery`` is above
+  1.  ``SPHGPU_NOSTART=1`` and ``SPHGPU_NOENDONE=1`` use several kernels instead of one at the
+  start and at the end of a step.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.

@@ -239,6 +239,12 @@ something changed.  These tell you whether the answer is right.
        gives the last dump of the one that went on, also with ``ngravrebuild = 3``;
        where the CPUs build the tree the bytes are those of ``ngravdevtree = 0``, and
        ``log0.sph`` says so.
+   * - ``gpu_keep``
+     - The particles stay on the GPU from one step to the next: the dumps and the
+       checkpoint are the bytes of ``SPHGPU_NOKEEP = 1``, also when the arrays that the
+       CPUs should not read are filled with NaN (``SPHGPU_KEEPCHECK = 1``), across a
+       checkpoint, in a relaxation, with particles left to the CPUs, and when a step or
+       a list has to be made again.
    * - ``gpu_error``
      - After an error of the GPU in the middle of a run (``SPHGPU_ERROR``) the CPUs go
        on, ``log0.sph`` says so, and the results are those of the run without the error

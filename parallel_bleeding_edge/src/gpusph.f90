@@ -88,6 +88,11 @@
 !     gi_sdt: the dt they were made with.  gi_vold: the accelerations of the last predictors (nvpred=2 or 3, velpred.f90) are on the device and not in the arrays of the CPU
       logical, save :: gi_sdev=.false., gi_vold=.false.
       real*8, save :: gi_sdt=0.d0
+!     The step that stays on the device (Keep in SPHgrav_lib2/sph_gpu.cu; SPHGPU_NOKEEP=1 turns it off).  In most steps only enout reads the particles, and with the forces in single
+!     precision (ngpusphprec>0) and the tree of the gravity made on the device (ngravdevtree=1) the device makes its sums (gi_enout): the arrays of the CPU are then left as they were,
+!     step after step (gpu_sph_keep_now says whether that is so now).  gpu_sph_bring puts the particles of now in them: it is called wherever the CPU is about to read them after all.
+!     gs_hp0: hp0 holds the guesses of h
+      logical, save :: gs_hp0=.false.
 !     gw_vkept: the caller of rho_and_h says that nothing writes the velocities and u between that call and the forces that follow it (advance
 !     does; eatem, which takes a half step back in between, does not, and its forces send them as they are then)
       logical, save :: gw_vkept=.false.
@@ -131,9 +136,17 @@
 !     unchanged: the work reads positions and masses and writes only what no one else reads)
       subroutine gpusph_work() bind(C, name='gpusph_work_cb')
       include 'starsmasher.h'
-      integer ierrf
+      integer ierrf,kept
       if(gw_fsend) call gpu_sph_fearly(n,vx,vy,vz,u,ierrf)
-      if(gi_sdev) call gpu_sph_state_wait(1)
+      kept=0
+      if(gi_sdev) call gpu_sph_keep_now(kept)
+      if(kept.eq.1 .and. (gw_kd .or. gw_few)) then
+!        (the CPUs expect to solve some of the particles)
+         call gpu_sph_bring
+         call gs_hguess
+      else if(gi_sdev .and. kept.eq.0) then
+         call gpu_sph_state_wait(1)
+      endif
       if(gw_kd) call rhoh_early_kd
       if(gw_few) call rhoh_early_few(gs_nlist,gs_list,hp0)
       if(gw_tree) call tree_early_struct(gw_ffirst)
@@ -150,6 +163,9 @@
 !     what gpusph_fwork left, called by the library when the device has been started on the next step, or has not finished the gravity yet
       subroutine gpusph_fafter() bind(C, name='gpusph_fafter_cb')
       use enout_early_mod, only: eo_ready
+      integer yes
+      call gpu_sph_enout_on(yes)
+      if(yes.eq.1) return
       if(gw_enout .and. .not.eo_ready) call enout_early
       end subroutine gpusph_fafter
 
@@ -182,7 +198,10 @@
 !     the gravity and the pressure of the CPUs, if they are still to be made
       subroutine gpusph_pres() bind(C, name='gpusph_pres_cb')
       call gpusph_fgrav
-      if(gw_pres) call pressure
+      if(gw_pres) then
+         call gpu_sph_bring
+         call pressure
+      endif
       gw_pres=.false.
       end subroutine gpusph_pres
 
@@ -194,6 +213,7 @@
       real*8 gmaxdev
       integer k
       gmaxdev=0.d0
+      if(m.gt.0) call gpu_sph_bring
 !$omp parallel do schedule(static) reduction(max:gmaxdev) if(m.gt.200)
       do k=1,m
          call pressure_one(idx(k)+1,gmaxdev)
@@ -212,6 +232,7 @@
       logical, allocatable :: mine(:)
       integer i,k
       if(.not.gw_pres) return
+      if(chk.eq.1 .or. m.gt.0) call gpu_sph_bring
       if(chk.eq.1) then
          call pressure
          gw_pres=.false.
@@ -401,7 +422,7 @@
       real*8 divv(*)
       logical done,checking
       integer nflag,ltot
-      integer why,ierr,nown,listcap,i,io,skiplist
+      integer why,ierr,nown,listcap,i,io,skiplist,kept,adopt
       integer nthl,tid,tlo,thi,c,k,ntry
       integer, allocatable :: tcnt(:)
       real*8 skinarg
@@ -430,10 +451,10 @@
          if(size(hp0).lt.nown) deallocate(hp0)
       endif
       if(.not.allocated(hp0)) allocate(hp0(nown))
-!$omp parallel do simd schedule(static)
-      do io=1,nown
-         hp0(io)=hp(n_lower+io-1)
-      enddo
+!     (if the particles are on the device only, so are the guesses: the library puts them in hp itself if it does not finish)
+      gs_hp0=.false.
+      call gpu_sph_keep_now(kept)
+      if(kept.eq.0) call gs_hguess
       listcap=nnmax*nmax
 !     Verlet lists (bit 4 of ngpusph): the margin of the candidate lists kept between steps, as a fraction of the radius; 0 for none
       skinarg=0.d0
@@ -446,8 +467,14 @@
       gw_fsend=gw_vkept .and. skiplist.eq.1 .and. nblock.eq.0 .and. nrelax.le.1
       if(gw_tree .or. gw_kd .or. gw_few .or. gw_fsend) workfn=c_funloc(gpusph_work)
 !     the integration on the device was started at the end of the step before: is what it made what this call would make?
-      if(gi_pending .and. gi_fresh) call gi_check(skinarg,skiplist)
+      adopt=0
+      if(gi_pending .and. gi_fresh) call gi_check(skinarg,skiplist,adopt)
       gi_fresh=.false.
+!     (if not, the call is made from the arrays of the CPU: it needs the particles in them, and the guesses kept)
+      if(adopt.eq.0 .and. .not.gs_hp0) then
+         call gpu_sph_bring
+         call gs_hguess
+      endif
       hnarg=max(1.d0,hnewton/2.d-6)
       hdarg=2.d-5
       if(hnewton.gt.0.d0) hdarg=1.d-2
@@ -462,7 +489,11 @@
 !        ngpusphprec=2: the lists did not fit on the device, and now there is more room for them (more_room in sph_gpu.cu).  The call again, from the guesses of h and with the arrays of
 !        the CPU; the work of the CPUs has been done
          call gi_shere
-         hp(n_lower:n_upper)=hp0(1:nown)
+         if(gs_hp0) then
+            hp(n_lower:n_upper)=hp0(1:nown)
+         else
+            call gs_hguess
+         endif
          workfn=c_null_funptr
       enddo
       if(ierr.ne.0) then
@@ -475,7 +506,7 @@
          endif
          ltot=0
 !        (the results may have been put in the arrays before the lists were found not to fit)
-         hp(n_lower:n_upper)=hp0(1:nown)
+         if(gs_hp0) hp(n_lower:n_upper)=hp0(1:nown)
          return
       endif
       call gpusph_say(what,0,1)
@@ -552,6 +583,17 @@
       endif
       end subroutine gpusph_rhoh
 
+!     the guesses of h of this rank's particles, kept
+      subroutine gs_hguess
+      include 'starsmasher.h'
+      integer io
+!$omp parallel do simd schedule(static)
+      do io=1,n_upper-n_lower+1
+         hp0(io)=hp(n_lower+io-1)
+      enddo
+      gs_hp0=.true.
+      end subroutine gs_hguess
+
 !     once: the arrays that the GPU may write itself, when what it needs for that is so for the whole run (one rank, shared steps, the forces from the lists on the GPU
 !     and the gravity of the tree on the GPU)
       subroutine gpusph_dset
@@ -572,15 +614,21 @@
 !     the accelerations of this step that the GPU has made (gs_direct): waits for them, or leaves them there if nobody reads them (gi_state).  If the visit of the gravity had to be done again they are
 !     not the right ones: the sums of the pairs (mvx..mgz) and the gravity come to the CPU as without this, and gs_direct is cleared
       subroutine gpusph_dend(mvx,mvy,mvz,mgx,mgy,mgz)
+      use gravrate_mod, only: gr_pred,gr_instep,gr_keep,gr_note
       include 'starsmasher.h'
       real*8 mvx(*),mvy(*),mvz(*),mgx(*),mgy(*),mgz(*)
-      logical again
-      call gt_visit_end(again)
+      logical again,pred
+!     (ngravevery>1: with a predicted gravity there is no visit)
+      pred=gr_pred .and. gr_instep
+      again=.false.
+      if(.not.pred) call gt_visit_end(again)
       if(again) then
          call gpu_sph_direct_undo(n,mvx,mvy,mvz,mgx,mgy,mgz)
          call gt_visit_take(gx,gy,gz,grpot)
+         call gr_keep(ntot,1,ntot,t,gx,gy,gz,grpot)
          gs_direct=.false.
       else
+         if(.not.pred) call gr_note(ntot,t)
          call gi_state
          if(.not.gi_sdev) call gpu_sph_direct_wait(1)
       endif
@@ -592,6 +640,7 @@
       include 'starsmasher.h'
       integer ok
       gi_sdev=.false.
+      call gi_enout
       if(.not.gi_limok .or. gi_dbg .or. .not.eo_ready) return
       gi_sdt=gi_dtall
       if(dtforce.gt.0.d0) gi_sdt=dtforce
@@ -599,6 +648,122 @@
       call gpu_sph_state(n,gi_sdt,ok)
       gi_sdev=ok.eq.1
       end subroutine gi_state
+
+!     may the particles of the next step stay on the device (see gs_hp0 above)?  Asked before the forces of each step.  What it needs besides (one device, the direct results, no particle solved by the
+!     CPUs, no point particle) the library finds itself, step by step
+      logical function gi_keep()
+      include 'starsmasher.h'
+      gi_keep=.false.
+      if(.not.gw_enout .or. .not.gw_dlate .or. gi_dbg .or. ngpusphcheck.ne.0) return
+      if(ngpusphprec.lt.1 .or. ngravdevtree.ne.1 .or. ngravtree.ne.2 .or. ngravoverlap.ne.1) return
+      if(neos.ne.1 .or. nintvar.ne.2 .or. nrelax.gt.1 .or. nprocs.ne.1 .or. nblock.ne.0) return
+      gi_keep=.true.
+      end function gi_keep
+
+!     The sums of enout made by the device (k_enout in sph_gpu.cu), if it has made them: what enout_early leaves, and the potential energy.  A run with point particles or with something that is not a
+!     number leaves them to the CPU, which has more to say about those
+      subroutine gi_enout
+      use enout_early_mod
+      include 'starsmasher.h'
+!     v: 18 sums, the 16 minima (a maximum is the opposite of a minimum), the particles that have them, the positions of the last 8 of these
+      real*8 v(18+2*16+24)
+      integer ok,k,l
+      integer, save :: chk=-1
+      character(len=8) ev
+      integer, parameter :: m0=18,i0=34,p0=50
+      integer, parameter :: ip(8)=(/1,2,7,8,3,4,5,6/)
+      call gpu_sph_enout(v,ok)
+      if(ok.eq.0) return
+      if(v(17).ne.0.d0 .or. v(18).ne.0.d0) return
+      do k=1,m0
+         if(v(k).ne.v(k)) return
+      enddo
+      eo_npoint=0
+      eo_xmin=v(m0+1)
+      eo_ymin=v(m0+2)
+      eo_zmin=v(m0+3)
+      eo_xmax=-v(m0+4)
+      eo_ymax=-v(m0+5)
+      eo_zmax=-v(m0+6)
+      eo_vcm=sqrt((v(5)/v(1))**2+(v(6)/v(1))**2+(v(7)/v(1))**2)
+      eo_ajtot=sqrt(v(8)**2+v(9)**2+v(10)**2)
+      eo_nnemin=nint((/v(m0+7),v(i0+7)/))
+      eo_nnemax=nint((/-v(m0+8),v(i0+8)/))
+      eo_rhomin=(/v(m0+9),v(i0+9)/)
+      eo_rhomax=(/-v(m0+10),v(i0+10)/)
+      eo_umin=(/v(m0+11),v(i0+11)/)
+      eo_umax=(/-v(m0+12),v(i0+12)/)
+      eo_hpmin=(/v(m0+13),v(i0+13)/)
+      eo_hpmax=(/-v(m0+14),v(i0+14)/)
+      eo_pmin=(/v(m0+15),v(i0+15)/)
+      eo_pmax=(/-v(m0+16),v(i0+16)/)
+      eo_nneavr=v(11)
+      eo_nnesig=v(12)
+      eo_eint=v(13)
+      eo_stot=v(14)
+      eo_ekin=v(15)
+      eo_epot=v(16)
+!     (enout wants them in the order rho, p, u, h, each the smallest and the largest)
+      do k=1,8
+         eo_px(:,k)=v(p0+3*ip(k)-2:p0+3*ip(k))
+      enddo
+      if(chk.lt.0) then
+         call get_environment_variable('SPHGPU_KEEPCHECK',ev,l)
+         chk=0
+         if(l.gt.0) read(ev,*) chk
+      endif
+      if(chk.eq.2) call gi_enchk
+      eo_dev=.true.
+      eo_ready=.true.
+      end subroutine gi_enout
+
+!     SPHGPU_KEEPCHECK=2, a test: the CPU makes the sums of this step too.  The extremes, the particles that have them, where these are and the sums of the numbers of neighbours must be the same, the
+!     other sums within the rounding (the entropy of a particle is made in single precision by the device); the largest difference so far is written in log0.sph
+      subroutine gi_enchk
+      use enout_early_mod
+      include 'starsmasher.h'
+      real*8 a(58),b(58),d,ep
+      real*8, save :: dmax(6)=0.d0
+      real*8, parameter :: tol(6)=(/1.d-10,1.d-10,1.d-10,1.d-7,1.d-10,1.d-10/)
+      integer, save :: ncall=0
+      integer i,k
+      call gi_enpack(a)
+      call gpu_sph_bring
+      call gpu_sph_direct_wait(2)
+      call enout_early
+      ep=0.d0
+      do i=1,n
+         ep=ep+am(i)*grpot(i)
+      enddo
+      eo_epot=ep
+      call gi_enpack(b)
+      ncall=ncall+1
+      do k=1,58
+         if(k.le.6) then
+            d=abs(a(k)-b(k))/max(abs(b(k)),1.d-300)
+!           (the angular momentum of a star at rest and the velocity of the centre of mass are what is left of much larger numbers)
+            if(k.ge.5) d=abs(a(k)-b(k))/max(abs(b(k)),1.d0)
+            dmax(k)=max(dmax(k),d)
+         endif
+         if((k.gt.6 .and. a(k).ne.b(k)) .or. (k.le.6 .and. .not.dmax(min(k,6)).lt.tol(min(k,6)))) then
+            write(6,*) 'gi_enout (SPHGPU_KEEPCHECK): the sums of the device and of the CPU differ, number ',k,a(k),b(k),' step ',nit
+            stop 'SPHGPU_KEEPCHECK: the sums of enout'
+         endif
+      enddo
+      if(mod(ncall,100).eq.1) write(69,'(a,i0,a,6(1x,1pe8.1))') 'SPHGPU_KEEPCHECK: ',ncall,&
+           ' steps, differences of W, U, T, S, J and of the velocity of the centre:',dmax
+      end subroutine gi_enchk
+
+!     what enout reads, one after the other
+      subroutine gi_enpack(a)
+      use enout_early_mod
+      real*8 a(58)
+      a(1:6)=(/eo_epot,eo_eint,eo_ekin,eo_stot,eo_ajtot,eo_vcm/)
+      a(7:14)=(/eo_xmin,eo_ymin,eo_zmin,eo_xmax,eo_ymax,eo_zmax,eo_nneavr,eo_nnesig/)
+      a(15:30)=(/eo_rhomin,eo_rhomax,eo_umin,eo_umax,eo_hpmin,eo_hpmax,eo_pmin,eo_pmax/)
+      a(31:54)=reshape(eo_px,(/24/))
+      a(55:58)=(/eo_nnemin,eo_nnemax/)
+      end subroutine gi_enpack
 
 !     true if something reads or changes the particles between the forces of this step, which ends at the time tend, and the smoothing lengths of the next, besides the corrector and the predictor: a
 !     checkpoint or a snapshot (checkpt and output, output.f), the end of the run, eatem or jumpahead (main.f), a binary that is relaxed (cmadj), the end of a relaxation in a frame that rotates (main.f), the
@@ -778,7 +943,8 @@
       end subroutine gi_vpred
 
 !     at the smoothing lengths: decides, with the sums, what to do with what the device made in advance (if the particles of the CPU are the ones of the device, gi_sdev, there is nothing to compare)
-      subroutine gi_check(skinarg,skiplist)
+!     adopt=1: the call that follows collects it; 0: it has been dropped
+      subroutine gi_check(skinarg,skiplist,adopt)
       include 'starsmasher.h'
       real*8 skinarg
       integer skiplist
@@ -798,7 +964,7 @@
 !     accelerations and the gravity are on the device as soon as the forces and the visit are done: much before they are on the CPU).  That is not so when tstep would smooth the
 !     accelerations over the lists (vdotsm: cn2 or cn4 finite), ramp the step up at the start (nstartramp=1; a restart has it negative and never ramps), or when the visit of the gravity has not been queued yet.
       subroutine gi_arm
-      use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_a1,gr_a2
+      use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_a1,gr_a2,gr_c1,gr_c2
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -806,7 +972,7 @@
       common/uijmax/ uijmax
       double precision divv(nmax)
       common/commdivv/divv
-      integer armed,ngrav,skiplist,gok
+      integer armed,ngrav,skiplist,gok,ikeep
       real*8 skinarg,cn(4)
       type(c_funptr), save :: cbf
       logical needvdotsm
@@ -856,10 +1022,15 @@
       if(gr_pred .and. gr_instep) then
          call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
       else
-         call gpu_sph_int_grav(ngravevery,gr_nev+1,gr_a1,gr_a2)
+         call gpu_sph_int_grav(ngravevery,gr_nev+1,gr_c1,gr_c2)
       endif
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gi_vpred
+      ikeep=0
+      if(armed.eq.1 .and. ngrav.ge.1) then
+         if(gi_keep()) ikeep=1
+      endif
+      call gpu_sph_keep(ikeep)
       call gpu_sph_int_arm(armed,n,n_lower,n_upper,dth,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,cn,dtforce,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,cbf)
       end subroutine gi_arm
@@ -928,7 +1099,7 @@
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
       include 'starsmasher.h'
-      integer(8) s(20),sd(5)
+      integer(8) s(20),sd(5),sk(2)
       if(.not.gi_on .or. myrank.ne.0) return
       call gpu_sph_int_stats(s)
       write(69,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'integration on the device: steps asked ',gi_ncall,', started ',s(1),&
@@ -947,6 +1118,9 @@
       write(69,'(a,i0,a,i0)') 'integration on the device: results put in the arrays of the CPU by the device in steps ',sd(1),&
            ', the accelerations made again by the CPU in ',sd(2)
       write(69,'(a,i0)') 'integration on the device: steps whose corrector and next predictor were left to the device ',sd(3)
+      call gpu_sph_keep_stats(sk)
+      if(sk(1).gt.0) write(69,'(a,i0,a,i0)') 'integration on the device: steps whose particles stayed there ',sk(1),&
+           ', copied to the CPU after all in ',sk(2)
       if(sd(4).gt.0) write(69,'(a,i0,a,i0)') 'integration on the device: visits of the tree of the gravity queued behind the &
            &smoothing lengths ',sd(4),', used ',sd(5)
       call flush(69)
