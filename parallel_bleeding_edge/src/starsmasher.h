@@ -92,6 +92,9 @@
 !     hnewton: the smoothing length is taken from a Newton step no longer than this fraction of it (0: only from one below the tolerance)
       real*8 hnewton
       common/hnewtonpar/hnewton
+!     nheatbal=1: du/dt pays for the work of the forces with the velocity that the corrector makes, not with the predicted one (heatbal.f90)
+      integer nheatbal
+      common/heatbalpar/nheatbal
 !     cnsteep: a particle swings in its own density by at most this many radians in a step (steepfac of balAV3.f; 0: off)
       real*8 cnsteep
       common/cnsteeppar/cnsteep

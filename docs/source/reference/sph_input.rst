@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **124** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **125** settings.
 
 
 .. _sph-input-time-and-output:
@@ -396,6 +396,10 @@ Timestep control
      - ``0.d0``
      - every run
      - with cnsteep>0 (0.6d0 is the value to use) dt1 is min(cn1,cnsteep/w)\*h/v\_signal, where w\*v\_signal/h is the rate at which the particle swings in its own density: at most cnsteep radians in a step.  In an even density w is about 1 or less and nothing changes.  A light particle that the viscosity has heated far more than the others, where two stars touch, pushes all its neighbours to the edge of its kernel: its density then changes steeply with its place, w is from 3 to 15, and with the step of cn1 alone it gains energy at every step until the code stops.  w is found from s=3+dln(rho)/dln(h) (steepfac of balAV3.f).  0, the default: off
+   * - ``nheatbal``
+     - ``0``
+     - every run
+     - 1: what the motion of a particle gets from the pressure and the viscosity in a step is taken from its internal energy exactly.  The code finds du/dt with the predicted velocity, while the work of the forces is made with the velocity in the middle of the change that the corrector makes; the difference comes from nothing, and a light hot particle that swings among its neighbours by a good part of a radian in a step gains energy from it at every step, until the code stops.  With 1 each particle pays for the difference, so the kinetic and the internal energy together change only by the gravity, whatever the length of the step.  Use it with cnsteep=0.6d0: with nvpred=3, cn1=0.4d0 and cn3=0.6d0 then keep the energy as well as shorter steps do without it.  For nintvar=2, shared steps and no cooling.  0, the default: off (heatbal.f90)
    * - ``nblock``
      - ``0``
      - every run

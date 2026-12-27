@@ -394,7 +394,8 @@ this is the file that says what the code thought it was doing at the time.
    each, on a node with other jobs).
    A star at rest gains nothing: its step is the one of ``cn1``.
 
-   Do not raise ``cn1`` with it.  A light particle of the surface of one star
+   Do not raise ``cn1`` with it, unless ``nheatbal=1`` (below) is there too.  A light
+   particle of the surface of one star
    (1.9e-7 of a solar mass) that ends among particles 1500 times heavier at the
    centre of the other is heated to many times the ``u`` of the gas around it,
    and it is the particle that ``cn1`` limits.  With ``cn1=0.45`` it is at the
@@ -412,7 +413,8 @@ this is the file that says what the code thought it was doing at the time.
    ``nvpred=3`` and ``alpha=1`` (2.8e-4 with ``nvpred=1``), by 2.7e-3 with
    ``alpha=1.5`` (3e-4) and by 1.2e-2 with ``alpha=2`` (1.6e-3).  With
    ``cn1=0.3/alpha`` it is below 1e-4 again in both.  So with ``alpha`` above 1
-   take that ``cn1``; ``log0.sph`` says it when ``alpha*cn1`` is above 0.36.
+   take that ``cn1``; ``log0.sph`` says it when ``alpha*cn1`` is above 0.36.  With
+   ``nheatbal=1`` it can be twice as large.
 
    The accelerations of the last steps are not in the files.  They are
    forgotten at every checkpoint (``restartrad.sph``), so a run that restarts
@@ -484,6 +486,130 @@ this is the file that says what the code thought it was doing at the time.
    it loses the energy too.  With the Riemann solver (``nav=4``) ``cnsteep`` is
    enough with the cubic spline (``nkernel=0``) and not always with the other
    two kernels.  It cannot be used with ``cn4``.
+
+   **The heat pays for the work (nheatbal).**  The step changes the velocity of a
+   particle from :math:`v_{n-1/2}` to :math:`v_{n+1/2}`, and in it the forces
+   between the neighbours (the pressure and the viscosity) do the work of their
+   acceleration times the mean of the two, :math:`\bar v`.  ``du/dt`` is found
+   together with that acceleration, when :math:`\bar v` is not known yet, and is made
+   with a predicted velocity :math:`v^*`.  The difference between the two is energy
+   that comes from nothing or is lost.  Where the flow is smooth it is small and has
+   no preferred sign.  A particle that swings among its neighbours by a good part of
+   a radian in a step gains it at every step: this is what heats the light particle
+   of the last paragraph until the run stops.
+
+   With ``nheatbal=1`` each particle pays for its own work, as soon as the new
+   velocity is known:
+
+   .. math::
+
+      \frac{du_i}{dt}\;\rightarrow\;\frac{du_i}{dt}-{\bf a}_{{\rm hyd},i}\cdot(\bar{\bf v}_i-{\bf v}^*_i)
+
+   The kinetic and the internal energy of the half steps, those in the files,
+   together then change only by the work of the gravity, whatever the length of the
+   step.  A star whose particles are thrown together without gravity keeps their sum
+   to the last digit, where without ``nheatbal`` it moves by 1e-3.  The correction
+   needs no sum over the neighbours and takes no measurable time.  It is of the
+   second order in the step, so a flow that the steps resolve is the same.  (The
+   scheme of `Owen (2014) <https://doi.org/10.1002/fld.3912>`_ conserves the energy
+   in this way too; there the two particles of each pair share the work of the pair,
+   which needs a second pass over the pairs.)
+
+   It does not replace ``cnsteep``.  A particle that swings by more than about a
+   radian in a step throws its neighbours so far that their ``u`` cannot pay for it,
+   and the energy is lost again.  The two belong together.  In trials with light hot
+   particles in a small star (fourteen cases for each kernel) the energy moves by
+   this much, as a geometric mean:
+
+   .. list-table::
+      :header-rows: 1
+
+      * - ``nkernel``
+        - 0
+        - 1
+        - 2
+      * - ``cnsteep=0.6d0``
+        - 6.1e-3
+        - 1.4e-2
+        - 1.0e-2
+      * - ``nheatbal=1``
+        - 1.9e-3
+        - 1.0e-2
+        - 1.4e-2 (one run stops)
+      * - both
+        - 8.8e-4
+        - 2.1e-3
+        - 1.8e-3
+      * - both, ``cn1=0.4d0``, ``cn3=0.6d0``
+        - 1.2e-3
+        - 2.3e-3
+        - 1.9e-3
+
+   Nor does ``u`` become negative any more.  A hot particle whose hole opens can
+   lose more than all of its ``u`` in one step of the usual formula.  It then has no
+   pressure, and the run stops, with "NaN or infinity" or at a step of zero.  With
+   ``nheatbal=1`` a loss of more than half of ``u`` in a step is made to level off,
+   so something is always left.  Where that happens a little energy comes from
+   nothing.
+
+   With both options longer steps keep the energy as well as the short ones did:
+   ``cn1=0.4d0`` and ``cn3=0.6d0``.  They do not heat a star that settles either.
+   A polytrope of 1313 particles with ``nvpred=3``, ``cn1=0.3d0`` and ``alpha=2``
+   gains 1.0e-2 of its energy without ``nheatbal`` and loses 7e-5 with it, so the
+   limit of ``alpha*cn1`` is 0.6 here, not 0.3.  The steps and the largest
+   :math:`|\Delta E/E|` of some collisions, with the settings of
+   :doc:`faster_settings` for one GPU (A, B and C are the pairs of the last
+   paragraph, to t=6):
+
+   .. list-table::
+      :header-rows: 1
+
+      * - collision
+        - ``cnsteep=0.6d0`` alone, ``cn1`` and ``cn3`` 0.3
+        - with ``nheatbal=1``, 0.4 and 0.6
+      * - A, to t=6
+        - 4735 steps, 1.7e-5
+        - 4030 steps, 1.8e-5
+      * - B
+        - 5086 steps, 1.3e-5
+        - 3888 steps, 1.3e-5
+      * - C
+        - 4498 steps, 1.8e-5
+        - 3711 steps, 1.1e-5
+      * - A with ``rp=0.25`` to 0.2504, five runs to t=8
+        - 12296 to 15226 steps, up to 1.1e-4
+        - 9220 to 12581 steps, up to 1.1e-4
+      * - A, to t=50
+        - 46161 steps, 1.7e-5
+        - 44592 steps, 3.4e-5
+      * - such a pair relaxed before, ``rp=1.2``, to t=50
+        - 14925 steps, 3.3e-5
+        - 10651 steps, 4.6e-5
+      * - the same, ``rp=0.8``
+        - 24249 steps, 1.5e-5
+        - 15162 steps, 2.2e-5
+      * - two Suns of 99954 particles, parabolic, to t=30
+        - 4258 steps, 3.5e-5
+        - 3138 steps, 2.3e-5
+      * - nearly head on, to t=45
+        - 8266 steps, 5.0e-4
+        - 6056 steps, 5.6e-4
+      * - three Suns, to t=30
+        - 9559 steps, 3.6e-4
+        - 6885 steps, 3.2e-4
+      * - two Suns of 499860 particles, parabolic, to t=30
+        - 7133 steps, 1.9e-5
+        - 5141 steps, 2.1e-5
+
+   There is nothing to gain where a single particle sets the step.  In A one light hot
+   particle, which has sunk into the star, does it alone from t=6 to the end of the
+   run, with ``nheatbal`` and without, and it is ``cnsteep`` that limits it.
+
+   It is for ``nintvar=2`` and shared steps, without cooling; with ``nintvar=1``,
+   ``nblock=1`` or ``ncooling`` it is turned off, with a line in ``log0.sph``.  While
+   a relaxation with ``nrelax=1`` takes the heat of the viscosity away (before
+   ``treloff``) nothing is paid.  In a binary that is held (``nrelax=2`` or 3) it
+   adds less than a tenth to the little heat that such a relaxation makes.
 
    **When energy conservation is strongly violated.**  It should vary by about a percent
    or less over a run, and the trace in ``energy*.sph`` is where you see this.  If

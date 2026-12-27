@@ -906,6 +906,7 @@
       call gpu_sph_int_grav(ngravevery,gr_nev,merge(1,0,gr_line),gr_a1,gr_a2,gr_w)
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_bal(ngravbal)
+      call gpu_sph_int_heat(merge(2,nheatbal,nheatbal.eq.1 .and. nrelax.eq.1 .and. t.lt.treloff))
       call gi_vpred
       call gpu_sph_int_go(n,n_lower,n_upper,dt,dth,dthnew,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,status)
@@ -1006,6 +1007,7 @@
       call gpu_sph_int_grav(ngravevery,gr_nev+merge(0,1,gr_pred .and. gr_instep),merge(1,0,gr_line),gr_a1,gr_a2,gr_w)
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_bal(ngravbal)
+      call gpu_sph_int_heat(merge(2,nheatbal,nheatbal.eq.1 .and. nrelax.eq.1 .and. t.lt.treloff))
       call gi_vpred
       ikeep=0
       if(armed.eq.1 .and. ngrav.ge.1) then

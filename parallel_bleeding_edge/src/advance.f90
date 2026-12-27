@@ -267,6 +267,7 @@
             if(u(i).ne.0.d0) then
                uo(i)=u(i)             ! store old value of u
                u(i)=u(i)+dth*udot(i)  ! update u to half-timestep
+               if(nheatbal.eq.1 .and. u(i).lt.0.5d0*uo(i)) u(i)=0.25d0*uo(i)*uo(i)/(uo(i)-u(i))      ! (it stays positive, as in hb_heat)
             else if(udot(i).ne.0.d0) then
                write(6,*)'warning: black hole particle has udot=',udot(i),i,myrank
                if(myrank.eq.0) write(69,*)'warning: black hole particle has udot=',udot(i),i
@@ -323,6 +324,7 @@
             uo(i)=u(i)             ! store old value of u
             if(ncooling.eq.0)then
                u(i)=u(i)+dth*udot(i)  ! update u to half-timestep
+               if(nheatbal.eq.1 .and. u(i).lt.0.5d0*uo(i)) u(i)=0.25d0*uo(i)*uo(i)/(uo(i)-u(i))      ! (it stays positive, as in hb_heat)
             else
 !               ttherm=(ueq(i)-u(i))/uraddoti
                ttherm=abs(tthermal(i))
@@ -424,6 +426,8 @@
          return
       endif
 
+!     (nheatbal=1: du/dt with the velocity in the middle of the change that is made here, heatbal.f90)
+      if(nheatbal.eq.1) call hb_heat(dthnew)
 !     advance velocities:
 !$omp parallel do simd schedule(static)
       do i=1,n

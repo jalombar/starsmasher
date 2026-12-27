@@ -319,10 +319,26 @@ c     nvpred=2 or 3 (velpred.f90) is a prediction for the common step
       endif
       if(nvpred.ge.2 .and. myrank.eq.0) write(69,'(a,i0,a)') 'nvpred=',nvpred,
      $     ': the velocities are predicted from that many of the last accelerations'
-c     the force of the viscosity depends on the velocity and is predicted too: with more of it the steps must be shorter
-      if(nvpred.ge.2 .and. nav.ge.1 .and. nav.le.3 .and. alpha*cn1.gt.0.36d0 .and. myrank.eq.0) then
-         write(69,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
-         write(6,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
+c     nheatbal=1 (heatbal.f90) is about du/dt and the corrector of the common step.  With cooling u does not change by du/dt alone
+      if(nheatbal.eq.1 .and. (nblock.eq.1 .or. nintvar.ne.2 .or. ncooling.ne.0)) then
+         nheatbal=0
+         if(myrank.eq.0) then
+            write(69,'(a)') 'nheatbal=1 is only for nintvar=2, without cooling and without block steps: nheatbal=0'
+            write(6,'(a)') 'nheatbal=1 is only for nintvar=2, without cooling and without block steps: nheatbal=0'
+         endif
+      endif
+      if(nheatbal.eq.1 .and. myrank.eq.0) write(69,'(a)')
+     $     'nheatbal=1: the internal energy pays for the work of the pressure and the viscosity in every step'
+
+c     the force of the viscosity depends on the velocity and is predicted too: with more of it the steps must be shorter, less so with nheatbal=1
+      if(nvpred.ge.2 .and. nav.ge.1 .and. nav.le.3 .and. myrank.eq.0) then
+         if(nheatbal.ne.1 .and. alpha*cn1.gt.0.36d0) then
+            write(69,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
+            write(6,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
+         else if(nheatbal.eq.1 .and. alpha*cn1.gt.0.66d0) then
+            write(69,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.66: take cn1=0.6/alpha=',0.6d0/alpha
+            write(6,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.66: take cn1=0.6/alpha=',0.6d0/alpha
+         endif
       endif
 
 c     ngravbal=1: no net force and no net torque from the gravity (gravbal.f90).  The sums are over all the particles, in one process; the direct sum has nothing to take away, and

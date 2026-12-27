@@ -233,6 +233,16 @@ something changed.  These tell you whether the answer is right.
        (measured: 0.26 and 0.09), and those of ``4`` at 0.60 at most 1.5 times those of ``3`` at
        0.45 (measured: 0.95); with a GPU build the tree on the GPU agrees with the one on the CPUs
        to 1% of the error of the tree; 2 and 5 are refused.
+   * - ``heat_balance``
+     - ``nheatbal = 1``.  Without gravity the sum of the kinetic and the internal energy of the half steps stays the same to
+       1e-12 of itself, in a polytrope that flies apart and in a star whose particles are thrown together, with the three
+       kernels, with ``cn1`` up to 0.5, with ``nvpred`` 1, 2 and 3, with ``nav = 4`` and with two ranks; on a GPU too, with
+       one device and with two (to 1e-6 in single precision).  Without the option it moves by 3e-5 to 1e-3.  With the light
+       hot particle of ``steep_step`` the energy holds at least three times better than without the option, and in a hot
+       bubble that flies apart the internal energy stays positive.  The bytes are the same with 1 and 3 threads, for
+       ``nheatbal = 0`` those of a run without the option, and a run that starts from the checkpoint of another ends as that
+       one.  On a GPU a step that the device ends has the bytes of one that the CPU ends.  With block steps and with
+       ``nintvar = 1`` the run is the one with ``nheatbal = 0``; 2 is refused.
    * - ``hnewton``
      - An unrelaxed polytrope with ``hnewton = 3.d-4``: the smoothing lengths of the first step differ from
        those of the default by less than its tolerance (2e-6 of themselves), the energy moves as much, and
