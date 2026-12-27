@@ -27,6 +27,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `virial` | A relaxed n=1.5 polytrope satisfies `W = -3/(5-n) GM^2/R` and `U = -W/2`. |
 | `energy` | Total energy is conserved over the run to within a tolerance. |
 | `quiet` | A relaxed star stays put: kinetic energy stays negligible. |
+| `held_pair` | The particles of a held pair of two equal stars (`nrelax=2`) keep their velocities from one step to the next, in the three directions. |
 | `ranks` | The answer does not depend on how many MPI ranks are used. |
 | `cpu_gpu` | The CPU and GPU builds agree. |
 | `block_cpu_gpu` | With block timesteps, where gravity is computed on the active particles only, the CPU and GPU builds agree. |

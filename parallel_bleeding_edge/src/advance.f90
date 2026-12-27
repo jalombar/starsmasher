@@ -357,7 +357,7 @@
             uo(i)=0.5d0*(uo(i)+uo(i+n1))
             vxo(i)=0.5d0*(vxo(i)-vxo(i+n1))
             vyo(i)=0.5d0*(vyo(i)-vyo(i+n1))
-            vzo(i)=0.5d0*(vzo(i)-vzo(i+n1))
+            vzo(i)=0.5d0*(vzo(i)+vzo(i+n1))
 
             x(i+n1)=-x(i)
             vx(i+n1)=-vx(i)
@@ -379,7 +379,7 @@
             uo(i+n1)=uo(i)
             vxo(i+n1)=-vxo(i)
             vyo(i+n1)=-vyo(i)
-            vzo(i+n1)=-vzo(i)
+            vzo(i+n1)=vzo(i)
          enddo
       endif
 
