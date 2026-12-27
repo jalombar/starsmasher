@@ -350,6 +350,10 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       real*8 dt2,vpax(*),vpay(*),vpaz(*),vqax(*),vqay(*),vqaz(*)
       end
 
+      subroutine gpu_sph_prec(iprec)
+      integer iprec
+      end
+
       subroutine gpu_sph_tree_grid(on)
       integer on
       end

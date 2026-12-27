@@ -74,7 +74,7 @@ c     weight, so any thread can do any particle once rho(i) is known.
       real*8 gmaxdev
       real*8 pgas,prad
       real*8 rhocgs,ucgs,beta1,temperature,gam1,useeostable
-      real*8 ptab,dlpr,dlpu,eps
+      real*8 ptab,dlpr,dlpu,eps,cquick(3)
       parameter(eps=0.01d0)
       integer i
 
@@ -91,7 +91,16 @@ c     p=(gam-1)*rho*u, so p/rho^2=(gam-1)*u/rho
 c     block steps: only active particles and refreshed neighbours need P
          if(nblock.eq.1 .and. nblockfull.eq.0 .and.
      $        .not.(actblk(i).or.refblk(i))) return
-         if(u(i).ne.0.d0) then
+         if(u(i).ne.0.d0 .and. nintvar.eq.2 .and. nav.ne.4 .and.
+     $        ngpusphprec.gt.0) then
+c     the operations of the GPU, where it makes the sums in single precision
+            call eos_quick_const(cquick)
+            call eos_quick(cquick,rho(i),u(i),1.d0/meanmolecular(i),
+     $           por2(i),tempcache(i))
+            tmemo_u(i)=u(i)
+            tmemo_rho(i)=rho(i)
+            tmemo_mu(i)=meanmolecular(i)
+         else if(u(i).ne.0.d0) then
             rhocgs=rho(i)*munit/runit**3.d0
             if(nintvar.eq.3) then
 c     ln A is stored.  Inverting it for the temperature has no closed form,

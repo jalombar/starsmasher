@@ -194,14 +194,30 @@ GPU, the GPU calculates it instead of waiting for the CPUs, if the time steps ar
 the CPUs.  For a few particles the GPU cannot be sure of the last bit of the temperature, and
 it leaves those to the CPUs.
 
-Pair forces in single precision
--------------------------------
+Single precision
+----------------
 
-With ``ngpusphprec = 1`` the pair terms of the forces are calculated in single precision,
-although the separations are still formed, and the terms still added, in double precision.
-The accelerations then differ from those of the default by a relative amount of order
-:math:`10^{-6}`.  This option is never chosen automatically.  The tolerances that it is
-tested against are those of the test ``gpu_mixed`` (see :doc:`../test_suite`).
+Most GPUs are much slower in double precision than in single precision.  ``ngpusphprec``
+determines which sums over neighbors are done in single precision:
+
+* With ``ngpusphprec = 1`` the pair forces and the divergence and curl of the velocity are
+  calculated in single precision.
+* With ``ngpusphprec = 2`` the smoothing lengths and the densities are calculated in single
+  precision as well.
+
+Each position is stored as the sum of two single-precision numbers, so that the separation of
+two particles is accurate wherever they are.  The time integration, the pressure and the
+energies remain in double precision.  The accelerations differ from those of the default by a
+relative amount of order :math:`10^{-6}`.  The results are still the same every time, with any
+number of threads.
+
+The GPU finds the temperature of the gas with fewer operations, and the CPUs then do the same.
+The last digits therefore change in a run without a GPU as well.
+
+This option is never chosen automatically.  The tolerances that it is tested against are those
+of the test ``gpu_mixed`` (see :doc:`../test_suite`).  If the neighbor lists do not fit in the
+memory set aside for them, the smoothing lengths are solved for again with more memory, and a
+message is written to the standard error.
 
 Waiting threads
 ---------------
@@ -218,7 +234,8 @@ The following parameters in ``sph.input`` compare the GPU results with those of 
 Both calculations are done, so these runs are slow.
 
 * ``ngpusphcheck = 1`` checks the smoothing lengths, densities, sums and neighbor lists,
-  and stops the run at the first value that is not identical.
+  and stops the run at the first value that is not identical.  It cannot be used with
+  ``ngpusphprec = 2``.
 * ``ngpusphcheck = 2`` checks the pair forces, and writes the size of the differences to
   ``log0.sph`` at each evaluation.  The run continues with the CPU results.
 * ``ngpusphcheck = 3`` does both.
@@ -266,5 +283,9 @@ The following environment variables are for timing and testing the code.
   it has the smoothing lengths.  ``STARSMASHER_TREE_NODES``, ``STARSMASHER_TREE_POOL`` and
   ``STARSMASHER_TREE_STACK`` limit the memory for the tree, to test what happens when it is
   not sufficient.
+* With ``ngpusphprec = 2``, ``SPHGPU_NOROOM=K`` makes the Kth solution for the smoothing lengths
+  run out of memory for the neighbor lists.  ``SPHGPU_NOOWNEARLY=1`` calculates the divergence
+  and curl of the velocity after the smoothing lengths instead of along with them, and
+  ``SPHGPU_NOFORM=1`` takes the kernel from its tables instead of from its formula.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
