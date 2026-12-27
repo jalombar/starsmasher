@@ -166,6 +166,9 @@ bit, those of the construction by levels.  With 8 threads the pericentre of the 
 from 12.1 to 11.1 ms (-9%) on an L40S and from 14.5 to 12.7 ms (-12%) on an H100, the star of 499860
 particles from 22.7 to 21.3 ms (-6%) on an L40S.
 
+With one GPU that has the SPH too, the particles that the visit reads (positions, masses and smoothing lengths, in the order of the tree) are put together by the GPU, which holds them, and the CPUs give it only the order
+and the nodes.  The bits are the same (``SPHGPU_NOTREESRC=1`` gives back the way through the CPUs, for comparisons).
+
 As the tree on the CPUs, the tree on the GPUs does not conserve the momentum and the
 angular momentum exactly, and conserves the energy as well as the direct sum does.  Use
 one process with the OpenMP build: every process builds the whole tree, so one process

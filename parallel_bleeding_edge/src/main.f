@@ -14,7 +14,7 @@ c *****************************************
 
       real*8 xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
       common/centersofmass/xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
-      integer i,ierr,nbld,nreu
+      integer i,ierr,nbld,nreu,nvis,ndvis
       common /jumpcomm/ tjumpahead,rjump,rjumpfactor,rjumppercent,
      $     reentryfactor
       logical autotf,autojump
@@ -121,8 +121,10 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
             if(myrank.eq.0) then
                write (69,*) 'main: end of integration, t=',t,tf
                call gi_report
+               call gt_report(nbld,nreu,nvis,ndvis)
+               if(ndvis.gt.0) write(69,'(a,i0,a,i0,a)') 'gravity: the device made the particles of ',ndvis,' of the ',nvis,
+     $              ' visits of the tree'
                if(ngravrebuild.gt.1) then
-                  call gt_report(nbld,nreu)
                   write(69,*) 'gravity: the structure of the tree was made',nbld,' times and kept for',nreu,' calls (ngravrebuild=',
      $                 ngravrebuild,')'
                endif

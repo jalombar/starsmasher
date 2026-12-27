@@ -148,6 +148,14 @@ something changed.  These tell you whether the answer is right.
        same with 4 threads and with ``ngravoverlap`` 0 and 1, ``log0.sph`` counts the steps that
        kept the structure, a run that starts from the checkpoint of step 1000 gives the last dump
        of the run that went on (``k`` 1 and 3), ``-1`` gives the bytes of 16 and says so in ``log0.sph``, and 0 and 17 are refused.
+   * - ``gravity_device``
+     - The device makes the particles of the visit of the gravity tree from what it holds: an
+       unrelaxed polytrope gives the bytes of the run with ``SPHGPU_NOTREESRC`` (the CPUs make
+       them), with 1 and 4 threads, with the construction of the tree never or always interrupted
+       (``SPHGPU_TREESPLIT``), with ``ngravorder = 4``, ``ngravrebuild = 4`` and
+       ``ngravevery = 4``, with particles left to the CPU, with heavy leaves and in a relaxation, and
+       ``log0.sph`` counts the visits made so; with a point particle, block steps or two devices
+       there are none, and the bytes are the same.
    * - ``gravity_every``
      - ``ngravevery = k`` finds the gravity in one step of every ``k`` at most and predicts it in
        the others: ``k = 1`` gives the bytes of the default; with ``k = 4`` the energy is kept to

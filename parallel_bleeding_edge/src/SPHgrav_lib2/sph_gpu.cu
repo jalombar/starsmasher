@@ -2762,6 +2762,20 @@ __global__ void k_fpack(int n, const double *x, const double *y, const double *z
   vel[i] = make_d4(vx[i], vy[i], vz[i], u[i]);
 }
 
+// The particles of the tree of the gravity as its visit reads them (gpu_tree_src_ in grav_tree_gpu.cu), at the places that gind (from 1) gives them: the position from (ox,oy,oz) as two floats, the mass
+// and 2h.  The operations are those of gpu_visit_pack and visit_hfill in gravtree.f90, so the bits are too.
+__global__ void k_tree_fill(int n, const int *gind, const D4 *pos, const int *inv, const SphOut *out, double ox, double oy, double oz, float4 *pa, float4 *pb)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int p = gind[i] - 1;
+  const D4 q = pos[p];
+  const double dx = q.x - ox, dy = q.y - oy, dz = q.z - oz;
+  const float hx = (float)dx, hy = (float)dy, hz = (float)dz;
+  pa[i] = make_float4(hx, hy, hz, (float)q.w);
+  pb[i] = make_float4((float)(dx - (double)hx), (float)(dy - (double)hy), (float)(dz - (double)hz), (float)(2.0 * out[inv[p]].hp));
+}
+
 __global__ void k_fcontig(int nt, int p0, int *tp, int *tiw)
 {
   const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4097,6 +4111,17 @@ void ahead_rest(Dev &d, FDev &f, FView &V, int nflag, size_t o_prec, size_t o_pi
   g_fa.later = m > 0;
 }
 
+// The gravity that is started from the forces (EosState::late) needs the particles of this step: tsrc_n is their number while the device holds the positions, the masses and the final smoothing
+// lengths of all of them (f.pos, and d.out through f.inv), tsrc_ev what has to be waited for (0: nothing): the records of the particles that the CPU solved are put right by kernels of this call, on a
+// stream that may still have work of its own (tsrc_eva; with the forces in advance g_fa.evp).  SPHGPU_NOTREESRC=1 turns it off (the same bits).
+int tsrc_n = 0;
+cudaEvent_t tsrc_ev = 0, tsrc_eva = 0;
+bool tsrc_enabled()
+{
+  static const bool e = getenv("SPHGPU_NOTREESRC") == NULL;
+  return e;
+}
+
 // (the sort may go on without the terms of the places that were left; the scatter and the copy of the results wait for them)
 void ahead_join(cudaStream_t st)
 {
@@ -4948,6 +4973,12 @@ extern "C"
 #endif
         }
         if (mk) mark("f places", st);
+        if (ndev == 1)
+        {
+          // (what the tree of the gravity reads is there: see tsrc_ev)
+          if (!tsrc_eva) CK(cudaEventCreateWithFlags(&tsrc_eva, cudaEventDisableTiming));
+          CK(cudaEventRecord(tsrc_eva, st));
+        }
         if (f.fastdp < 0)
         {
           // does the device make double precision at a good fraction of single (see the use of k_fkeys)?
@@ -5132,7 +5163,13 @@ extern "C"
       const bool late = eos && g_eos.late;
       if (late)
       {
+        if (useb && ndev == 1 && !cmp && contig && !blocks && p0 == 1 && nt == n)
+        {
+          tsrc_n = n;
+          tsrc_ev = !ahead ? tsrc_eva : g_fa.later ? g_fa.evp : 0;
+        }
         (*g_eos.grav)();
+        tsrc_n = 0;
         if (!g_it.arm.armed) g_it.early_ok = false;
       }
       if (g_it.early_ok)
@@ -5362,6 +5399,33 @@ extern "C"
     if (!g_ready || !g_rhoh_queued || g_dev.size() != 1) return;
     if (e) { *yes = atoi(e) != 0; return; }
     *yes = cudaEventQuery(g_dev[0].evC[0]) == cudaSuccess;      // (an error is found again, and reported, by the wait for the results)
+  }
+
+  // The tree of the gravity (gravtree.f90) asks whether the device can make the particles of the visit.  ok=2: it holds those of now (while gpu_sph_forces_ calls the gravity); 1: it will, if the forces of
+  // this step go as they should; 0: no
+  void gpu_sph_tree_src_(int *n, int *ok)
+  {
+    *ok = 0;
+    if (!tsrc_enabled() || !g_ready || g_dev.size() != 1) return;
+    *ok = tsrc_n == *n ? 2 : 1;
+  }
+
+  // The particles of the visit (gpu_tree_launch_), queued on the stream of the tree library, the default one
+  void gpu_sph_tree_fill_(int n, const int *gind, const double *org, float4 *pa, float4 *pb)
+  {
+    try
+    {
+      if (tsrc_n != n) throw SphError(3, "the particles of the tree of the gravity are not on the device");
+      if (tsrc_ev) CK(cudaStreamWaitEvent(0, tsrc_ev, 0));
+      k_tree_fill<<<nblocks(n, 256), 256>>>(n, gind, g_fdev[0].pos, g_fdev[0].inv, g_dev[0].out, org[0], org[1], org[2], pa, pb);
+      CK(cudaGetLastError());
+    }
+    catch (const SphError &e)
+    {
+      fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
+      fflush(stderr);
+      exit(EXIT_FAILURE);
+    }
   }
 
   // The order of the tree of the gravity of this step: gind of gravtree.f90 (the particle, from 1, at each place of the tree).  Only the address is kept: the integration on the device copies
