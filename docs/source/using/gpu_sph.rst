@@ -36,7 +36,7 @@ evaluations by itself, and when at most three threads of its warp are not done t
 the terms of the sum are made at once and added in the order of the index, so the sums and the results are the same bits.  On an L40S the kernel takes 28 to 65% less time on dumps of the code (29% at the 500000-particle star, 55% at the pericentre of the collision), on an H100 9 to 49% less (33% at the pericentre).
 
 A particle with more than 128 candidates (one heated by the shock, with a large smoothing length, beside a dense region: some tens of them in a step while two stars collide) has 32 threads for itself: they make the terms of
-its sums at once and add them in the order of the index, so the bits are those of the CPU.  There is room for 2048 candidates (4096 in single precision, see below).
+its sums at once and add them in the order of the index, so the bits are those of the CPU.  There is room for 2048 candidates (4096 in single precision, where a particle with more of them has a kernel of its own: see below).
 The candidates are the particles within the search radius and a margin of 4%; when they are too many for the room the search is made again with a margin of 0.2%, which leaves out the most distant ones (a particle
 thrown out beside a dense star can have 1700 neighbours and more than 4096 candidates).
 
@@ -345,7 +345,12 @@ organized in another way as well:
   smoothing length are computed from their polynomials; with ``hfloor`` other than 0 or with another ``nkernel`` they are read from the tables, as the CPU does.
 * The lists of the neighbours have room for 128 of them for each particle, on average.  If they do not fit (many neighbours, or an ``hfloor`` larger than most of the smoothing lengths) the smoothing lengths are found again with
   more room, and a line of the error output says so.  The results do not depend on the room.  (In double precision the particles that find none are left to the CPU, which gives the same bits.)
-  The CPU solves a particle with more than 4096 candidates, in double precision here too: the last digits depend on which particles these are, and that depends on their positions only.
+* A particle with more than 4096 candidates has 256 threads, and its candidates are in the memory of the device, where there is room for all the particles.  The gas that a collision throws out thins until the
+  sphere of a particle far from everything has to reach a star to find its neighbours: at the edge, where they count for next to nothing, it then has thousands of them, in the end the whole star.  Such particles stay
+  for the rest of the run.  When the CPU solved them all the particles had to come back from the device at each step.  A collision of 150114 particles in all takes 183 s on an L40S from ``t = 755`` to ``t = 2000``, and
+  took 515 s when the CPU solved them: 2.1 ms a step at ``t = 1900`` instead of 8.6.  A line of ``log0.sph`` counts them.  The memory for it (up to 128 MB) is asked for when a run meets the first one.  The CPU solves them,
+  in double precision, with several devices or ranks and with ``SPHGPU_NOHUGE = 1``: the last digits depend on which particles these are, and that depends on their positions only.  It also solves them from the moment
+  in which their lists do not fit on the device any more, for the rest of the run (a line of the error output says so).
 * Each particle makes both terms of its pairs, its own and the one that the other particle has, and no list of the reactions has to be sorted.  The few pairs that only one of the two has among its neighbours (2 to 12 in a hundred)
   give their reaction to sums in fixed point, which do not depend on the order in which the terms arrive.
 * With ``ngravdevtree = 1`` a run takes about 3.3 kB of the memory of the device for each particle, 4.6 GB for 1.4 million.
@@ -386,7 +391,7 @@ Checking and measuring
   ``SPHGPU_NORATE`` (the gravity predicted by the CPUs with ``ngravevery``), ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance), ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
   ``SPHGPU_NOOWNEARLY`` (``div v`` and ``curl v`` made after the smoothing lengths and not with them), ``SPHGPU_NOSTART`` and ``SPHGPU_NOENDONE`` (more kernels at the start and at the end of a step in place of one),
   each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates (with ``ngpusphprec = 2`` it is the room for each particle at the start of the run, which then
-  grows), ``SPHGPU_MANYCAP=K`` makes the search with the small margin for the particles with more than K candidates, ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
+  grows), ``SPHGPU_MANYCAP=K`` makes the search with the small margin for the particles with more than K candidates, ``SPHGPU_HUGE=K`` gives 256 threads to all those with more than K (with ``ngpusphprec = 2``), ``SPHGPU_NOROOM=K`` makes the K-th solve in single precision find no room, so that it is done again, ``SPHGPU_LISTMAX=K`` leaves no memory for more than K places in the lists for each particle, and ``STARSMASHER_TREE_NODES``, ``_POOL``, ``_STACK`` and ``_HEAVY`` change the room of the gravity tree on the GPU.
 * ``SPHGPU_ERROR=K`` (a test of the code, not for a run): the K-th call of the forces ends with an error, like the one of a device without memory (``-K``: the K-th call of the smoothing lengths).  The CPUs make the
   smoothing lengths and the forces from there on, as after any error of CUDA.  ``SPHGPU_LATEERROR=K``: the error comes when the GPU has already begun the next step.  The neighbour lists of this one are
   lost then, and the run stops; started again in the same directory it goes on from the last checkpoint.

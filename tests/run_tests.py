@@ -789,6 +789,11 @@ def far_points(x):
     rng = random.Random(11)
     return [[c * (rng.uniform(0.4, 0.8) / math.sqrt(sum(v * v for v in q)) if k % 200 == 0 else 1) for c in q] for k, q in enumerate(x)]
 
+def lost_points(x):
+    """One particle in 1000 at 5 to 50 radii of the star: its sphere holds nearly all of it."""
+    rng = random.Random(12)
+    return [[c * (rng.uniform(1, 10) / math.sqrt(sum(v * v for v in q)) if k % 1000 == 0 else 1) for c in q] for k, q in enumerate(x)]
+
 def clumped(x):
     """The 40, 150 and 400 particles nearest to three points, drawn 5 times nearer to them."""
     x = [list(q) for q in x]
@@ -952,11 +957,15 @@ def t_gpu_many(ctx):
     bits: the run that leaves particles to them (SPHGPU_NOMANY=1) must make the same steps with the same energies to 2e-6, and so must the one with the small margin (SPHGPU_MANYCAP).  So lists that find no room are not left to them there: the room grows and the call is
     made again.  The dumps must have the same bytes when the room is small at the start (SPHGPU_MANYROOM), and a star with 140 neighbours for each particle, more than there is room for, must give the same bytes in every
     run: also with one thread, with the particles copied to the CPUs at every step (SPHGPU_NOKEEP) and when a solve in the middle of the run finds no room (SPHGPU_NOROOM).
+    A third snapshot has particles so far from the star that they have more than 4096 candidates.  In single precision 256 threads solve them, none is left to the CPUs after the first step, and the dumps are the same bytes with one
+    thread, with a small room, with small chunks, with SPHGPU_NOKEEP, with SPHGPU_NOOWNEARLY and when a solve is made again (SPHGPU_NOROOM); when the CPUs solve them (SPHGPU_NOHUGE=1) the run makes the same steps with the same energies to 2e-6 (2e-5 with the fast settings).  The
+    256 threads solve all those with more than 200 candidates too (SPHGPU_HUGE), and give the energies of the 32 threads to 2e-6.
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf='0.1d0', dtout='0.05d0', hnewton='0.d0')
-    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_MANYCAP', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'SPHGPU_NOROOM', 'SPHGPU_NOKEEP')
+    names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_MANYCAP', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'SPHGPU_NOROOM', 'SPHGPU_NOKEEP', 'SPHGPU_NOHUGE', 'SPHGPU_HUGE', 'SPHGPU_CHUNK', 'SPHGPU_NOOWNEARLY',
+                 'SPHGPU_LISTMAX')
     saved = {k: os.environ.get(k) for k in names_env}
     def go(tag, start=None, env={}, threads=None, **kw):
         for k in names_env:
@@ -969,8 +978,16 @@ def t_gpu_many(ctx):
         f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
         if p.returncode != 0 or not f:
             raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
-        m = re.search(r'more than 128 candidates: (\d+); particles left to the CPUs: (\d+)', open(os.path.join(d, 'log0.sph'), errors='replace').read())
-        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else None, (p.stdout + p.stderr).count('the neighbour lists did not fit')
+        log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+        m, q = re.search(r'more than 128 candidates: (\d+); particles left to the CPUs: (\d+)', log), re.search(r'solved by k_huge: (\d+)', log)
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else None, (p.stdout + p.stderr).count('the neighbour lists did not fit'), int(q.group(1)) if q else 0
+    def apart(a, b):
+        # how far the smoothing lengths and the densities of two dumps are from each other, at most: those of the particles outside the star, and all
+        def state(data):
+            n, step, at = struct.unpack_from('<i', data, 4)[0], struct.calcsize(PART_FMT) + 8, struct.unpack_from('<i', data, 0)[0] + 12
+            return [struct.unpack_from('<6d', data, at + k * step) for k in range(n)]
+        d = [(p[0] ** 2 + p[1] ** 2 + p[2] ** 2 > 1.0, max(abs(p[4] - q[4]) / p[4], abs(p[5] - q[5]) / p[5])) for p, q in zip(state(a), state(b))]
+        return max([e for out, e in d if out] or [0.0]), max(e for out, e in d)
     out = []
     try:
         first, margin = go('start')[1][0][1], False
@@ -1012,6 +1029,39 @@ def t_gpu_many(ctx):
                                % (name, room, b[3], 'the same' if a[1] == b[1] else 'others', b[2], a[2]))
         if not margin:
             raise Fail('single precision: SPHGPU_MANYCAP=130 changed no bit, so the search with the small margin was not made')
+        fast = dict(ngravtree=2, ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1, ngravbal=1)
+        for name, start, forced, kw in (('lost', moved(first, lost_points), {}, {}), ('lost fast', moved(first, lost_points), {}, fast), ('far fast', moved(first, far_points), {'SPHGPU_HUGE': '200'}, fast),
+                                        ('clumps', moved(first, clumped), {'SPHGPU_HUGE': '200'}, {})):
+            tag, kw, a = 'huge_' + name.replace(' ', '_'), dict(kw, ngpusph=7, ngpusphprec=2), None
+            for sub, threads, env in (('', 4, {}), ('one thread', 1, {}), ('small room', 4, {'SPHGPU_MANYROOM': '40'}), ('small chunks', 4, {'SPHGPU_CHUNK': '1024'}), ('copied', 4, {'SPHGPU_NOKEEP': '1'}),
+                                      ('div v later', 4, {'SPHGPU_NOOWNEARLY': '1'}), ('made again', 4, {'SPHGPU_NOROOM': '9'})):
+                b = go('%s_%s' % (tag, sub.replace(' ', '_')), start, dict(env, **forced), threads, **kw)
+                a = a or b
+                if b[1] != a[1] or b[4] == 0 or b[4] != a[4] or b[2] is None or b[2] != a[2]:
+                    raise Fail('%s, %s: the dumps are %s, %d particles solved by the 256 threads (%d in the first run), %s with many candidates and left to the CPUs'
+                               % (name, sub, 'the same' if a[1] == b[1] else 'others', b[4], a[4], b[2]))
+            # against the 32 threads (forced) or the CPUs.  (Places that differ in the last digits make another tree of the gravity when it is built again, as the fast settings do in the middle of
+            # the run: the energies then differ by a few 1e-6)
+            b, limit = go(tag + '_without', start, {'SPHGPU_NOHUGE': '1'}, 4, **kw), 2e-5 if name == 'lost fast' else 2e-6
+            off = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(a[0][0][4])
+            # (in the first step the smoothing length of a particle that was moved is that of the place it comes from, too far from the new one for the solve: the CPUs make it then, with these
+            # threads or without them)
+            if abs(len(a[0]) - len(b[0])) > 1 or off > limit or b[4] != 0 or b[2] is None or (b[2][1] != a[2][1] if forced else a[2][1] > 10 or b[2][1] <= a[2][1]):
+                raise Fail('%s, SPHGPU_NOHUGE=1: %d rows instead of %d, the energies differ by %.1e, %s particles with many candidates and left to the CPUs (%s with the 256 threads), %d solved by the 256 threads'
+                           % (name, len(b[0]), len(a[0]), off, b[2], a[2], b[4]))
+            # (a particle far from the star has next to no energy: its smoothing length and its density must be right too.  The others, solved in single precision from places with other last digits,
+            # are found to the tolerance of the solve)
+            far, near = apart(a[1][-1][1], b[1][-1][1])
+            if far > 1e-7 or near > 1e-4:
+                raise Fail('%s, SPHGPU_NOHUGE=1: the smoothing lengths and the densities differ by %.1e outside the star and by %.1e in all' % (name, far, near))
+            out.append('%s: %d solved by 256 threads in %d rows, the same %d dumps in every run, energies within %.1e, h and rho within %.1e of those without them (%.1e outside the star)'
+                       % (name, a[4], len(a[0]), len(a[1]), off, near, far))
+            if not forced:
+                # there is no more room for the lists than at the start: the CPUs make those particles from the first of them on, as with SPHGPU_NOHUGE=1
+                c = go(tag + '_no_room', start, {'SPHGPU_MANYROOM': '40', 'SPHGPU_LISTMAX': '40'}, 4, **kw)
+                if c[4] != 0 or c[2] != b[2] or c[0] != b[0] or c[1] != b[1]:
+                    raise Fail('%s, no room for the lists: %d solved by the 256 threads, %s left to the CPUs (%s with SPHGPU_NOHUGE=1), the energies are %s, the dumps are %s'
+                               % (name, c[4], c[2], b[2], 'the same' if c[0] == b[0] else 'others', 'the same' if c[1] == b[1] else 'others'))
         crowd = dict(ngpusph=7, ngpusphprec=2, ngravtree=2, nnopt=100, nkernel=2, n=4000, tf='0.3d0', dtout='0.05d0')
         for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1, ngravbal=1))):
             tag, a = name.replace(' ', '_'), None

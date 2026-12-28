@@ -1198,10 +1198,11 @@
 !     the particles that had more candidates than one thread of the device takes, to log0.sph at the end of the run
       subroutine gpusph_report
       include 'starsmasher.h'
-      integer(8) s(2)
+      integer(8) s(3)
       if(gs_state.ne.1 .or. myrank.ne.0) return
       call gpu_sph_many_stats(s)
       write(69,'(a,i0,a,i0)') 'ngpusph: particles with more than 128 candidates: ',s(1),'; particles left to the CPUs: ',s(2)
+      if(s(3).gt.0) write(69,'(a,i0)') 'ngpusph: those of them with thousands of candidates, solved by k_huge: ',s(3)
       call gpu_sph_order_stats(s)
       if(s(2).gt.0) write(69,'(a,i0,a,i0)') 'ngpusph: steps that put the particles in the order of the curve: ',s(1),&
            '; steps that kept the order of before (ngravrebuild): ',s(2)

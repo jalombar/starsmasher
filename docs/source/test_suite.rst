@@ -163,7 +163,10 @@ something changed.  These tell you whether the answer is right.
        (``SPHGPU_NDEV``) and with room for few of the lists or for none (``SPHGPU_MANYROOM``) and with the small margin of the search (``SPHGPU_MANYCAP``), each with ``SPHGPU_NOMANY = 1`` too, which leaves those
        particles to the CPUs: the energies and the dumps are the same bytes, and ``log0.sph`` counts the particles.  In single precision (``ngpusphprec = 2``) the room for the lists grows when they do not
        fit: the dumps are the same bytes with a small room at the start, and for a star with 140 neighbours for each particle also with one thread, with ``SPHGPU_NOKEEP = 1`` and
-       when a solve in the middle of the run finds no room (``SPHGPU_NOROOM``).
+       when a solve in the middle of the run finds no room (``SPHGPU_NOROOM``).  Particles so far from the star that they have more than 4096 candidates are solved by 256 threads: none is left to the
+       CPUs after the first step, the dumps are the same bytes with one thread, a small room, small chunks (``SPHGPU_CHUNK``), ``SPHGPU_NOKEEP = 1``, ``SPHGPU_NOOWNEARLY = 1`` and a solve that is made again, and the energies are within 2e-6 of those of the run whose CPUs solve
+       them (``SPHGPU_NOHUGE = 1``; 2e-5 with the settings for shorter runs), the smoothing lengths and the densities within 1e-4 (1e-7 outside the star).  So are those of the 256 threads for all the particles with more than 200 candidates
+       (``SPHGPU_HUGE``).  Without memory for their lists (``SPHGPU_LISTMAX``) the CPUs solve them, and the energies and the dumps are the bytes of ``SPHGPU_NOHUGE = 1``.
    * - ``gpu_direct``
      - With one device the results go straight to the arrays of the CPU: an unrelaxed polytrope gives the bytes of ``SPHGPU_NODIRECT = 1`` with 1 and 4 threads, with
        ``ngravorder = 4``, ``ngravrebuild``, ``nvpred`` 2 and 3 and ``hnewton``, with the forces in single precision, with particles left to the CPU, with the switches of the

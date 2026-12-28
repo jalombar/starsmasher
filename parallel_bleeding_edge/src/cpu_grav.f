@@ -765,6 +765,7 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       integer*8 s(*)
       s(1)=0
       s(2)=0
+      s(3)=0
       return
       end
 
