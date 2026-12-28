@@ -331,6 +331,7 @@ c     exactly as main.f would have done on crossing treloff.
          
          if(nchk.ne.ntot) stop 'init: problem with dump file ???'
          if(nnotfinite().gt.0) call notfinite('restartrad.sph')
+         call startkernel('restartrad.sph')
          
          if(myrank.eq.0) write(69,*) 'about to call stride_setup'
          
@@ -806,7 +807,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       starmass=1d0 ! mass of the polytrope to build, in solar masses
       starradius=1d0 ! radius of the polytrope to build, in solar radii
       ncooling=0 ! 0 if no cooling, otherwise radiative cooling
-      nkernel=2 ! smoothing kernel: 0=cubic spline, 1=Wendland 3,3, 2=Wendland C4
+      nkernel=2 ! smoothing kernel: 0=cubic spline, 1=Wendland 3,3, 2=Wendland C4. Stars must go on with the kernel that they were relaxed with (until August 2024 the default was 0): a run warns when the densities in the files that it starts from are those of another one
       ngravhilo=1 ! GPU gravity only: 1 sends each position to the card as a float plus the float's remainder, so separations keep single precision however far the pair is from the reference point (the gas centre of mass), and with block timesteps the rounding of a pair's force cancels between its two particles.  0 sends the float alone, at the same cost for the whole system and about 15% less for the active particles of block steps, but a star far from that point loses digits in its close separations, and with nblock=1 momentum and angular momentum drift
       ngravtree=0 ! gravity solver.  0: direct sum, on the gpus if there are any.  1: tree on the cpus, O(N log N), using the threads of every rank and no gpu.  2: the same tree walked on the gpus (CUDA build, nleafgrav<=32).  -1: chosen once from the number of particles N and the gpus: see ngravtreeauto.  The tree needs nselfgravity=1 (set when it is used) and does not conserve momentum and angular momentum to machine precision
       ngravtreeauto=299000 ! ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  Measured on one kind of node (63 cores, Blackwell gpus): other hardware may need another value
@@ -1240,11 +1241,98 @@ c     The condition is the one main.f uses to decide whether a jump can happen.
       endif
       end
 ************************************************************************
+      subroutine startkernel(files)
+c     A snapshot does not say which smoothing kernel it was made with, and
+c     the default has changed (nkernel=2 since August 2024, 0 before).  With
+c     another kernel all the densities are others at once, and a star that was
+c     at rest is not any more.  The densities in the file tell which kernel it
+c     was: those of some of the particles, spread over the file, are summed
+c     again here with each of the three, from the places and the smoothing
+c     lengths in it.  If they are those of another kernel than nkernel there
+c     is a warning; the run goes on with nkernel as it is.
+c     files: where the particles come from, for the text.
+      include 'starsmasher.h'
+      character(len=*) files
+      integer, parameter :: ntry=200
+      real*8, parameter :: same=3.d-4
+      integer i,j,k,it,iu,nseen,nfit(0:2),kfile
+      real*8 h2,r2,uh,change,sums(0:2)
+      logical fits(0:2)
+      character*3 iname
+      common /inittcom/ iname
+      real*8, external :: w,w332h,wc42h
+      if(myrank.ne.0 .or. periodic) return
+c     (these make the particles themselves)
+      if(files.ne.'restartrad.sph' .and. (iname.eq.'1es' .or.
+     $     iname.eq.'1mc' .or. iname.eq.'erg' .or. iname.eq.'meq' .or.
+     $     iname.eq.'grs' .or. iname.eq.'txt')) return
+      nseen=0
+      nfit=0
+      change=0.d0
+!$omp parallel do private(i,j,k,h2,r2,uh,sums,fits) schedule(dynamic)
+!$omp& reduction(+:nseen,nfit,change)
+      do it=1,ntry
+         i=1+int((it-0.5d0)*ntot/ntry)
+         if(u(i).eq.0.d0 .or. .not.rho(i).gt.0.d0
+     $        .or. .not.hp(i).gt.0.d0) cycle
+         h2=hp(i)*hp(i)
+         sums=0.d0
+         do j=1,ntot
+            r2=(x(i)-x(j))**2+(y(i)-y(j))**2+(z(i)-z(j))**2
+            if(r2.lt.4.d0*h2) then
+               if(u(j).ne.0.d0) then
+                  uh=sqrt(r2/h2)
+                  sums(0)=sums(0)+am(j)*w(uh)
+                  sums(1)=sums(1)+am(j)*w332h(uh)
+                  sums(2)=sums(2)+am(j)*wc42h(uh)
+               endif
+            endif
+         enddo
+         sums=sums/(hp(i)*h2)
+         fits=abs(sums/rho(i)-1.d0).lt.same
+         nseen=nseen+1
+         do k=0,2
+            if(fits(k) .and. (k.eq.nkernel .or. .not.fits(nkernel))) then
+               nfit(k)=nfit(k)+1
+               if(k.ne.nkernel) change=change
+     $              +abs(sums(nkernel)/rho(i)-1.d0)
+            endif
+         enddo
+      enddo
+!$omp end parallel do
+      if(nseen.eq.0) return
+      kfile=nkernel
+      do k=0,2
+         if(k.ne.nkernel .and. nfit(k).ge.max(5,nseen/20)) then
+            if(kfile.eq.nkernel) kfile=k
+            if(nfit(k).gt.nfit(kfile)) kfile=k
+         endif
+      enddo
+      write(69,'(3a,i0,a,3(i0,a))') ' init: the densities in ',files,
+     $     ': of ',nseen,' particles ',nfit(0),' have that of nkernel=0, ',
+     $     nfit(1),' of 1, ',nfit(2),' of 2'
+      if(kfile.eq.nkernel) return
+      change=100.d0*change/(sum(nfit)-nfit(nkernel))
+      do k=1,2
+         iu=6
+         if(k.eq.2) iu=69
+         write(iu,'(3a,i0,a,i0)') ' StarSmasher: warning: the densities in ',
+     $        files,' are those of nkernel=',kfile,
+     $        ', and this run has nkernel=',nkernel
+         write(iu,'(a,f0.1,a)') '   they change at once by ',change,
+     $        '% in the mean, and a star that was at rest is not any more'
+         write(iu,'(a,i0,a)') '   put nkernel=',kfile,
+     $        ' in sph.input to go on with the kernel of the file'
+         call flush(iu)
+      enddo
+      end
+************************************************************************
       subroutine lfstart
 c     prepare for first leap-frog iteration
       include 'starsmasher.h'                                          
       integer i!,status(mpi_status_size)
 
+      call startkernel('the start files')
 c     omega_spin>0 gives counterclockwise spin:
       if(omega_spin.ne.0.d0 .and. nrelax.eq.1) then
          if(myrank.eq.0) write(69,*) 'omega_spin=',omega_spin

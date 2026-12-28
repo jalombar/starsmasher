@@ -44,6 +44,12 @@ the names the code expects::
     cp ../star1/out0004.sph sph.start1u
     cp ../star2/out0004.sph sph.start2u
 
+The run must have the smoothing kernel that the stars were relaxed with.  The default
+has been ``nkernel=2`` since August 2024 and was 0 before, so stars from before that need
+``nkernel=0`` in ``sph.input``.  The run looks at the densities in the files that it
+starts from (``restartrad.sph`` too) and warns, on the screen and in ``log0.sph``, when
+they are those of another kernel.
+
 ``sph.init`` selects the orbit routine::
 
     &INITT

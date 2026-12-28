@@ -28,6 +28,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `energy` | Total energy is conserved over the run to within a tolerance. |
 | `h_search` | The smoothing lengths are found from any guess: a star starts from a file whose smoothing lengths are up to 1e5 times too large or 1e12 times too small for some of the particles, or with a floor `hfloor` larger than some or all of them; the first step ends (it used to go on for ever), and its smoothing lengths and densities are those of the right guesses to 1e-6. From a smoothing length of 0 (without gravity), or with fewer particles than `nnopt`, the run stops and says why. |
 | `quiet` | A relaxed star stays put: kinetic energy stays negligible. |
+| `start_kernel` | A run that starts from files made with another smoothing kernel warns and names it; with the right one it says nothing. |
 | `held_pair` | The particles of a held pair of two equal stars (`nrelax=2`) keep their velocities from one step to the next, in the three directions. |
 | `ranks` | The answer does not depend on how many MPI ranks are used. |
 | `relax_ranks` | A relaxation gives the same star on one rank and on several where it uses the density outside the forces: with a negative `trelax`, whose drag goes with the density, and for two equal stars held at one separation, whose particles are averaged in pairs. With the negative `trelax` it is also the same bytes on 1, 5 and 7 threads. |

@@ -207,6 +207,47 @@ def t_quiet(ctx):
         raise Fail('kinetic energy %.3e is not negligible against internal %.3e' % (T, U))
     return 'final T=%.3e, which is %.1e of U' % (T, abs(T / U))
 
+def t_start_kernel(ctx):
+    """A run that starts from files made with another smoothing kernel says so, and which one; with the right one it says nothing.
+
+    A snapshot does not hold nkernel, whose default changed from 0 to 2 in 2024.  A small star is relaxed with each of the
+    three kernels; a collision of two of them and a restart then have the kernel of the star, or another one.  The change
+    of the densities that the warning gives is compared with the one between the star and the first snapshot.
+    """
+    small = dict(POLY, n=1000, dtout='0.5d0')
+    def look(tag, wanted, **kw):
+        d = ctx.dir('start_kernel_%s' % tag)
+        for name, data in kw.pop('files', {}).items():
+            open(os.path.join(d, name), 'wb').write(data)
+        p, _ = run(ctx.exe, d, **dict(small, **kw))
+        dumps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        if p.returncode:
+            raise Fail('%s: return code %d\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-600:]))
+        texts = open(os.path.join(d, 'log0.sph'), errors='replace').read(), p.stdout
+        said = [re.findall(r'warning: the densities in .*? are those of nkernel=(\d), and this run has nkernel=(\d)\s+'
+                           r'they change at once by\s+([\d.]+)% in the mean', q) for q in texts]
+        if said[0] != said[1] or [q[:2] for q in said[0]] != wanted:
+            raise Fail('%s: the log says %s and the screen %s, not %s' % (tag, said[0], said[1], wanted))
+        return dumps, float(said[0][0][2]) if wanted else 0.0
+    changes = []
+    for made in (0, 1, 2):
+        star = open(look('star%d' % made, [], np=ctx.np, nkernel=made, trelax='0.5d0', treloff='1.d30', tf='0.5d0')[0][-1], 'rb').read()
+        pair = dict(files={'sph.start1u': star, 'sph.start2u': star}, init="'hyp'", nrelax=0, sep0='1.2d0', rp='0.2d0', e0='1.d0', tf='0.1d0')
+        on = dict(files={'restartrad.sph': star}, nrelax=0, tf='0.6d0')
+        other = (made + 1) % 3
+        look('pair%d%d' % (made, made), [], np=ctx.np, nkernel=made, **pair)
+        look('on%d%d' % (made, made), [], nkernel=made, **on)
+        look('on%d%d' % (made, other), [(str(made), str(other))], np=ctx.np, nkernel=other, **on)
+        dumps, said = look('pair%d%d' % (made, other), [(str(made), str(other))], nkernel=other, **pair)
+        old, now = [[q[5] for q in read_dump(io, full=True)[1]] for io in (os.path.join(os.path.dirname(dumps[0]), 'sph.start1u'), dumps[0])]
+        change = 100.0 * sum(abs(b / a - 1.0) for a, b in zip(old, now)) / len(old)
+        if abs(said - change) > 0.2 * change + 0.1:
+            raise Fail('nkernel=%d after %d: the densities change by %.1f%% in the mean, the warning says %.1f%%' % (other, made, change, said))
+        changes.append('%.1f%%' % said)
+        if made == 0:
+            look('default', [('0', '2')], **pair)
+    return 'the warning names the kernel of the file (0, 1, 2 followed by 1, 2, 0: the densities change by %s), and there is none with the right one' % ', '.join(changes)
+
 def t_held_pair(ctx):
     """The particles of a held pair of two equal stars keep their velocities from one step to the next.
 
@@ -1025,6 +1066,7 @@ TESTS = {
     'energy':           t_energy,
     'h_search':         t_h_search,
     'quiet':            t_quiet,
+    'start_kernel':     t_start_kernel,
     'held_pair':        t_held_pair,
     'ranks':            t_ranks,
     'relax_ranks':      t_relax_ranks,
