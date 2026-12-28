@@ -89,6 +89,9 @@
 !     nvpred: how many of the last accelerations (1, 2 or 3) the velocities at the half step are predicted from (velpred.f90)
       integer nvpred
       common/velpredpar/nvpred
+!     nfast=1: the settings for shorter runs in the place of the defaults (get_input in init.f)
+      integer nfast
+      common/fastpar/nfast
 !     hnewton: the smoothing length is taken from a Newton step no longer than this fraction of it (0: only from one below the tolerance)
       real*8 hnewton
       common/hnewtonpar/hnewton

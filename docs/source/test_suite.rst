@@ -233,6 +233,10 @@ something changed.  These tell you whether the answer is right.
        (measured: 0.26 and 0.09), and those of ``4`` at 0.60 at most 1.5 times those of ``3`` at
        0.45 (measured: 0.95); with a GPU build the tree on the GPU agrees with the one on the CPUs
        to 1% of the error of the tree; 2 and 5 are refused.
+   * - ``fast_settings``
+     - ``nfast = 1`` gives the bytes of the settings for shorter runs written one
+       by one, also with some of them written besides it, which then win, and
+       with block steps.
    * - ``heat_balance``
      - ``nheatbal = 1``.  Without gravity the sum of the kinetic and the internal energy of the half steps stays the same to
        1e-12 of itself, in a polytrope that flies apart and in a star whose particles are thrown together, with the three

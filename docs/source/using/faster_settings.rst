@@ -4,6 +4,14 @@ Settings for shorter runs
 The defaults of ``sph.input`` are chosen for the precision and give the bits of the code before the options of this page existed.  The options are off unless they are written.  With them the
 results are other ones, within the error of the method, and the energy is conserved as well as the table below says.
 
+The short way is one line::
+
+   nfast=1,
+
+It puts the settings of this page, those for one GPU too, in the place of the defaults (``cn1`` is 0.6 divided by ``alpha`` where that is above 1.5).  What is written in ``sph.input`` besides it wins: ``nfast=1, ngravevery=1`` finds the gravity in every step.
+Without an NVIDIA GPU it takes the tree of the CPUs (``ngravtree=1``) and leaves the SPH to them; with ``nintvar=1`` or cooling, where ``nheatbal`` cannot be used, the steps are shorter (``cn1`` and ``cn3`` 0.3); with block steps (``nblock=1``) the options that need shared steps stay at their defaults, and in a relaxation ``ntie`` does.
+``log0.sph`` lists the values.  The rest of the page says what they do.
+
 :doc:`../tutorials/a_fast_collision` goes through such a run step by step, from the build to the check of the energy, with the files to copy.  This page says what each setting does and what it is worth.
 
 On a GPU, with collisions and encounters of two or three stars, the setting to try first is::

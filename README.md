@@ -30,7 +30,7 @@ The AV scheme is described in Ponce et al. (2011).
 The defaults of `sph.input` are the precise settings, not the fast ones.  With one NVIDIA GPU a collision of 200,000 particles takes 4.7 s instead of 15 minutes (NVIDIA L40S), with the energy conserved as well:
 
 1. build with OpenMP: `make -j 8 OPENMP=1` in `parallel_bleeding_edge/src`;
-2. add these lines to `sph.input`:
+2. add these lines to `sph.input`, or only `nfast=1,`, which stands for all of them:
    ```
    ngravtree=2, nleafgrav=24, ngpusph=7,
    nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,

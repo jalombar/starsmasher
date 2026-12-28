@@ -643,7 +643,7 @@ c      end
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
      $     ngravtree,ngravtreeauto,treeacc,nleafgrav,ngravoverlap,ngravrebuild,ngravorder,ngravdevtree,
-     $     ngravevery,gravevtol,ngravbal,
+     $     ngravevery,gravevtol,ngravbal,nfast,
      $     internal_energy_fraction,
      $     startfile3,binaryfile,triplefile,bpbhfile,
      $     imagefile,advectedfile,
@@ -796,8 +796,48 @@ c     set some default values, so that they don't necessarily have to be set in 
       ngpusphprec=0 ! the precision of the SPH made on the GPU (ngpusph=3 or 7).  0: double.  1: the terms of the pairs of the forces are made in single precision (the differences of positions and velocities in double precision, rounded to float; the sums in double precision), the smoothing lengths and the densities stay in double precision.  2: these are in single precision too, with div v and curl v; a position is given to the kernels as the sum of two floats, so the distance of two particles is right to the last bit of a float, and the integration, the pressure and the energies stay in double precision.  With one GPU, ngravtree=2 and ngravdevtree=1 the particles then stay on the GPU from one step to the next, and the number of threads hardly matters.  About 1e-6 of the acceleration of a particle is lost: the results are not the bits of 0, and they are the same bits in every run.  Never the default: qualified with the tolerances (accelerations 1e-4, du/dt 1e-3 of the largest, energy, momentum and angular momentum drifts within 2 times the CPU's)
       ngpuclass=-1 ! the class of the GPU for the limits of the automatic ngpusph=-1 with the direct sum on one GPU and 32 or more threads per rank (see ngpusph).  -1 (the default): from the number of multiprocessors that the GPU says it has (rank 0 reads it; the smallest of the GPUs it sees): mid (1) below 100, strong (2) from 100 up or when the number cannot be read (a RTX 4070 Ti SUPER has 66, a H100 132, a RTX PRO 6000 Blackwell 188).  1 or 2: the class written by hand, so that the choice is the same on machines of different kinds, or to try the other one.  The number of multiprocessors is a coarse hint of the speed of the GPU, and the limits of the two classes were measured on three machines only (one mid, two strong): other hardware may need other limits.  When the class decides, the line of log0.sph of the choice says the class and the number read
 
+      nfast=0 ! 1: the settings for shorter runs that the documentation advises for collisions and encounters of stars, all together, in place of the defaults: ngravtree=2, nleafgrav=24, ngravorder=4, treeacc=0.60, ngravrebuild=-1, ngpusph=7, hnewton=3.d-4, cnsteep=0.6, nvpred=3, nheatbal=1, cn1=0.4 (0.6/alpha with alpha above 1.5), cn3=0.6, ntie=256 (with nrelax=0), ngravevery=3, gravevtol=1.d-3, ngravbal=1, ngpusphprec=2 and ngravdevtree=1.  Any of them that is written in sph.input keeps the value written there.  Without an NVIDIA gpu ngravtree=1 and the SPH stays on the cpus; with nintvar=1 or cooling, where nheatbal cannot be used, cn1=0.3 (0.3/alpha with alpha above 1), cn3=0.3 and ngravevery=4; with block steps (nblock=1) those that need shared steps (nvpred, nheatbal, cn1, cn3, ntie, ngravevery, gravevtol, ngravbal) stay at their defaults.  The results are not the bits of the defaults, and as accurate (see the page on the settings for shorter runs).  0: the default, every option as it is written
+
       open(12,file='sph.input',err=100,STATUS='OLD')
       read(12,input)
+c     nfast=1: the settings for shorter runs take the places of the defaults, and sph.input is read again: what is written there wins
+      if(nfast.ne.0 .and. nfast.ne.1) stop 'init: nfast must be 0 or 1'
+      if(nfast.eq.1) then
+         itreeok=0
+         call gpu_tree_available(itreeok)
+         if(itreeok.eq.1) then
+            ngravtree=2
+            ngpusph=7
+            ngpusphprec=2
+            ngravdevtree=1
+         else if(nselfgravity.ne.0) then
+            ngravtree=1
+         endif
+         nleafgrav=24
+         ngravorder=4
+         treeacc=0.60d0
+         ngravrebuild=-1
+         hnewton=3.d-4
+         if(cn4.ge.1.d29) cnsteep=0.6d0
+         if(nblock.eq.0) then
+            nvpred=3
+            if(nintvar.eq.2 .and. ncooling.eq.0) then
+               nheatbal=1
+               cn1=min(0.4d0,0.6d0/max(1.d0,alpha))
+               cn3=0.6d0
+               ngravevery=3
+               if(nrelax.eq.0) ntie=256
+            else
+               cn1=0.3d0/max(1.d0,alpha)
+               cn3=0.3d0
+               ngravevery=4
+            endif
+            gravevtol=1.d-3
+            ngravbal=1
+         endif
+         rewind(12)
+         read(12,input)
+      endif
       if(rjump.lt.1.d30 .and. rjumpfactor.gt.0.d0)
      $     stop 'init: set rjump or rjumpfactor in sph.input, not both'
       if(rjumppercent.le.0.d0 .or. rjumppercent.gt.100.d0)

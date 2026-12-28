@@ -61,7 +61,7 @@ The number must be close to the number of steps.  If the line is not there or th
 
 ## The versions, from the precise one to the fastest
 
-Copy the lines of the version you want into `sph.input`; what is not written keeps its default.
+Copy the lines of the version you want into `sph.input`; what is not written keeps its default.  Instead of the lines, `nfast=1,` alone switches on the fastest settings that the run can use.
 
 | version | what to write in `sph.input` | this collision, energy error |
 |---|---|---|

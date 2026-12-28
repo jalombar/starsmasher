@@ -66,6 +66,7 @@ those comparisons are then between equal runs, or are skipped.
 | `velocity_prediction` | `nvpred=2` and `3` predict the velocities at the half step from the last two or three accelerations: two unrelaxed polytropes collide with an energy error at least three times smaller than with `nvpred=1`, with the same bytes for 1 and 4 threads and on every path of the step, a restart from the checkpoint gives the last dump of the run that went on, block steps turn it off, and bad values are refused. |
 | `gravity_order` | The accelerations and potentials of the gravity tree against the direct sum, from one snapshot with some particles far from the star: `ngravorder=3` gives the bytes of the default, the errors of `ngravorder=4` are at most half of those of 3 at `treeacc=0.45` and a quarter at 0.25, and at 0.60 they are near those of 3 at 0.45, the tree on the GPU agrees with the one on the CPUs, and other values are refused. |
 | `hnewton` | `hnewton=3.d-4` ends the solve of the smoothing lengths at a longer Newton step: they differ from those of the default by less than its tolerance, with the same bytes for 1 and 4 threads, on the CPUs and on the device; `hnewton=0` gives the bytes of the default. |
+| `fast_settings` | `nfast=1` gives the bytes of the settings for shorter runs written one by one, also with some of them written besides it, which then win, and with block steps. |
 | `steep_step` | `cnsteep=0.6d0` keeps the energy of a run with a light particle much hotter than its neighbours, which without it is lost, with the three kernels, `cn1=0.3` and 0.4, `nvpred` 1 and 3, on the CPUs and on the device; a star with no such particle keeps its bytes. |
 | `heat_balance` | `nheatbal=1`: without gravity the kinetic and the internal energy together stay the same to 1e-12, with the three kernels, `cn1` up to 0.5, `nvpred` 1 to 3, two ranks, and on the device; with a light hot particle the energy holds at least three times better than without the option; in a hot bubble that flies apart the internal energy stays positive; the bytes do not depend on the threads nor on a stop; block steps and `nintvar=1` turn it off. |
 | `tied_particles` | `ntie = 256`: with light hot particles the run needs fewer steps and keeps the energy; momentum and, without gravity, K+U to the last digits; the same bytes with any number of threads, after a stop, and on every path of the device; two and three ranks; off where it cannot be used |
@@ -98,6 +99,15 @@ the GPU (with `-1`, below `ngravtreeauto`, the direct sum) and the CPU build the
 the CPUs, and `cpu_gpu` and `block_cpu_gpu` compare the two builds with the limits 5e-6
 and 2e-4 instead of 1e-6 and 1e-5 (the worst differences measured, with the star of 2000
 and of 10000 particles, are 1.2e-6 and 5.6e-5).
+
+`STARSMASHER_TEST_EXTRA="nfast=1"` runs the suite with the settings for shorter runs.
+Some tests cannot be made with them: those that compare an option with the default,
+those whose run without an option has to go wrong, and those that ask for what these
+settings do not promise (limits of the differences of rounding that were measured with
+the default steps, the exact pull on a black hole in every step). The list `ALONE` of
+`run_tests.py` names them. They run as they do without it. Those of the list `DOUBLE`
+compare the SPH of the GPU with that of the CPUs to the last bits and get double
+precision and the tree of the CPUs too.
 
 ## Environment variables of the tests
 

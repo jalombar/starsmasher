@@ -390,6 +390,16 @@ c     for more than about half of a bounce feeds it: a star at rest gains energy
          write(69,'(a,i0,a)') 'gravity: ngravevery=',ngravevery,': found every that many steps and predicted in between'
       endif
 
+c     nfast=1 (init.f): what the settings that it stands for are in this run
+      if(nfast.eq.1 .and. myrank.eq.0) then
+         write(69,'(a,i0,a,i0,a,i0,a,f5.3,a,i0)') 'nfast=1: ngravtree=',ngravtree,' nleafgrav=',nleafgrav,' ngravorder=',ngravorder,
+     $        ' treeacc=',treeacc,' ngravrebuild=',ngravrebuild
+         write(69,'(a,i0,a,i0,a,i0,a,es7.1,a,f4.2)') 'nfast=1: ngpusph=',ngpusph,' ngpusphprec=',ngpusphprec,
+     $        ' ngravdevtree=',ngravdevtree,' hnewton=',hnewton,' cnsteep=',cnsteep
+         write(69,'(a,i0,a,i0,a,f5.3,a,f5.3,a,i0,a,i0,a,es7.1,a,i0)') 'nfast=1: nvpred=',nvpred,' nheatbal=',nheatbal,' cn1=',cn1,
+     $        ' cn3=',cn3,' ntie=',ntie,' ngravevery=',ngravevery,' gravevtol=',gravevtol,' ngravbal=',ngravbal
+      endif
+
 c     ngravoverlap=-1 (automatic): the overlap of the gpus with the smoothing-length solve is on, except for the direct sum on more
 c     than one gpu, where it costs a little, and it is off where there is no CUDA library for it (the cpu build, the Metal build)
       if(ngravoverlap.lt.0) then

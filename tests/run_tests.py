@@ -4,7 +4,7 @@
 Runs short calculations and checks them against expectations that must hold,
 rather than against stored output.  See tests/README.md.
 """
-import argparse, csv, glob, hashlib, math, os, random, re, shutil, signal, struct, subprocess, sys, tempfile, time
+import argparse, csv, glob, hashlib, math, os, random, re, shutil, signal, struct, subprocess, sys, tempfile, time, traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC  = os.path.join(ROOT, 'parallel_bleeding_edge', 'src')
@@ -176,7 +176,7 @@ def t_ranks(ctx):
     return 'np=1 and np=%d agree on W, U and Etot to 1e-6' % ctx.np
 
 def tree2_extra():
-    """True when STARSMASHER_TEST_EXTRA asks for ngravtree=2 or -1: the GPU build then runs the tree on the GPU
+    """True when STARSMASHER_TEST_EXTRA asks for ngravtree=2 or -1, or for nfast=1: the GPU build then runs the tree on the GPU
     (with -1, below ngravtreeauto, the direct sum) and the CPU build the tree on the CPUs (ngravtree=1), which
     differ by the rounding of the float arithmetic (and by the error of the tree).  The stars that the two builds
     make in the relaxation differ by that, amplified by the opening of the nodes (a tree force is not continuous
@@ -185,7 +185,7 @@ def tree2_extra():
     particles, 2 and 4 ranks, with and without OpenMP, ngravtree=2 and -1) are 1.2e-6 in cpu_gpu and 5.6e-5 in
     block_cpu_gpu."""
     e = os.environ.get('STARSMASHER_TEST_EXTRA', '').replace(' ', '')
-    return 'ngravtree=2' in e or 'ngravtree=-1' in e
+    return 'ngravtree=2' in e or 'ngravtree=-1' in e or 'nfast=1' in e
 
 
 def t_cpu_gpu(ctx):
@@ -885,7 +885,7 @@ def t_h_search(ctx):
     run must stop and say so: a guess of 0 (without gravity), and a star of 20 particles, fewer than nnopt.
     """
     out = []
-    base = dict(POLY, n=2000, nrelax=0, tf='0.02d0', timeout=120)
+    base = dict(POLY, n=2000, nrelax=0, tf='0.02d0', ngpusph=0, timeout=120)
     def step(tag, exe, **kw):
         try:
             return one_step(ctx, 'hs_' + tag, exe, **dict(base, **kw))
@@ -955,7 +955,7 @@ def t_gpu_many(ctx):
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf='0.1d0', dtout='0.05d0')
+    base = dict(POLY, nrelax=0, tf='0.1d0', dtout='0.05d0', hnewton='0.d0')
     names_env = ('SPHGPU_NOMANY', 'SPHGPU_MANYROOM', 'SPHGPU_MANYCAP', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'SPHGPU_NOROOM', 'SPHGPU_NOKEEP')
     saved = {k: os.environ.get(k) for k in names_env}
     def go(tag, start=None, env={}, threads=None, **kw):
@@ -993,7 +993,7 @@ def t_gpu_many(ctx):
                         raise Fail('%s, %s %s: %s particles with more than 128 candidates and left to the CPUs' % (name, mode, sub, b[2]))
                     if not sub:
                         out.append('%s %s: %d in %d rows, %d of them left' % (name, mode, b[2][0], len(b[0]), b[2][1]))
-            single = dict(ngpusph=7, ngpusphprec=2)
+            single = dict(ngpusph=7, ngpusphprec=2, nvpred=1, cn1='0.3d0', cn3='0.1d0')
             a, b = go('%s_single' % name, start, **single), go('%s_single_nomany' % name, start, {'SPHGPU_NOMANY': '1'}, **single)
             off = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(a[0][0][4])
             if abs(len(a[0]) - len(b[0])) > 1 or off > 2e-6 or b[2] is None or b[2][1] == 0:
@@ -1754,7 +1754,7 @@ def t_gpu_integ(ctx):
     out = []
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24)
+    base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24, ntie=0)
     paths = (('noeos', {'SPHGPU_NOEOS': '1'}), ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}), ('split0', {'SPHGPU_TREESPLIT': '0'}), ('split1', {'SPHGPU_TREESPLIT': '1'}),
              ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}), ('dtwrong', {'SPHGPU_DTWRONG': '3', 'SPHGPU_INTCHECK': '1'}),
              ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}))
@@ -2008,7 +2008,7 @@ def t_gravity_device(ctx):
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, ngravdevtree=0)
     names_env = ('SPHGPU_NOTREESRC', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'STARSMASHER_TREE_HEAVY')
     saved = {k: os.environ.get(k) for k in names_env}
     out, star = [], []
@@ -2095,7 +2095,7 @@ def t_gpu_direct(ctx):
              ('nodtdev', {'SPHGPU_NODTDEV': '1'}, {}, True), ('dtwrong', {'SPHGPU_DTWRONG': '5'}, {}, True), ('split0', {'SPHGPU_TREESPLIT': '0'}, {}, True), ('split1', {'SPHGPU_TREESPLIT': '1'}, {}, True),
              ('relax', {}, dict(nrelax=1, trelax=1.0), True), ('all', {'SPHGPU_TREESPLIT': '1'}, dict(ngravorder=4, treeacc=0.6, ngravrebuild=3, nvpred=3, cn3='0.3d0', hnewton='3d-4', th=3), True),
              ('again', {'STARSMASHER_TREE_HEAVY': '24', 'STARSMASHER_TREE_POOL': '20'}, dict(n=3000, treeacc=0.3, nleafgrav=8, tf=0.3, dtout=0.3), True), ('every4', {}, dict(ngravevery=4), True), ('norate', {'SPHGPU_NORATE': '1'}, dict(ngravevery=4), False), ('noint', {'SPHGPU_NOINT': '1'}, {}, False),
-             ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}, {}, False), ('point', {}, hole, True), ('block', {}, dict(nblock=1), False), ('ndev2', {'SPHGPU_NDEV': '2'}, {}, False)]
+             ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}, dict(ngravevery=1), False), ('point', {}, hole, True), ('block', {}, dict(nblock=1), False), ('ndev2', {'SPHGPU_NDEV': '2'}, {}, False)]
     try:
         for tag, env, kw, some in cases:
             a = go(tag, env, **kw)
@@ -2160,12 +2160,12 @@ def t_gpu_state(ctx):
     hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
     cases = [('plain', {}, {}, True), ('t1', {}, dict(th=1), True), ('t4', {}, dict(th=4), True), ('order4', {}, dict(ngravorder=4, treeacc=0.6), True), ('rebuild4', {}, dict(ngravrebuild=4), True),
              ('vpred2', {}, dict(nvpred=2), True), ('vpred3', {}, v3, True), ('every7', {}, dict(dtout=-7), True), ('v3every7', {}, dict(v3, dtout=-7), True),
-             ('checkpoint', {}, dict(v3, n=1000, tf=14, dtout=7), True), ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('v3fm100', {'SPHGPU_FLAGMOD': '100'}, v3, True),
+             ('checkpoint', {}, dict(v3, n=1000, tf=14, dtout=7, cn1='0.3d0', ntie=0), True), ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('v3fm100', {'SPHGPU_FLAGMOD': '100'}, v3, True),
              ('nodtdev', {'SPHGPU_NODTDEV': '1'}, {}, True), ('dtwrong', {'SPHGPU_DTWRONG': '5'}, {}, True), ('v3dtwrong', {'SPHGPU_DTWRONG': '5'}, v3, True),
              ('v3noahead', {'SPHGPU_NOAHEAD': '1'}, v3, True), ('v3split1', {'SPHGPU_TREESPLIT': '1'}, v3, True), ('relax', {}, dict(nrelax=1, trelax=1.0), True),
              ('v3relax', {}, dict(v3, nrelax=1, trelax=1.0), True),
              ('all', {'SPHGPU_TREESPLIT': '1'}, dict(v3, ngravorder=4, treeacc=0.6, ngravrebuild=3, hnewton='3d-4', ngpusphprec=1, th=3), True),
-             ('v3again', heavy, dict(small, **v3), False), ('nodirect', {'SPHGPU_NODIRECT': '1'}, v3, False), ('noint', {'SPHGPU_NOINT': '1'}, v3, False), ('every4', {}, dict(v3, ngravevery=4), True), ('norate', {'SPHGPU_NORATE': '1'}, dict(v3, ngravevery=4), False),
+             ('v3again', heavy, dict(small, ngravevery=1, **v3), False), ('nodirect', {'SPHGPU_NODIRECT': '1'}, v3, False), ('noint', {'SPHGPU_NOINT': '1'}, v3, False), ('every4', {}, dict(v3, ngravevery=4), True), ('norate', {'SPHGPU_NORATE': '1'}, dict(v3, ngravevery=4), False),
              ('point', {}, hole, False), ('block', {}, dict(nblock=1), False), ('ndev2', {'SPHGPU_NDEV': '2'}, {}, False)]
     try:
         for tag, env, kw, some in cases:
@@ -2540,7 +2540,7 @@ def t_gpu_keep(ctx):
              ('every4_fm1000_noroom', {'SPHGPU_FLAGMOD': '1000', 'SPHGPU_NOROOM': '30'}, dict(ngravevery=4)),
              ('every4_dtwrong', {'SPHGPU_DTWRONG': '5'}, dict(ngravevery=4)), ('every4_nodes', {'STARSMASHER_TREE_NODES': '40'}, dict(ngravevery=4)),
              ('every4_relax', {}, dict(ngravevery=4, nrelax=1, trelax=1.0)), ('every4_slow', {}, dict(slow, ngravevery=4)),
-             ('checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30')), ('every4_checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', ngravevery=4))]
+             ('checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', cn1='0.3d0', ntie=0)), ('every4_checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', ngravevery=4, cn1='0.3d0', ntie=0))]
     none = [('double', {}, dict(ngpusphprec=0)), ('cputree', {}, dict(ngravdevtree=0)), ('nostate', {'SPHGPU_NOSTATE': '1'}, {}), ('nodirect', {'SPHGPU_NODIRECT': '1'}, {}), ('noint', {'SPHGPU_NOINT': '1'}, {}),
             ('norate', {'SPHGPU_NORATE': '1'}, dict(ngravevery=4)), ('point', {}, hole), ('block', {}, dict(nblock=1)), ('ndev2', {'SPHGPU_NDEV': '2'}, {})]
     try:
@@ -3201,6 +3201,47 @@ def t_steep_step(ctx):
             raise Fail('%s was not refused with its message\n%s' % (kw, (q[0].stdout + q[0].stderr)[-500:]))
     out.append('values that cannot be used are refused')
     return 'cnsteep: ' + '; '.join(out)
+def t_fast_settings(ctx):
+    """nfast=1 is the settings for shorter runs written one by one, and what sph.input says besides it wins.
+
+    A star that is not relaxed is run with nfast=1 and with every option of the group written by hand: the energies and the dumps must have the same bytes, and other ones than with the
+    defaults.  The same with nfast=1 and some of the options written with values of their own, with alpha=2, where cn1 is 0.6/alpha, with nintvar=1, where nheatbal cannot be used and the steps are shorter, and with block steps, where the options that need shared steps stay at their defaults.  An
+    executable without the GPU takes the tree of the CPUs and leaves the SPH to them.  log0.sph lists the values, and nfast=2 is refused.
+    """
+    exe = ctx.exe or ctx.cpu_exe
+    cpu = exe.endswith('_cpu_sph')
+    base = dict(POLY, nrelax=0, n=4000, tf='0.3d0', dtout='0.1d0')
+    group = dict(dict(ngravtree=1) if cpu else dict(ngravtree=2, ngpusph=7, ngpusphprec=2, ngravdevtree=1), nleafgrav=24, ngravorder=4, treeacc='0.60d0', ngravrebuild=-1, hnewton='3.d-4', cnsteep='0.6d0')
+    shared = dict(nvpred=3, nheatbal=1, cn1='0.4d0', cn3='0.6d0', ntie=256, ngravevery=3, gravevtol='1.d-3', ngravbal=1)
+    own = dict(dict() if cpu else dict(ngpusphprec=0), treeacc='0.45d0', ngravevery=1, cn3='0.1d0')
+    def go(tag, **kw):
+        d = ctx.dir('fs_%s' % tag)
+        p, e = run(exe, d, np=1, **dict(base, **kw))
+        dumps = sorted(f for f in os.listdir(d) if re.match(r'out\d+\.sph$', f))
+        if p.returncode or len(dumps) != 4:
+            raise Fail('%s: return code %d, %d dumps\n%s' % (tag, p.returncode, len(dumps), (p.stdout + p.stderr)[-800:]))
+        return [open(os.path.join(d, f), 'rb').read() for f in ['energy0.sph'] + dumps], open(os.path.join(d, 'log0.sph'), errors='replace').read()
+    extra = os.environ.pop('STARSMASHER_TEST_EXTRA', None)      # (it would write some of these options in every run)
+    try:
+        plain = go('defaults')[0]
+        for tag, short, long in (('all', {}, dict(group, **shared)), ('own', own, dict(dict(group, **shared), **own)), ('block', dict(nblock=1), dict(group, nblock=1)),
+                                 ('visc', dict(alpha='2.d0', beta='4.d0'), dict(group, **dict(shared, cn1='0.3d0', alpha='2.d0', beta='4.d0'))),
+                                 ('entropy', dict(nintvar=1), dict(group, **dict(shared, nheatbal=0, ntie=0, cn1='0.3d0', cn3='0.3d0', ngravevery=4, nintvar=1)))):
+            a, log = go(tag, nfast=1, **short)
+            b = go(tag + '_by_hand', **long)[0]
+            if a != b:
+                raise Fail('%s: nfast=1 does not give the bytes of the same options written by hand (%d of %d files differ)' % (tag, sum(x != y for x, y in zip(a, b)), len(a)))
+            if a == plain:
+                raise Fail('%s: nfast=1 gives the bytes of the defaults' % tag)
+            if not re.search(r'^nfast=1: nvpred=.* ngravevery=%d ' % dict(all=3, own=1, block=1, visc=3, entropy=4)[tag], log, flags=re.M):
+                raise Fail('%s: log0.sph does not list the values' % tag)
+        p, e = run(exe, ctx.dir('fs_bad'), np=1, **dict(base, nfast=2))
+        if (os.path.exists(e) and os.path.getsize(e) > 0) or 'nfast must be 0 or 1' not in p.stdout + p.stderr:
+            raise Fail('nfast=2 was not refused with its message\n%s' % (p.stdout + p.stderr)[-500:])
+    finally:
+        if extra is not None:
+            os.environ['STARSMASHER_TEST_EXTRA'] = extra
+    return 'the bytes of the options written by hand: all of them, with some of them written besides nfast=1, with alpha=2 (cn1=0.3), with nintvar=1 (nheatbal=0, cn1=cn3=0.3), and with block steps; 2 is refused'
 
 def t_heat_balance(ctx):
     """nheatbal=1: the internal energy pays for the work of the pressure and the viscosity exactly, whatever the length of the step.
@@ -3636,6 +3677,7 @@ TESTS = {
     'gravity_balance':  t_gravity_balance,
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,
+    'fast_settings':    t_fast_settings,
     'hnewton':          t_hnewton,
     'steep_step':       t_steep_step,
     'heat_balance':     t_heat_balance,
@@ -3659,6 +3701,13 @@ class Ctx:
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d)
         return d
+
+# These compare an option with the default, need a run without the option that goes wrong, or ask for what the fast settings do not promise (limits of the differences of rounding that
+# were measured with the default steps, the exact pull on a black hole in every step): they do not get nfast from STARSMASHER_TEST_EXTRA, the other entries they do
+ALONE = ('fast_settings', 'gpu_devtree', 'gpu_forces', 'gpu_mixed', 'gpu_rebuild', 'gravity_balance', 'gravity_every', 'gravity_order', 'heat_balance', 'hnewton', 'point_mass',
+         'steep_step', 'tied_particles', 'velocity_prediction')
+# These compare the SPH of the GPU with that of the CPUs to the last bits: with nfast=1 in STARSMASHER_TEST_EXTRA they get double precision and the tree of the CPUs too
+DOUBLE = ('gpu_hostpath', 'gpu_integ', 'gpu_many', 'gpu_multidev', 'gpu_ranks', 'gpu_resident', 'gpu_search', 'gpu_sph', 'h_search', 'vdotsm')
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -3702,11 +3751,18 @@ def main():
         print('executable: %s' % exe)
         print('ranks: %d\n' % a.np)
 
+        extra = os.environ.get('STARSMASHER_TEST_EXTRA')
+        if extra:
+            print('in every run: %s\n' % extra)
         width = max(len(n) for n in names)
         failures = skipped = 0
         for n in names:
             sys.stdout.write('%-*s ... ' % (width, n)); sys.stdout.flush()
             t0 = time.time()
+            if extra and n in ALONE:
+                os.environ['STARSMASHER_TEST_EXTRA'] = ','.join(e for e in extra.split(',') if e.split('=')[0].strip() not in ('nfast',))
+            elif n in DOUBLE and 'nfast=1' in (extra or ''):
+                os.environ['STARSMASHER_TEST_EXTRA'] = extra + ',ngpusphprec=0,ngravdevtree=0'
             try:
                 detail = TESTS[n](ctx)
                 print('ok   (%4.1fs)  %s' % (time.time() - t0, detail))
@@ -3721,6 +3777,13 @@ def main():
             except subprocess.TimeoutExpired:
                 failures += 1
                 print('TIMEOUT')
+            except Exception:
+                failures += 1
+                print('FAIL (%4.1fs)  the test itself went wrong' % (time.time() - t0))
+                print('    ' + traceback.format_exc().rstrip().replace('\n', '\n    '))
+            finally:
+                if extra:
+                    os.environ['STARSMASHER_TEST_EXTRA'] = extra
         print('\n%d of %d passed%s' % (len(names) - failures - skipped, len(names),
               ', %d skipped' % skipped if skipped else ''))
         return 1 if failures else 0

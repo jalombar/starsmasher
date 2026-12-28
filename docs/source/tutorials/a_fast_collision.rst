@@ -160,6 +160,9 @@ Copy the lines of the version you want into ``sph.input``.  What is not written
 keeps its default, so deleting them all gives back the results of the defaults,
 bit for bit.
 
+Instead of the lines, ``nfast=1,`` alone switches on the fastest settings that the
+run can use, with one GPU, with several of them or without.
+
 The defaults
     Nothing to write.  15 minutes, energy within 8.7e-5.
 

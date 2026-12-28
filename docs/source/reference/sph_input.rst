@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **127** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **128** settings.
 
 
 .. _sph-input-time-and-output:
@@ -490,6 +490,10 @@ Parallelism and GPUs
      - ``0``
      - every run
      - 1: the net force and the net torque that the gravity of a tree (ngravtree=1 or 2) gives the whole system, which are errors, are taken away from it in every step by the smallest possible correction, the acceleration of a rigid body, which does not deform a star.  The centre of mass stays where it is and the angular momentum is conserved much better.  It needs one process and shared steps (nblock=0).  0: the default, the bits of the version without the option
+   * - ``nfast``
+     - ``0``
+     - every run
+     - 1: the settings for shorter runs that the documentation advises for collisions and encounters of stars, all together, in place of the defaults: ngravtree=2, nleafgrav=24, ngravorder=4, treeacc=0.60, ngravrebuild=-1, ngpusph=7, hnewton=3.d-4, cnsteep=0.6, nvpred=3, nheatbal=1, cn1=0.4 (0.6/alpha with alpha above 1.5), cn3=0.6, ntie=256 (with nrelax=0), ngravevery=3, gravevtol=1.d-3, ngravbal=1, ngpusphprec=2 and ngravdevtree=1.  Any of them that is written in sph.input keeps the value written there.  Without an NVIDIA gpu ngravtree=1 and the SPH stays on the cpus; with nintvar=1 or cooling, where nheatbal cannot be used, cn1=0.3 (0.3/alpha with alpha above 1), cn3=0.3 and ngravevery=4; with block steps (nblock=1) those that need shared steps (nvpred, nheatbal, cn1, cn3, ntie, ngravevery, gravevtol, ngravbal) stay at their defaults.  The results are not the bits of the defaults, and as accurate (see the page on the settings for shorter runs).  0: the default, every option as it is written
    * - ``ngravtree``
      - ``0``
      - every run
