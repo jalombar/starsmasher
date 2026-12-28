@@ -191,7 +191,7 @@ Measured on the H100 of the DGX with 63 threads and one device (mean step, 5 rep
 at the pericentre 11.05 -> 9.57 (-13.3%) and late 11.48 -> 10.18 (-11.3%), the star of 500000 particles 23.04 -> 20.19 (-12.4%) and that of 2 million particles 95.74 -> 91.70 (-4.2%), which has 16 chunks and kept the earlier copies of the results then (see the last of these sections).
 The GPU was idle 2.1 to 2.7 ms of a step of the collision, and is now idle 1.2 to 1.7 ms.  Variables of the environment
 (not in the code): ``OMP_WAIT_POLICY=active`` or a large ``GOMP_SPINCOUNT`` keep the threads awake during the waits for the GPU and gave 1.4 to 1.7% on the same cells;
-``OMP_WAIT_POLICY=passive`` costs 36 to 79%.
+``OMP_WAIT_POLICY=passive`` costs 36 to 79%.  (That is for the steps of this section, which go through the CPU.  Where the particles stay on the device, see below, it costs 4% at most.)
 
 The device goes on by itself (one device)
 -----------------------------------------
@@ -316,8 +316,12 @@ The step that stays on the device (one device)
 
 With the forces in single precision (``ngpusphprec`` 1 or 2, below) and the tree of the gravity made by the device (``ngravdevtree = 1``, see :doc:`gravity`) nothing on the CPU reads the particles in most steps.  They then stay on the
 device from one step to the next.  The CPU gets from it the numbers that it writes in the log and in the energy file (the sums, the smallest and the largest values and the particles that have them) and the limits of the step dt;
-it receives the particles when they are wanted: for a checkpoint, the end of the run, a particle that the CPU has to solve, or a step that is not the one the device went on with.  The number of threads
-hardly matters any more, and most of them sleep.
+it receives the particles when they are wanted: for a checkpoint, the end of the run, a particle that the CPU has to solve, or a step that is not the one the device went on with.
+
+No loop of the CPU needs more than one thread in such a step, and none asks for it: what is compared or counted over all the particles (the molecular weights, whether there are point particles) cannot have changed while they
+did not leave the device.  So the number of threads does not matter, and other programs on the same processors cannot hold a step up at the end of a loop, where the last thread is waited for.  With eight
+threads on eight processors of an EPYC 9224 a step of 150,000 particles took 1.35 ms on an L40S when they were free, 2.0 ms with another program on each of them and 3 to 4 ms with two; when each step still had four such
+loops, 1.34, 20 and 46 ms.  Threads that are not pinned and sleep while they wait (:doc:`../installation`) make the difference smaller still.
 
 It needs one rank, one device, shared steps, ``nrelax`` 0 or 1, ``neos = 1``, ``nintvar = 2`` and no point particles.  The dumps and the checkpoints have the same bytes as without it (``SPHGPU_NOKEEP=1``); in the energy file the last digit
 of a sum can be another one, because the CPU adds the particles in another order, and the entropy, which is only printed, in double precision where the device uses single.  ``SPHGPU_KEEPCHECK=1`` (a test) fills with NaN the arrays that the CPU is not to read, and with 2 the CPU makes the same sums and stops at a

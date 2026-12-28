@@ -520,6 +520,11 @@ c     gpu_tree_available first
       ok=0
       end
 
+      subroutine gpu_sph_stayed(same)
+      integer same
+      same=0
+      end
+
       subroutine gpu_sph_order(step, next)
       integer step, next
       end

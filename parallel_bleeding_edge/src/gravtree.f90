@@ -214,6 +214,10 @@ module gravtree
        integer(c_int), intent(in) :: n
        integer(c_int), intent(out) :: ok
      end subroutine gpu_sph_tree_held
+     subroutine gpu_sph_stayed(same) bind(C, name='gpu_sph_stayed_')
+       import :: c_int
+       integer(c_int), intent(out) :: same
+     end subroutine gpu_sph_stayed
      subroutine gpu_tree_make(n, nkernel, theta2, lim, order, maxnear, np, ip, hp) bind(C, name='gpu_tree_make_')
        import :: c_int, c_double
        integer(c_int), intent(in) :: n, nkernel, lim(3), order, maxnear, np, ip(*)
@@ -746,11 +750,19 @@ contains
     dt_wanted = ok
   end function dt_wanted
 
-!     its point particles, by their numbers (as find_points, which gives their places in the order of the tree)
+!     its point particles, by their numbers (as find_points, which gives their places in the order of the tree).  Particles that have been on the device since the last look are the same
   subroutine dt_points(n, u)
     integer, intent(in) :: n
     real(dp), intent(in) :: u(n)
+    integer(c_int) :: same
+    integer, save :: seen = 0
     integer :: i, c
+    call gpu_sph_stayed(same)
+    if (same /= 0 .and. seen == n) then
+       dt_pts = .true.
+       return
+    end if
+    seen = n
     c = 0
 !$omp parallel do simd schedule(static) reduction(+:c)
     do i = 1, n

@@ -171,6 +171,17 @@ threads of rank 0.  Pin the threads, for example::
 and check the placement with ``mpirun --report-bindings`` and
 ``OMP_DISPLAY_AFFINITY=true``.
 
+Pin them only where the processors are yours.  If other programs use the same
+ones, a thread that is pinned to a core and awake while it waits loses its turn
+to them, and all the others wait for it at the end of each loop.  Let the threads
+move and sleep instead::
+
+   $ OMP_NUM_THREADS=8 OMP_WAIT_POLICY=passive mpirun -np 1 --bind-to none ./parallel_bleeding_edge_gpu_sph
+
+This is for a run whose particles stay on the GPU (:doc:`using/faster_settings`).
+Steps that go through the processors are slower when the threads sleep: by 36 to
+79% on a GPU with 63 threads.
+
 The layout of the ranks and threads depends on the number of GPUs.  With one
 GPU, use one rank that has all the cores (``-np 1``, ``OMP_NUM_THREADS`` equal to
 the number of cores, ``ngravprocs = 1``); one rank per core is not a good

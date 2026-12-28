@@ -237,5 +237,9 @@ If it stops, or is not fast
      - Build again with ``OPENMP=1``.
    * - ``grep "stayed there" log0.sph`` gives nothing, or a small number
      - ``grep "gravity:\|ngpusph:" log0.sph`` says which option was left out and why.
+   * - The steps are slower while other programs run
+     - Leave ``OMP_PLACES`` and ``OMP_PROC_BIND`` out and set
+       ``OMP_WAIT_POLICY=passive`` (see :doc:`../installation`, "Hybrid MPI x
+       OpenMP").
    * - The steps are fast but the run is not
      - It waits for the disk.  Write fewer snapshots (``dtout``).

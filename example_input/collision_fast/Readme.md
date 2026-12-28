@@ -35,6 +35,7 @@ mpirun -np 1 --bind-to none ../../../parallel_bleeding_edge/parallel_bleeding_ed
 ```
 
 Start it as **one process** (`-np 1`).  With more processes than GPUs the run works, but a hundred times more slowly.  Eight threads are enough, and two are nearly as fast.
+If other programs use the same processors, start it with `OMP_NUM_THREADS=8 OMP_WAIT_POLICY=passive` and without the other two variables: threads that are pinned to a core lose their turn to the other programs.
 
 For your own collision change `sph.start1u`, `sph.start2u` and the first lines of `sph.input` (the orbit, `tf`, `dtout`), and keep the fast settings as they are.
 `cnsteep` changes little in this collision, but do not leave it out: where two stars touch, a light particle can become so hot that without it the run stops.  `ntie` changes little here too; in a long run, one such particle that has sunk into a star can otherwise make the steps of all the others four or five times shorter.

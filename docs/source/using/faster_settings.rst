@@ -60,6 +60,8 @@ The particles then stay on the GPU from one step to the next, and a few CPU thre
 
    $ OMP_NUM_THREADS=8 OMP_PLACES=cores OMP_PROC_BIND=close mpirun -np 1 --bind-to none ./parallel_bleeding_edge_gpu_sph
 
+On a machine that other programs use at the same time, let the threads move and sleep instead: ``OMP_NUM_THREADS=8 OMP_WAIT_POLICY=passive`` and nothing else before ``mpirun``.
+
 A run with several GPUs, several processes or block steps works too, but without most of what these options save.
 
 Time of whole runs, largest relative change of the energy and largest relative change of the angular momentum, one run each on an L40S with 8 threads (the defaults with ``ngravtree = 2``, ``nleafgrav = 24``,

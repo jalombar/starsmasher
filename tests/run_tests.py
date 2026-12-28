@@ -2828,6 +2828,45 @@ def t_gpu_error(ctx):
                 os.environ[k] = v
     return 'the CPUs go on after an error of the GPU: ' + '; '.join(out)
 
+def t_gpu_alone(ctx):
+    """A step that stays on the GPU does not call the threads of the CPU.
+
+    With the fastest settings the CPU has next to nothing to do in such a step.  A parallel region there costs little on a free machine; where other programs use the same processors it ends when the
+    last thread has had its turn, and with some of them in every step a run took up to 30 times longer.  count_teams.cpp is compiled and loaded before the program (LD_PRELOAD) and counts the regions
+    of more than one thread.  A star left to itself (with the short steps of a few particles, and with ntie in their place) and one that relaxes are run twice, the second time for longer: the steps in
+    more must have next to none of them.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    cxx = shutil.which(os.environ.get('CXX', 'g++'))
+    if not cxx:
+        raise Skip('no C++ compiler')
+    lib = os.path.join(ctx.dir('gal_lib'), 'count_teams.so')
+    q = sh([cxx, '-std=c++11', '-shared', '-fPIC', '-O1', '-o', lib, os.path.join(ROOT, 'tests', 'count_teams.cpp'), '-ldl'], check=False)
+    if q.returncode != 0:
+        raise Skip('count_teams.cpp does not compile here: ' + (q.stderr or q.stdout)[-300:])
+    exe = os.path.join(ctx.dir('gal_exe'), 'count_gpu_sph')
+    open(exe, 'w').write('#!/bin/sh\nLD_PRELOAD="%s" exec "%s"\n' % (lib, os.path.abspath(ctx.exe)))
+    os.chmod(exe, 0o755)
+    base, out = dict(POLY, n=4000, dtout='1.d30', starmass='1.d0', starradius='1.d0', nfast=1), []
+    for tag, kw in (('few', dict(nrelax=0, nfew=64)), ('ntie', dict(nrelax=0, nfew=0)), ('relax', dict(nrelax=1, trelax='1.d0', treloff='100.d0'))):
+        r = []
+        for tf in ('1.d0', '9.d0'):
+            p, e = run(exe, ctx.dir('gal_%s_%s' % (tag, tf[0])), np=1, threads=4, **dict(base, tf=tf, **kw))
+            m = re.search(r'^count_teams: (\d+)$', p.stderr, re.M)
+            if p.returncode != 0:
+                raise Fail('%s: return code %d\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+            if not m or int(m.group(1)) == 0:
+                raise Skip('the parallel regions of this executable cannot be counted (no OpenMP, or another library for it?)')
+            r.append((len(energies(e)), int(m.group(1))))
+        steps, teams = r[1][0] - r[0][0], r[1][1] - r[0][1]
+        if steps < 50:
+            raise Fail('%s: only %d steps' % (tag, steps))
+        if teams > 0.1 * steps:
+            raise Fail('%s: %d parallel regions in %d steps that should have none' % (tag, teams, steps))
+        out.append('%s: %d in %d steps' % (tag, teams, steps))
+    return 'regions of more than one thread: ' + ', '.join(out)
+
 def t_gpu_late(ctx):
     """The results do not depend on which stream of the GPU is the faster.
 
@@ -4004,6 +4043,7 @@ TESTS = {
     'gpu_files':        t_gpu_files,
     'gpu_error':        t_gpu_error,
     'gpu_late':         t_gpu_late,
+    'gpu_alone':        t_gpu_alone,
     'gravity_every':    t_gravity_every,
     'gravity_balance':  t_gravity_balance,
     'velocity_prediction': t_velocity_prediction,

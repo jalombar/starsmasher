@@ -4023,8 +4023,18 @@ struct Keep
   int nroom = 0;                        // the particles for which there is room in all of them, also in those that have taken the place of a longer one
   bool off = false;                     // no memory
   long n_step = 0, n_bring = 0;
+  long stay = 0;                        // the number of the stay: the steps that follow one another without the CPU having the particles in between have the same
 };
 Keep g_kp;
+// true if the particles have not left the device since the last call with this stay (-1 to begin with, and to forget): nothing on the CPU can have changed them, so what was found by looking at all
+// of them still holds.  The threads of the CPU are then not called at all in a step that stays on the device: they need not be awake for it, and it does not wait for the last of them to have its turn where other programs run on the same processors
+bool stayed(long *stay)
+{
+  const long now = g_kp.state ? g_kp.stay : -1;
+  const bool same = now >= 0 && now == *stay;
+  *stay = now;
+  return same;
+}
 bool keep_enabled()
 {
   static const bool e = getenv("SPHGPU_NOKEEP") == NULL;
@@ -6109,7 +6119,7 @@ struct Stager
     std::vector<std::pair<int, size_t> > tasks;
     for (size_t i = 0; i < items.size(); i++)
       for (size_t b = 0; b < items[i].bytes; b += blk) tasks.push_back(std::make_pair((int)i, b));
-#pragma omp parallel for schedule(static)
+#pragma omp parallel for schedule(static) if (tasks.size() > 1)
     for (long long t = 0; t < (long long)tasks.size(); t++)
     {
       const StageItem &it = items[tasks[t].first];
@@ -6279,14 +6289,26 @@ void eos_few(Dev &d, FDev &f)
   CK(cudaGetLastError());
 }
 
-// the mean molecular weights on the device: sent when they are not the ones it has (they change when particles are removed, or in a relaxation with tresplintmuoff)
+// the mean molecular weights on the device: sent when they are not the ones it has (they change when particles are removed, or in a relaxation with tresplintmuoff).  They are compared once for each
+// stay of the particles on the device (Keep), and at every step with SPHGPU_KEEPCHECK, which stops the run if they have changed in the meantime
 bool eos_mu_same(int n)
 {
+  static const bool check = getenv("SPHGPU_KEEPCHECK") != NULL;
+  static long stay = -1;
   if (g_eos.hmu.size() != (size_t)n) return false;
+  const bool still = stayed(&stay);
+  if (still && !check) return true;
   int bad = 0;
 #pragma omp parallel for schedule(static) reduction(+ : bad)
   for (int b = 0; b < n; b += 4096)
     if (memcmp(&g_eos.hmu[b], g_eos.mu + b, (size_t)std::min(4096, n - b) * 8) != 0) bad++;
+  if (still && bad)
+  {
+    fprintf(stderr, "StarSmasher (SPHGPU_KEEPCHECK): the molecular weights have changed while the particles were on the device\n");
+    fflush(stderr);
+    exit(EXIT_FAILURE);
+  }
+  if (bad) stay = -1;
   return bad == 0;
 }
 void eos_mu(Dev &d, int n)
@@ -11758,6 +11780,14 @@ extern "C"
   // yes=1: the particles and the results of the step that is being made are on the device only
   void gpu_sph_keep_now_(int *yes) { *yes = g_kp.state ? 1 : 0; }
 
+  // same=1: they have not left the device since the last call of this function (the point particles among them are then those of that call).  Always 0 with SPHGPU_KEEPCHECK
+  void gpu_sph_stayed_(int *same)
+  {
+    static const bool check = getenv("SPHGPU_KEEPCHECK") != NULL;
+    static long stay = -1;
+    *same = stayed(&stay) && !check ? 1 : 0;
+  }
+
   // The CPU wants them after all: they are in its arrays when this returns (the accelerations, du/dt, uijmax and the gravity as gpu_sph_direct_wait_ says)
   void gpu_sph_bring_() { keep_bring(); }
 
@@ -11787,12 +11817,14 @@ extern "C"
     const Dev &d = g_dev[0];
     const FDev &f = g_fdev[0];
     // (what the device alone had of this step is not wanted any more)
+    const bool still = g_kp.state;
     g_kp.state = g_kp.res = g_kp.eos = g_kp.frc = false;
     if (g_kp.want && g_kp.gone_st && g_kp.gone_h && keep_enabled())
     {
       // the next step stays on the device
       g_kp.gone_st = g_kp.gone_h = g_kp.gone_eos = false;
       g_kp.state = true;
+      if (!still) g_kp.stay++;
       g_kp.n = *n_;
       g_kp.n_step++;
       g_dir.held = false;
