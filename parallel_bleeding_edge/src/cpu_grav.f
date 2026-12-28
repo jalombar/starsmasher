@@ -723,6 +723,30 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       s(1:2)=0
       end
 
+      subroutine gpu_sph_int_file(near,t,tw,ok)
+      integer near,ok
+      real*8 t,tw
+      ok=0
+      end
+
+      subroutine gpu_sph_file_ok(n,dt,ok)
+      integer n,ok
+      real*8 dt
+      ok=0
+      end
+
+      subroutine gpu_sph_file(n)
+      integer n
+      end
+
+      subroutine gpu_sph_file_wait
+      end
+
+      subroutine gpu_sph_file_stats(s)
+      integer*8 s
+      s=0
+      end
+
       subroutine gpu_sph_enout_on(yes)
       integer yes
       yes=0

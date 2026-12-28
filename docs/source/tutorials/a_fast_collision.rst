@@ -154,7 +154,7 @@ compare with a run with the defaults.
 Whether the particles stayed on the GPU::
 
     $ grep "stayed there" log0.sph
-    integration on the device: steps whose particles stayed there 2537, copied to the CPU after all in 32
+    integration on the device: steps whose particles stayed there 2566, copied to the CPU after all in 3
 
 The number must be close to the number of steps.
 

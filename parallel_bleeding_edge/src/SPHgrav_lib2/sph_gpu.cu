@@ -5951,6 +5951,9 @@ struct IntArm
   int few = 0, fewold = 0;
   double fratio = 8.0, fcour = 0.5;
   void (*fcb)(double *, int *, int *) = 0;
+  // file: a snapshot may be due at the end of this step (gpu_sph_int_file_; 1: a light one, 2: a whole one): the time of its positions, and the one from which the snapshot is due
+  int file = 0;
+  double ft = 0.0, ftw = 0.0;
 };
 constexpr int NCAND = 64;      // the most candidates for dt that are sent to the CPU
 constexpr int NLIM = 5;        // the numbers whose minima they are: the step of a particle and its four limits
@@ -6055,6 +6058,17 @@ struct IntState
   size_t pacap = 0;
   double *hstp = 0;                    // pinned, as hst
   bool vseed = false;                  // pa is new
+  // ff: what a snapshot holds of the step that ends (k_int_file, ffnum arrays of ffcap), made if ffok, for a next step of the length ffdt (below 0: that of the step that the device goes on with)
+  double *ff = 0;
+  size_t ffcap = 0;
+  int ffnum = 0;
+  bool ffok = false, ffoff = false;    // ffoff: no memory
+  double ffdt = 0.0;
+  cudaEvent_t evM = 0, evMh = 0;       // they are made / on the CPU
+  // The particles that the CPU has solved in this step, with their h and rho: the device has the guesses in the record of its results (dev_unperm3)
+  struct Left { int i; double h, rho; };
+  std::vector<Left> ffleft;
+  long n_file = 0;
 };
 IntState g_it;
 
@@ -6396,6 +6410,77 @@ __global__ void k_int_gerr(IntK K, double *out)
   if (l == 0) { out[2 * b] = e; out[2 * b + 1] = g; }
 }
 
+// the corrector of this step for the particle i (advance.f90), sdt: from the middle of the last step to that of the next: its velocity and u there, and the acceleration and du/dt that the prediction goes
+// on with.  tied: of a particle that goes with its neighbours, its numbers (TieArg).  later: the short steps will say where it is at the end of the step
+struct IntC { double ax, ay, az, ud, vx, vy, vz, u; const double *tied; bool later, bad; };
+__device__ __forceinline__ void int_corr(const IntK &K, int i, double sdt, IntC &C)
+{
+  double ax = K.ax[i], ay = K.ay[i], az = K.az[i];
+  const double u0 = K.u[i];
+  double ud = K.udot[i], got = 0.0, paid = 0.0;
+  const double *tied = 0;
+  if (K.sl)
+  {
+    const int q = K.sl[i];
+    if (q < 0)
+    {
+      tied = K.tr + TIEW * (size_t)(-q - 1);
+      ax = tied[0]; ay = tied[1]; az = tied[2];
+    }
+    else if (q > 0)
+    {
+      const long long *r = K.rs + TIER * (size_t)(q - 1);
+      const double c = K.rscal[0], rx = (double)r[0] * c, ry = (double)r[1] * c, rz = (double)r[2] * c, hs = 0.5 * sdt;
+      ax = ax + rx; ay = ay + ry; az = az + rz;
+      got = (double)r[3] * K.rscal[1] - hs * ((rx * rx + ry * ry) + rz * rz);
+      ud = ud + got;
+    }
+  }
+  double cx = ax, cy = ay, cz = az, fx = 0.0, fy = 0.0, fz = 0.0;
+  C.later = false;
+  if (K.fs)
+  {
+    // (few_kick of fewstep.f90: the prediction goes on with the acceleration as it is)
+    const int q = K.fs[i];
+    C.later = q > 0 && q <= K.froom;
+    if (q > 0)
+    {
+      const double *r = K.fc + 8 * (size_t)(q - 1);
+      fx = r[0]; fy = r[1]; fz = r[2]; got = r[3]; paid = r[7];
+      cx = (ax + fx) + r[4]; cy = (ay + fy) + r[5]; cz = (az + fz) + r[6];
+      ud = ud + got;
+    }
+  }
+  if (K.heat && u0 != 0.0)
+  {
+    // (hb_heat of heatbal.f90)
+    const double hs = 0.5 * sdt, uo = K.uo[i];
+    double w = uo + sdt * ud;
+    if (w < 0.5 * uo)
+    {
+      w = 0.25 * uo * uo / (uo - w);
+      ud = (w - uo) / sdt;
+    }
+    double hx = K.mvx[i], hy = K.mvy[i], hz = K.mvz[i];
+    if (K.mgx) { hx = hx + K.mgx[i]; hy = hy + K.mgy[i]; hz = hz + K.mgz[i]; }
+    if (K.fs) { hx = hx + fx; hy = hy + fy; hz = hz + fz; }
+    double e = (hx * ((K.vxo[i] + hs * cx) - K.vx[i]) + hy * ((K.vyo[i] + hs * cy) - K.vy[i])) + hz * ((K.vzo[i] + hs * cz) - K.vz[i]);
+    if (K.fs) e = e + paid;
+    const double c = (0.5 / sdt) * w;
+    if (e > c) e = c;
+    if (K.heat == 1) ud = ud - e;
+  }
+  // the corrector
+  C.vx = __dadd_rn(K.vxo[i], __dmul_rn(sdt, cx));
+  C.vy = __dadd_rn(K.vyo[i], __dmul_rn(sdt, cy));
+  C.vz = __dadd_rn(K.vzo[i], __dmul_rn(sdt, cz));
+  C.u = u0;
+  C.bad = false;
+  if (u0 != 0.0) C.u = __dadd_rn(K.uo[i], __dmul_rn(sdt, ud));
+  else if (ud != 0.0) C.bad = true;
+  ud = ud - got;      // (it gets this once: the next prediction goes without, as in tie_after of tie.f90)
+  C.ax = ax; C.ay = ay; C.az = az; C.ud = ud; C.tied = tied;
+}
 // the corrector of this step and the predictor of the next one (advance.f90), and the sum of the check
 __global__ void __launch_bounds__(256) k_int_step(IntK K)
 {
@@ -6432,72 +6517,12 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
   }
   if (i < K.n)
   {
-    double ax = K.ax[i], ay = K.ay[i], az = K.az[i];
     const double dt = K.dtp ? *K.dtp : K.dt, dthnew = K.dtp ? __dmul_rn(0.5, dt) : K.dthnew;
-    const double sdt = __dadd_rn(K.dth, dthnew);
-    const double u0 = K.u[i];
-    double ud = K.udot[i], got = 0.0, paid = 0.0;
-    const double *tied = 0;
-    if (K.sl)
-    {
-      const int q = K.sl[i];
-      if (q < 0)
-      {
-        tied = K.tr + TIEW * (size_t)(-q - 1);
-        ax = tied[0]; ay = tied[1]; az = tied[2];
-      }
-      else if (q > 0)
-      {
-        const long long *r = K.rs + TIER * (size_t)(q - 1);
-        const double c = K.rscal[0], rx = (double)r[0] * c, ry = (double)r[1] * c, rz = (double)r[2] * c, hs = 0.5 * sdt;
-        ax = ax + rx; ay = ay + ry; az = az + rz;
-        got = (double)r[3] * K.rscal[1] - hs * ((rx * rx + ry * ry) + rz * rz);
-        ud = ud + got;
-      }
-    }
-    double cx = ax, cy = ay, cz = az, fx = 0.0, fy = 0.0, fz = 0.0;
-    bool later = false;
-    if (K.fs)
-    {
-      // (few_kick of fewstep.f90: the prediction goes on with the acceleration as it is)
-      const int q = K.fs[i];
-      later = q > 0 && q <= K.froom;
-      if (q > 0)
-      {
-        const double *r = K.fc + 8 * (size_t)(q - 1);
-        fx = r[0]; fy = r[1]; fz = r[2]; got = r[3]; paid = r[7];
-        cx = (ax + fx) + r[4]; cy = (ay + fy) + r[5]; cz = (az + fz) + r[6];
-        ud = ud + got;
-      }
-    }
-    if (K.heat && u0 != 0.0)
-    {
-      // (hb_heat of heatbal.f90)
-      const double hs = 0.5 * sdt, uo = K.uo[i];
-      double w = uo + sdt * ud;
-      if (w < 0.5 * uo)
-      {
-        w = 0.25 * uo * uo / (uo - w);
-        ud = (w - uo) / sdt;
-      }
-      double hx = K.mvx[i], hy = K.mvy[i], hz = K.mvz[i];
-      if (K.mgx) { hx = hx + K.mgx[i]; hy = hy + K.mgy[i]; hz = hz + K.mgz[i]; }
-      if (K.fs) { hx = hx + fx; hy = hy + fy; hz = hz + fz; }
-      double e = (hx * ((K.vxo[i] + hs * cx) - K.vx[i]) + hy * ((K.vyo[i] + hs * cy) - K.vy[i])) + hz * ((K.vzo[i] + hs * cz) - K.vz[i]);
-      if (K.fs) e = e + paid;
-      const double c = (0.5 / sdt) * w;
-      if (e > c) e = c;
-      if (K.heat == 1) ud = ud - e;
-    }
-    // the corrector
-    const double vxn = __dadd_rn(K.vxo[i], __dmul_rn(sdt, cx));
-    const double vyn = __dadd_rn(K.vyo[i], __dmul_rn(sdt, cy));
-    const double vzn = __dadd_rn(K.vzo[i], __dmul_rn(sdt, cz));
-    double un = u0;
-    bool bad = false;
-    if (u0 != 0.0) un = __dadd_rn(K.uo[i], __dmul_rn(sdt, ud));
-    else if (ud != 0.0) bad = true;
-    ud = ud - got;      // (it gets this once: the next prediction goes without, as in tie_after of tie.f90)
+    IntC C;
+    int_corr(K, i, __dadd_rn(K.dth, dthnew), C);
+    const double ax = C.ax, ay = C.ay, az = C.az, ud = C.ud, vxn = C.vx, vyn = C.vy, vzn = C.vz, un = C.u, u0 = K.u[i];
+    const double *tied = C.tied;
+    const bool later = C.later, bad = C.bad;
     // the predictor of the next step
     const double xn = __dadd_rn(K.x[i], __dmul_rn(dt, vxn));
     const double yn = __dadd_rn(K.y[i], __dmul_rn(dt, vyn));
@@ -6589,6 +6614,19 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
       K.box[6 * (size_t)blockIdx.x + q] = en_val(v);
     }
   }
+}
+
+// What a snapshot holds of the step that ends, as the CPU has it when it ends the step itself and the next one has the length dt: the velocity and u in the middle of the next step, and in a whole one (num=FFN,
+// not FFL) the accelerations, du/dt and div v
+enum { FFL = 4, FFN = 9 };
+__global__ void k_int_file(IntK K, double *ff, size_t cap, int num)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= K.n) return;
+  IntC C;
+  int_corr(K, i, __dadd_rn(K.dth, K.dtp ? __dmul_rn(0.5, *K.dtp) : K.dthnew), C);
+  const double w[FFN] = {C.vx, C.vy, C.vz, C.u, C.tied ? C.tied[3] : C.ax, C.tied ? C.tied[4] : C.ay, C.tied ? C.tied[5] : C.az, C.ud, K.divv[i]};
+  for (int q = 0; q < num; q++) ff[q * cap + i] = w[q];
 }
 
 // The candidates of dt.  tstep takes, over the particles that are gas, the smallest of bdt = (1/dtivel + 1/dtiacc + 1/dtiu + 1/dtiacc4)**(-1) (advance's dt is that minimum).  The CPU
@@ -8582,25 +8620,26 @@ void few_ask(double &dt)
   T.n_part += nf; T.n_clus += nc;
   dt = dl;
 }
+// (the sums of the forces and the velocities that k_few_corr reads)
+void few_sums_of(const IntK &I, FewArg &K)
+{
+  K.mv[0] = I.mvx; K.mv[1] = I.mvy; K.mv[2] = I.mvz;
+  K.mg[0] = I.mgx; K.mg[1] = I.mgy; K.mg[2] = I.mgz;
+  K.vs[0] = I.vx; K.vs[1] = I.vy; K.vs[2] = I.vz;
+}
 // before k_int_step: its corrections (led: whether there are to be short steps, and dt, are not known here)
 void few_begin(IntK &I, double dt, cudaStream_t st, bool led)
 {
   FewState &T = g_few;
   if (!T.old && !T.go && !led) return;
   const int n = I.n;
-  const auto sums = [&I](FewArg &K)
-  {
-    K.mv[0] = I.mvx; K.mv[1] = I.mvy; K.mv[2] = I.mvz;
-    K.mg[0] = I.mgx; K.mg[1] = I.mgy; K.mg[2] = I.mgz;
-    K.vs[0] = I.vx; K.vs[1] = I.vy; K.vs[2] = I.vz;
-  };
   CK(cudaMemsetAsync(T.fs, 0, (size_t)n * sizeof(int), st));
   if (T.go || led)
   {
     FewArg K = few_args(n, 1 - T.last, false);
     K.led = led ? 1 : 0;
     if (!led) { K.nf = T.q[1 - T.last].nf; K.nc = T.q[1 - T.last].nc; K.dt = dt; K.m0 = T.m0; }
-    sums(K);
+    few_sums_of(I, K);
     k_few_corr<<<nblocks(led ? T.room : K.nc, 256), 256, 0, st>>>(K, 0);
   }
   if (T.old)
@@ -8609,11 +8648,25 @@ void few_begin(IntK &I, double dt, cudaStream_t st, bool led)
     K.dt = dt;
     K.led = led ? 1 : 0;
     if (T.go || led) K.lgn = T.q[1 - T.last].lg;
-    sums(K);
+    few_sums_of(I, K);
     k_few_corr<<<nblocks(K.nc, 256), 256, 0, st>>>(K, 1);
   }
   CK(cudaGetLastError());
   I.fs = T.fs; I.fc = T.co; I.froom = T.go || led ? T.room : 0;
+}
+// for a snapshot (int_launch_file): the corrections of the interval that ends, if the next step is the usual one, dt, without short ones.  (k_int_step has read what was in these arrays)
+void few_file(IntK &I, double dt, cudaStream_t st)
+{
+  FewState &T = g_few;
+  I.fs = 0; I.fc = 0; I.froom = 0;
+  if (!T.old) return;
+  CK(cudaMemsetAsync(T.fs, 0, (size_t)I.n * sizeof(int), st));
+  FewArg K = few_args(I.n, T.oq, true);
+  K.dt = dt;
+  few_sums_of(I, K);
+  k_few_corr<<<nblocks(K.nc, 256), 256, 0, st>>>(K, 1);
+  CK(cudaGetLastError());
+  I.fs = T.fs; I.fc = T.co;
 }
 // behind it: the short steps.  Returns how many boxes it adds to those of the particles
 int few_run(const IntK &I, double dt, cudaStream_t st)
@@ -9589,6 +9642,7 @@ bool own_early()
 // made once more if the CPU wants another step: nothing of this step has been written over until the second part
 struct IntPart { IntK K; bool keep, fastdrain, pack, start; };
 IntPart g_part;
+void int_launch_file(double dt, double dthnew, const double *dtp);
 void int_launch_step(double dt, double dthnew, const double *dtp, bool led)
 {
   IntArm &A = g_it.arm;
@@ -9632,6 +9686,25 @@ void int_launch_step(double dt, double dthnew, const double *dtp, bool led)
   CK(cudaGetLastError());
   if (led && g_it.vp > 1) g_it.ptag[g_it.ps[2]] = -9;      // (written over)
   g_part.keep = keep; g_part.fastdrain = fastdrain; g_part.pack = pack; g_part.start = start;
+  if (A.few <= 0) int_launch_file(dt, dthnew, dtp);
+}
+// what a snapshot at the end of this step holds, if the next one has the length dt (see IntState::ff).  Behind int_launch_step, whose arguments it takes, and before int_launch_rest: that one queues the
+// forces of the next step, which are written over those of this one.  With nfew>0 the run may go on with a long step: the snapshot is that of a run that goes on with the usual one, and the steps are
+// those of a run without snapshots
+void int_launch_file(double dt, double dthnew, const double *dtp)
+{
+  const IntArm &A = g_it.arm;
+  const int num = A.file == 2 ? FFN : FFL;
+  if (!A.file || !g_it.ff || g_it.ffcap < (size_t)A.n || g_it.ffnum < num || !g_part.keep) return;
+  cudaStream_t st = g_dev[0].st;
+  IntK K = g_part.K;
+  K.dt = dt; K.dthnew = dthnew; K.dtp = dtp;
+  if (A.few > 0) few_file(K, dt, st);
+  k_int_file<<<nblocks(A.n, 256), 256, 0, st>>>(K, g_it.ff, g_it.ffcap, num);
+  CK(cudaGetLastError());
+  CK(cudaEventRecord(g_it.evM, st));
+  g_it.ffok = true;
+  g_it.ffdt = dtp ? -1.0 : dt;
 }
 void int_launch_rest(double dt, const double *dtp)
 {
@@ -9854,6 +9927,7 @@ void int_early_go(bool wait)
       int nt = g_tie.hh->nt;
       if (A.tcb) A.tcb(&dt, &nt);
     }
+    const double usual = dt;
     if (right && A.few > 0) few_ask(dt);
     g_it.dt_trust = right;
     if (ok && !right) g_it.n_dtwrong++;
@@ -9883,6 +9957,7 @@ void int_early_go(bool wait)
       if (g_few.led && !led) CK(cudaMemcpyAsync(g_it.dhash, g_few.hash, sizeof(unsigned long long), cudaMemcpyDeviceToDevice, g_dev[0].st));
       if (!led) int_launch_step(dt, 0.5 * dt, 0, false);
       g_few.led = false;
+      if (A.few > 0 && A.ft + 0.5 * usual >= A.ftw) int_launch_file(usual, 0.5 * usual, 0);
       int_launch_rest(dt, 0);
     }
     g_it.launched = false;
@@ -11277,6 +11352,81 @@ extern "C"
     g_dir.n_state++;
     *ok = 1;
   }
+
+  // Before the forces of a step whose results may stay on the device.  near: a snapshot may be due at its end (1: a light one, 2: a whole one): the positions have the time t, and the snapshot is due if t and
+  // half of the next step reach tw.  ok=0: the device cannot give what a snapshot holds (it has no memory for it, or SPHGPU_NOFILE=1), and the CPU has to end the step; 2: it will, if near was not 0
+  void gpu_sph_int_file_(int *near_, double *t, double *tw, int *ok)
+  {
+    IntArm &A = g_it.arm;
+    static const char *e = getenv("SPHGPU_NOFILE");
+    static const bool no = e && atoi(e) != 2;
+    g_it.ffok = false;
+    A.file = 0; A.ft = *t; A.ftw = *tw;
+    *ok = no || g_it.ffoff || !g_dir.st_on ? 0 : 1;
+    if (!*ok || !*near_) return;
+    const int num = *near_ == 2 ? FFN : FFL;
+    if (g_it.ffcap < g_it.cap || g_it.ffnum < num || !g_it.ff)
+    {
+      if (!g_it.cap) return;      // (the first step)
+      cudaError_t e = cudaSetDevice(g_dev[0].id);
+      if (e == cudaSuccess) e = cudaStreamSynchronize(g_dev[0].st);
+      if (e == cudaSuccess && g_dir.st) e = cudaStreamSynchronize(g_dir.st);
+      dfree(g_it.ff);
+      g_it.ffcap = 0;
+      if (e == cudaSuccess && !g_it.evMh) e = cudaEventCreateWithFlags(&g_it.evMh, cudaEventDisableTiming);
+      if (e == cudaSuccess && !g_it.evM) e = cudaEventCreateWithFlags(&g_it.evM, cudaEventDisableTiming);
+      if (e == cudaSuccess) e = cudaMalloc((void **)&g_it.ff, num * g_it.cap * 8);
+      if (e != cudaSuccess)
+      {
+        cudaGetLastError();
+        g_it.ff = 0;
+        g_it.ffoff = true;
+        fprintf(stderr, "StarSmasher (SPH on the GPU): no memory on the device to make the snapshots from what it holds: the CPU ends the step of each of them\n");
+        *ok = 0;
+        return;
+      }
+      g_it.ffcap = g_it.cap;
+      g_it.ffnum = num;
+    }
+    A.file = *near_;
+    *ok = 2;
+  }
+
+  // Behind the forces: ok=1 if gpu_sph_state_ will leave the next step on the device and gpu_sph_file_ can then give what a snapshot holds, the step after it being dt (the usual one).
+  // SPHGPU_NOFILE=2 (tests): never, though gpu_sph_int_file_ has said that it would, and the device has gone on, with short steps maybe
+  void gpu_sph_file_ok_(int *n_, double *dt, int *ok)
+  {
+    static const bool no = getenv("SPHGPU_NOFILE") != NULL;
+    *ok = !no && g_it.ffok && (g_it.ffdt < 0.0 ? memcmp(dt, &g_it.early_dt, 8) == 0 : memcmp(dt, &g_it.ffdt, 8) == 0) && g_dir.st_on && g_dir.got && g_dir.held && g_it.pending && g_it.early_started &&
+          g_it.n == *n_ && g_kp.want && g_kp.gone_st && g_kp.gone_h && keep_enabled() && g_dir.leftok;
+    if (!*ok) return;
+    g_it.ffleft.clear();
+    for (int i : g_dir.left) g_it.ffleft.push_back({i, g_kp.hp[i], g_kp.rho[i]});
+  }
+
+  // Behind gpu_sph_state_: what a snapshot holds of the step that has ended is on its way to the arrays of the CPU, which does not read them for anything else (see Keep): the particles have gone on.
+  // (gpu_sph_file_wait_ waits for it)
+  void gpu_sph_file_(int *n_)
+  {
+    const size_t n = (size_t)*n_, cap = g_it.ffcap;
+    const double *h = (const double *)g_kp.hrec, *w = g_it.ff;      // (the arrays of this step: int_launch_rest has put those of the next one in their places)
+    const double *from[15] = {g_part.K.x, g_part.K.y, g_part.K.z, h, h + n, w, w + cap, w + 2 * cap, w + 3 * cap, g_dir.gd + 3 * g_dir.gcap, w + 4 * cap, w + 5 * cap, w + 6 * cap, w + 7 * cap, w + 8 * cap};
+    double *to[15] = {g_dir.sv[0], g_dir.sv[1], g_dir.sv[2], g_kp.hp, g_kp.rho, g_dir.sv[3], g_dir.sv[4], g_dir.sv[5], g_dir.sv[6], g_dir.g[3], g_dir.vdot[0], g_dir.vdot[1], g_dir.vdot[2], g_dir.udot,
+                      g_dir.divv};
+    cudaError_t e = cudaSetDevice(g_dev[0].id);
+    if (e == cudaSuccess) e = cudaStreamWaitEvent(g_dir.st, g_it.evM, 0);
+    for (int k = 0; k < (g_it.arm.file == 2 ? 15 : 10) && e == cudaSuccess; k++) e = cudaMemcpyAsync(to[k], from[k], n * 8, cudaMemcpyDeviceToHost, g_dir.st);
+    if (e == cudaSuccess) e = cudaEventRecord(g_it.evMh, g_dir.st);
+    if (e != cudaSuccess) direct_stop("a snapshot", e);
+    g_it.n_file++;
+  }
+  void gpu_sph_file_wait_()
+  {
+    const cudaError_t e = cudaEventSynchronize(g_it.evMh);
+    if (e != cudaSuccess) direct_stop("a snapshot", e);
+    for (const IntState::Left &r : g_it.ffleft) { g_kp.hp[r.i] = r.h; g_kp.rho[r.i] = r.rho; }
+  }
+  void gpu_sph_file_stats_(long long *s) { *s = g_it.n_file; }
 
   // Waits for the state: what=1 the positions, 2 all of it
   void gpu_sph_state_wait_(int *what)

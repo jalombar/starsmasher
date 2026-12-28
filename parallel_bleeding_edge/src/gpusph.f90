@@ -89,6 +89,12 @@
 !     gi_sdt: the dt they were made with.  gi_vold: the accelerations of the last predictors (nvpred=2 or 3, velpred.f90) are on the device and not in the arrays of the CPU
       logical, save :: gi_sdev=.false., gi_vold=.false.
       real*8, save :: gi_sdt=0.d0
+!     A snapshot that is due at the end of a step that stays on the device (see gs_hp0 below) is made from what the device holds of it (gpu_sph_file_ in SPHgrav_lib2/sph_gpu.cu; SPHGPU_NOFILE=1 turns it
+!     off): the CPU does not end the step for it, and the device goes on.  gi_fcan: the device can do it; gi_fnear: and it has been told that a snapshot may be due now; gi_file: the snapshot is on its way to
+!     the arrays of the CPU, for output (output.f), which writes it with the time gi_ft and the step gi_fdt.  With a long step (nfew) these are those of the usual one: the snapshot is what it would be if
+!     the run went on with that
+      logical, save :: gi_fcan=.false., gi_fnear=.false., gi_file=.false.
+      real*8, save :: gi_ft=0.d0, gi_fdt=0.d0
 !     The step that stays on the device (Keep in SPHgrav_lib2/sph_gpu.cu; SPHGPU_NOKEEP=1 turns it off).  In most steps only enout reads the particles, and with the forces in single
 !     precision (ngpusphprec>0) and the tree of the gravity made on the device (ngravdevtree=1) the device makes its sums (gi_enout): the arrays of the CPU are then left as they were,
 !     step after step (gpu_sph_keep_now says whether that is so now).  gpu_sph_bring puts the particles of now in them: it is called wherever the CPU is about to read them after all.
@@ -649,7 +655,9 @@
       use few_mod, only: few_ddev,few_ddt
       include 'starsmasher.h'
       integer ok
+      logical due
       gi_sdev=.false.
+      gi_file=.false.
       call gi_enout
       if(.not.gi_limok .or. gi_dbg .or. .not.eo_ready) return
       gi_sdt=gi_dtall
@@ -658,10 +666,41 @@
       if(tie_dev) gi_sdt=tie_devdt
 !     (nfew: the long step that the device goes on with)
       if(few_ddev) gi_sdt=few_ddt
-      if(gi_wanted(t+0.5d0*gi_sdt)) return
+      if(gi_cpu(t+0.5d0*gi_sdt)) return
+      gi_fdt=merge(gi_dtall,gi_sdt,few_ddev)
+      gi_ft=t+0.5d0*gi_fdt
+      due=gi_due(gi_ft)
+      if(due) then
+         if(.not.gi_fnear) return
+         call gpu_sph_file_ok(n,gi_fdt,ok)
+         if(ok.eq.0) return
+      endif
       call gpu_sph_state(n,gi_sdt,ok)
       gi_sdev=ok.eq.1
+      gi_file=due .and. gi_sdev
+      if(gi_file) call gpu_sph_file(n)
       end subroutine gi_state
+
+!     before the forces of a step: may a snapshot be due at its end, and can the device give what it holds?  keep: the results of the step may stay on the device.  (The next step is not expected to be longer
+!     than twice the last one.  With the settings of the second line a snapshot is more than a file, see duout in output.f)
+      subroutine gi_askfile(keep)
+      include 'starsmasher.h'
+      logical keep
+      integer ok
+      real*8 tw
+      logical autotf,autojump
+      common/autotfblock/autotf,autojump
+      gi_fcan=keep .and. dtout.ne.0.d0
+      if(autotf .or. autojump .or. (nrelax.eq.1 .and. mod(nout,10).eq.0)) gi_fcan=.false.
+      tw=-1.d300
+      if(dtout.gt.0.d0) tw=dble(nout)*dtout
+      ok=0
+      gi_fnear=.false.
+      if(gi_fcan) gi_fnear=gi_due(t+2.d0*dth)
+      call gpu_sph_int_file(merge(merge(1,2,nhdf5.eq.3),0,gi_fnear),t,tw,ok)
+      gi_fcan=gi_fcan .and. ok.ge.1
+      gi_fnear=gi_fcan .and. ok.eq.2
+      end subroutine gi_askfile
 
 !     may the particles of the next step stay on the device (see gs_hp0 above)?  Asked before the forces of each step.  What it needs besides (one device, the direct results, no particle solved by the
 !     CPUs, no point particle) the library finds itself, step by step
@@ -783,20 +822,31 @@
 !     checkpoint or a snapshot (checkpt and output, output.f), the end of the run, eatem or jumpahead (main.f), a binary that is relaxed (cmadj), the end of a relaxation in a frame that rotates (main.f), the
 !     change of the variable that is integrated (advance)
       logical function gi_wanted(tend)
+      real*8 tend
+      gi_wanted=gi_cpu(tend) .or. gi_due(tend)
+      end function gi_wanted
+!     a snapshot, as output finds it
+      logical function gi_due(tend)
+      include 'starsmasher.h'
+      real*8 tend
+      gi_due=.false.
+      if(dtout.gt.0.d0) then
+         gi_due=tend.ge.dble(nout)*dtout
+      else if(dtout.lt.0.d0) then
+         gi_due=nit.ge.nout*int(abs(dtout))
+      endif
+      end function gi_due
+!     all the rest: the CPU has to end this step
+      logical function gi_cpu(tend)
       include 'starsmasher.h'
       real*8 tend
       common /jumpcomm/ tjumpahead,rjump,rjumpfactor,rjumppercent,reentryfactor
-      gi_wanted=.true.
+      gi_cpu=.true.
       if(mod(nit,nitch).eq.0 .or. tend.ge.tf) return
-      if(dtout.gt.0.d0) then
-         if(tend.ge.dble(nout)*dtout) return
-      else if(dtout.lt.0.d0) then
-         if(nit.ge.nout*int(abs(dtout))) return
-      endif
       if(reat.ge.0.d0 .or. tend.gt.abs(tjumpahead) .or. nrelax.ge.2 .or. iswitchtou.ne.0) return
       if(omeg.ne.0.d0 .and. .not.gonedynamic) return
-      gi_wanted=.false.
-      end function gi_wanted
+      gi_cpu=.false.
+      end function gi_cpu
 
 !     the CPU needs all of the state now
       subroutine gi_shere
@@ -1049,6 +1099,7 @@
          if(gi_keep()) ikeep=1
       endif
       call gpu_sph_keep(ikeep)
+      call gi_askfile(ikeep.eq.1)
 !     (ntie>0: the device finds the light particles that go with their neighbours, tie.f90)
       tie_dev=.false.
       cbt=c_funloc(gi_tie_cb)
@@ -1103,7 +1154,8 @@
       tie_dev=.true.
       end subroutine gi_tie_cb
 
-!     nfew: may the device go on with the long step gdt, in which gnf particles make short ones?  Not if the CPU is to have the particles at the end of this step
+!     nfew: may the device go on with the long step gdt, in which gnf particles make short ones?  Not if the CPU is to have the particles at the end of this step.  (A snapshot does not matter if the device
+!     can make it: if it is due before the long step ends it is made at the end of that one, see few_until in fewstep.f90)
       subroutine gi_few_cb(gdt,gnf,gyes) bind(C, name='gi_few_cb')
       use few_mod, only: few_gain,few_ddev,few_ddt,few_dnf
       include 'starsmasher.h'
@@ -1114,9 +1166,11 @@
       gyes=0
 !     (not in the first steps after a checkpoint: a run that starts from it has nothing on the device yet, and is to give the same bits)
       if(mod(nit,nitch).lt.3) return
-      dtl=min(gdt,few_until(gi_dtall))
+      dtl=min(gdt,few_until(gi_dtall,merge(gdt,0.d0,gi_fcan)))
       if(.not.dtl.gt.few_gain*gi_dtall) return
-      if(gi_wanted(t+0.5d0*gi_dtall) .or. gi_wanted(t+0.5d0*dtl) .or. gi_dbg .or. .not.gi_limok) return
+      if(gi_cpu(t+0.5d0*gi_dtall) .or. gi_cpu(t+0.5d0*dtl) .or. gi_dbg .or. .not.gi_limok) return
+      if(gi_due(t+0.5d0*gi_dtall) .and. .not.gi_fnear) return
+      if(gi_due(t+0.5d0*dtl) .and. .not.gi_fcan) return
       gdt=dtl
       few_ddt=dtl
       few_dnf=gnf
@@ -1157,7 +1211,7 @@
 !     the counters, to log0.sph at the end of the run
       subroutine gi_report
       include 'starsmasher.h'
-      integer(8) s(20),sd(5),sk(2)
+      integer(8) s(20),sd(5),sk(2),sf
       if(.not.gi_on .or. myrank.ne.0) return
       call gpu_sph_int_stats(s)
       write(69,'(a,i0,a,i0,a,i0,a,i0,a,i0,a,i0,a,i0)') 'integration on the device: steps asked ',gi_ncall,', started ',s(1),&
@@ -1179,6 +1233,8 @@
       call gpu_sph_keep_stats(sk)
       if(sk(1).gt.0) write(69,'(a,i0,a,i0)') 'integration on the device: steps whose particles stayed there ',sk(1),&
            ', copied to the CPU after all in ',sk(2)
+      call gpu_sph_file_stats(sf)
+      if(sf.gt.0) write(69,'(a,i0)') 'integration on the device: snapshots made from what the device held ',sf
       if(sd(4).gt.0) write(69,'(a,i0,a,i0)') 'integration on the device: visits of the tree of the gravity queued behind the &
            &smoothing lengths ',sd(4),', used ',sd(5)
       call flush(69)

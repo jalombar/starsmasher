@@ -724,12 +724,14 @@ this is the file that says what the code thought it was doing at the time.
    times the usual one.  ``ntie`` is not used then: the light particles make short steps
    too.
 
-   The step in which a file or a checkpoint is written is a usual one, and the long step
-   before a file, or before the end of the run, is cut so that this comes at its time.  So
-   runs that differ in ``dtout`` or ``tf`` differ in the last digits.  A run that starts
-   from a checkpoint goes on as the other did, to the last bit.  One that starts from an
-   ``out*.sph`` goes on as well, with other last digits: what the last short steps gave is
-   not in that file.
+   On the GPU the files do not change the run: a file holds the particles as they are if
+   the run goes on with the usual step, and comes at the end of the long step in which its
+   time falls.  Only files that are less than four long steps apart come at their times,
+   and there the long steps are cut.  The step in which a checkpoint is written is a
+   usual one, and the long step before the end of the run is cut so that this comes at its
+   time.  A run that starts from a checkpoint goes on as the other did, to the last bit.
+   One that starts from an ``out*.sph`` goes on as well, with other last digits: what the
+   last short steps gave is not in that file.
 
    The steps and the largest :math:`|\Delta E/E|`, with the settings for one GPU and
    1.4 million particles (the pairs of the last tables):

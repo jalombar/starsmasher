@@ -2611,6 +2611,119 @@ def t_gpu_keep(ctx):
                 os.environ[k] = v
     return '; '.join(out)
 
+def t_gpu_files(ctx):
+    """The snapshots of a run whose particles stay on the device are made from what the device holds, which goes on with the next step meanwhile.
+
+    The CPU used to end the step of every snapshot.  Now it does so only where it must (a checkpoint, the end of the run, a column file of a relaxation), and with SPHGPU_NOFILE=1.  Every case is run both ways: all the files
+    and the energies must be the same bytes; again with SPHGPU_KEEPCHECK=1, which fills with NaN what the CPU is not to read.  The cases: a snapshot every 0.1 of time and every 3 steps, light and hot particles, tied to
+    their neighbours (ntie) or not, a gravity predicted in most steps, the settings of before, a relaxation, checkpoints, dt decided by the CPU or made wrong now and then by the device, particles left to the CPU,
+    forces not made in advance, an error of the device, and double precision, where the particles do not stay.  A run that starts from one of the snapshots goes on as one that starts from that of the other way.  With
+    short steps for the few (nfew) a snapshot does not change the run: the energies are those of a run without snapshots; and the first snapshot is the one that the CPU makes of the same step.  Where the CPU has to end the
+    step though the device has begun a long one (SPHGPU_NOFILE=2, SPHGPU_SLOWDRAIN=1) nothing of that one may be left: the files and the energies are those of SPHGPU_NOFILE=1, also with any of the streams of the device
+    late (late_streams.cpp): the short steps write over div v, which may be on its way to the CPU still.  With HDF5 in the build
+    the out*.h5 of the two ways (nhdf5=2, and the light ones of nhdf5=3 where the code has them) must hold the same numbers.
+    The entropy in energy0.sph, which is only printed, may differ by a unit of its last digit: the device adds it up in single precision and the CPU in double, and which of them does it in a step depends on the way.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    star = dict(POLY, n=3000, nrelax=0, starmass='1.d0', starradius='1.d0', nnopt=23, nvpred=3, ngpusph=0, ngravtree=1, treeacc=0.45, nleafgrav=24, cn3='0.3d0')
+    fast = dict(ngpusph=7, ngravtree=2, ngpusphprec=2, ngravdevtree=1, nheatbal=1, cnsteep='0.6d0', cn1='0.4d0', cn3='0.6d0', ngravorder=4, treeacc=0.6, hnewton='3d-4', nkernel=2, nfew=0)
+    go = star_runs(ctx, 'files', star, 'particles make shorter steps')
+    def ok(tag, q):
+        if q[0].returncode or not q[1]:
+            raise Fail('%s: return code %d\n%s' % (tag, q[0].returncode, (q[0].stdout + q[0].stderr)[-600:]))
+        d = os.path.join(ctx.base, 'files_' + tag)
+        m = re.search(r'snapshots made from what the device held (\d+)', q[4])
+        return q, {f: open(os.path.join(d, f), 'rb').read() for f in sorted(os.listdir(d)) if re.match(r'((out|col|energy)\d+|restartrad)\.sph$', f)}, int(m.group(1)) if m else 0
+    def same(tag, a, b):
+        if sorted(a) != sorted(b):
+            raise Fail('%s: the files are %s and %s' % (tag, ' '.join(sorted(a)), ' '.join(sorted(b))))
+        for f in a:
+            if a[f] != b[f]:
+                v, w = ([l.split() for l in q[f].decode().split('\n')] if f == 'energy0.sph' else [q[f]] for q in (a, b))
+                if f == 'energy0.sph' and [x[:5] + x[6:] for x in v] == [x[:5] + x[6:] for x in w]:
+                    for x, y in zip(v, w):
+                        if x != y:
+                            close_digits(x[5], y[5], 1, '%s: the entropy at t=%s' % (tag, x[0]))
+                    continue
+                k = [i for i, (x, y) in enumerate(zip(a[f], b[f])) if x != y]
+                raise Fail('%s: %s is another one (%d and %d bytes, %d of them others, the first at %s)' % (tag, f, len(a[f]), len(b[f]), len(k), k[:1]))
+    first = ok('star', go('star', tf='3.d0', dtout='3.d0', nkernel=2))[0][2][-1]
+    ball = dict(start=(first, 0.4, 100.0, 300.0, 0.15), first=1e-6)
+    out, often = [], dict(fast, tf='5.d0', dtout='0.1d0')
+    for tag, env, kw, how in [('often', {}, {}, {}), ('steps', {}, dict(dtout=-3), {}), ('tied', {}, dict(ntie=256, tf='3.6d0', dtout='0.02d0'), ball), ('hot', {}, dict(tf='3.2d0', dtout='0.02d0'), ball),
+                              ('every3', {}, dict(ngravevery=3, gravevtol='1.d-3', ngravbal=1), {}), ('old', {}, dict(nheatbal=0, nvpred=1, cn1='0.3d0', cn3='0.1d0', ngpusphprec=1), {}),
+                              ('relax', {}, dict(nrelax=1, trelax=1.0), {}), ('checkpoint', {}, dict(cn1='0.03d0', cn3='0.03d0', tf='7.d0'), {}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}, {}, {}),
+                              ('dtwrong', {'SPHGPU_DTWRONG': '5'}, {}, {}), ('left', {'SPHGPU_FLAGMOD': '1000'}, {}, {}), ('noahead', {'SPHGPU_NOAHEAD': '1'}, {}, {}), ('error', {'SPHGPU_ERROR': '9'}, {}, {}),
+                              ('double', {}, dict(ngpusphprec=0), {})]:
+        kw = dict(often, **dict(how or dict(copy=first), **kw))
+        (q, a, m), (r, b, k), (_, c, _) = (ok(tag + v, go(tag + v, env=dict(env, **e), **kw)) for v, e in (('', {}), ('_cpu', {'SPHGPU_NOFILE': '1'}), ('_nan', {'SPHGPU_KEEPCHECK': '1'})))
+        same(tag, a, b)
+        same(tag + ', SPHGPU_KEEPCHECK=1', c, a)
+        files = sum(1 for f in a if f.startswith('out'))
+        if k or files < 5 or (tag == 'double' and m) or (tag in ('often', 'steps', 'hot', 'tied', 'every3', 'old', 'dtwrong', 'checkpoint') and 2 * m < files):
+            raise Fail('%s: %d of the %d files made from what the device held, %d with SPHGPU_NOFILE=1' % (tag, m, files, k))
+        if tag == 'tied' and 'go with their neighbours' not in q[4]:
+            raise Fail('tied: no particle was')
+        if tag == 'checkpoint' and read_dump(os.path.join(ctx.base, 'files_checkpoint', 'restartrad.sph'))[0] <= read_dump(first)[0]:
+            raise Fail('checkpoint: none was written in %d steps' % len(q[1]))
+        out.append('%s %d of %d' % (tag, m, files))
+        if tag == 'often':
+            same('a run that starts from a snapshot', *(ok('again%d' % i, go('again%d' % i, copy=v[2][-3], **dict(often, dtout='0.05d0')))[1] for i, v in enumerate((q, r))))
+    # short steps for the few
+    few = dict(ball, **dict(fast, nfew=64, ngravevery=3, gravevtol='1.d-3', ngravbal=1, tf='4.d0'))
+    q = {tag: ok('few_' + tag, go('few_' + tag, env=env, **dict(few, dtout=d))) for tag, d, env in (('none', '1.d30', {}), ('some', -2, {}), ('nan', -2, {'SPHGPU_KEEPCHECK': '1'}),
+                                                                                                    ('nolead', -2, {'SPHGPU_NOFEWLEAD': '1'}), ('cpu', -2, {'SPHGPU_NOFILE': '1'}), ('far', '0.2d0', {}))}
+    files = len(q['some'][0][2])
+    if not (q['some'][0][5] and files >= 15 and 2 * q['some'][2] >= files):
+        raise Fail('nfew: %d steps with short ones, %d of the %d files made from what the device held' % (q['some'][0][5], q['some'][2], files))
+    same('nfew, SPHGPU_KEEPCHECK=1', q['nan'][1], q['some'][1])
+    for tag, env in (('SPHGPU_NOFILE=2', {'SPHGPU_NOFILE': '2'}), ('SPHGPU_NOFILE=2, SPHGPU_KEEPCHECK=1', {'SPHGPU_NOFILE': '2', 'SPHGPU_KEEPCHECK': '1'}), ('SPHGPU_SLOWDRAIN=1', {'SPHGPU_SLOWDRAIN': '1'})):
+        r = ok('few_back', go('few_back', env=env, **dict(few, dtout=-2)))
+        same('nfew, %s: the CPU ends the steps of the files after the device has begun long ones' % tag, r[1], q['cpu'][1])
+        if r[2]:
+            raise Fail('nfew, %s: %d files made from what the device held' % (tag, r[2]))
+    lib, nlate = late_library(ctx, 'files_lib'), 0
+    for ref, slow in (('cpu', {'SPHGPU_SLOWDRAIN': '1'}), ('some', {})) if lib else ():
+        env = dict(slow, LD_PRELOAD=lib, LATE_US='4000', LATE_STREAMS='none')
+        m = re.search(r'^late_streams: (\d+) kernels;(.*)$', go('few_late', env=env, **dict(few, dtout=-2))[0].stderr, re.M)
+        for s in [c.split(':')[0] for c in m.group(2).split() if not c.endswith(':0')] if m and int(m.group(1)) > 0 else []:
+            r = ok('few_late', go('few_late', env=dict(env, LATE_STREAMS=s, LATE_SEED=s), **dict(few, dtout=-2)))
+            same('nfew%s, with the stream %s late' % (', SPHGPU_SLOWDRAIN=1' if slow else '', s), r[1], q[ref][1])
+            nlate += 1
+    same('nfew, SPHGPU_NOFEWLEAD=1', q['nolead'][1], q['some'][1])
+    for v in ('some', 'far'):
+        same('nfew: the energies of the run with snapshots (%s) and of the one without' % v, *({'energy0.sph': q[w][1]['energy0.sph']} for w in (v, 'none')))
+    far = [f for f in q['far'][0][2] if 0.2 * int(re.search(r'(\d+)\.sph', f).group(1)) > read_dump(first)[0]]      # (without those that were due before the start)
+    if len(far) != 5 or q['far'][2] < 3:
+        raise Fail('nfew: %d files 0.2 apart, %d snapshots made from what the device held' % (len(far), q['far'][2]))
+    out.append('nfew %d of %d, with the energies of a run without files (%d steps, %d if the CPU ends those of the files)' % (q['some'][2], files, len(q['some'][0][1]), len(q['cpu'][0][1])))
+    x, y = (ok('few_one%d' % i, go('few_one%d' % i, env=e, **dict(few, dtout=-20))) for i, e in enumerate(({}, {'SPHGPU_NOFILE': '1'})))
+    (ta, a), (tb, b) = (read_dump(v[0][2][0], full=True) for v in (x, y))
+    size = [max(abs(v[c]) for v in b) or 1.0 for c in range(16)]
+    worst = [max(abs(v[c] - w[c]) for v, w in zip(a, b)) / size[c] for c in range(16)]
+    if ta != tb or max(worst) > 1e-13:
+        raise Fail('nfew: the first snapshot (t=%r) is not the one of the CPU (t=%r): the columns differ by %s of their largest value' % (ta, tb, ' '.join('%.0e' % v for v in worst)))
+    out.append('and the first one is that of the CPU (%.0e)' % max(worst))
+    out.append('the same files with a stream late, in %d runs' % nlate if nlate else 'the streams could not be made late')
+    # the files in HDF5, if the build has it: whole ones, and the light ones where the code knows them
+    for h in (2, 3):
+        q = go('h5%d' % h, copy=first, nhdf5=h, **often)
+        if re.search('needs a build with make HDF5=1|nhdf5 must be', q[0].stdout + q[0].stderr):
+            continue
+        sys.path.insert(0, os.path.join(ROOT, 'parallel_bleeding_edge', 'bin'))
+        import StSm_snapshot as ss
+        r = go('h5%d_cpu' % h, copy=first, nhdf5=h, env={'SPHGPU_NOFILE': '1'}, **often)
+        f, g = (sorted(glob.glob(os.path.join(ctx.base, 'files_h5%d%s' % (h, v), 'out*.h5'))) for v in ('', '_cpu'))
+        if q[0].returncode or r[0].returncode or len(f) < 10 or len(f) != len(g) or 'made from what the device held' not in q[4]:
+            raise Fail('nhdf5=%d: return codes %d and %d, %d and %d files' % (h, q[0].returncode, r[0].returncode, len(f), len(g)))
+        for a, b in zip(f, g):
+            _, bad, badh = ss.compare(a, b)
+            if bad or badh:
+                raise Fail('nhdf5=%d: %s holds other numbers: columns %s, header entries %s' % (h, os.path.basename(a), bad, badh))
+        out.append('%d files of nhdf5=%d' % (len(f), h))
+    return '; '.join(out)
+
 def t_gpu_error(ctx):
     """An error of the GPU in the middle of a run: the CPUs go on with the SPH, and the run ends as it would have.
 
@@ -3136,6 +3249,13 @@ def stirred(src, dst, seed=3):
         struct.pack_into('<3d', data, q + 48, *(-3.0 * v + rng.uniform(-1.0, 1.0) for v in x[:3]))
         struct.pack_into('<d', data, q + 96, struct.unpack_from('<d', data, q + 96)[0] * 10.0 ** rng.uniform(-1.0, 1.0))
     open(dst, 'wb').write(data)
+
+def late_library(ctx, name):
+    """late_streams.cpp, which makes streams of the GPU late (see there), compiled as a library to be loaded before the program; None without a compiler for it."""
+    cxx, lib = shutil.which(os.environ.get('CXX', 'g++')), os.path.join(ctx.dir(name), 'late_streams.so')
+    if not cxx or sh([cxx, '-std=c++11', '-shared', '-fPIC', '-O1', '-o', lib, os.path.join(ROOT, 'tests', 'late_streams.cpp'), '-ldl'], check=False).returncode:
+        return None
+    return lib
 
 def star_runs(ctx, name, star, says):
     """The runs of the tests in which some particles of a star are changed by hand.  go(tag, start=(dump, r0, light, hot, ...)) starts from the dump with that particle (see hot_particle), copy= from a dump as it is, two= makes the
@@ -3663,11 +3783,16 @@ def t_few_steps(ctx):
     out.append('without gravity K+U moves by %.0e and the momentum by %.0e at most' % tuple(most))
     # the files are written at their times
     for where, how in (('', {}),) + (() if cpu else (('dev', dev),)):
-        q = ok('files', go(where + 'files', ball[2], first=1.e-3, tf='6.6d0', nkernel=2, nfew=64, **dict(on, dtout='0.05d0', **how)))
-        late = [(struct.unpack_from('<d', open(f, 'rb').read(120), 60)[0], 0.05 * int(re.search(r'(\d+)\.sph', f).group(1))) for f in q[2]]
-        late = [a - b for a, b in late if b > read_dump(first[2])[0]]      # (without those that were due before the start)
-        must(q[5] and len(late) >= 10 and max(late) < 0.01, '%s: files at %s after their times' % (where, ' '.join('%.4f' % v for v in late)))
-        out.append('files at most %.4f after their times' % max(late))
+        worst, t0 = [], read_dump(first[2])[0]
+        for each, tf in ((0.3, 7.35), (0.05, 6.63), (0.01, 6.307)):      # (long steps of 0.01 to 0.07)
+            q = ok('files', go('%sfiles%g' % (where, each), ball[2], first=1.e-3, tf='%gd0' % tf, nkernel=2, nfew=64, **dict(on, dtout='%gd0' % each, **how)))
+            late = [(struct.unpack_from('<d', open(f, 'rb').read(120), 60)[0], each * int(re.search(r'(\d+)\.sph', f).group(1))) for f in q[2]]
+            late = [a - b for a, b in late if b > t0]      # (without those that were due before the start)
+            # (the last one is that of the end of the run.  On the GPU a long step goes over the time of a file, which comes at its end, if the files are at least four such steps apart)
+            must(q[5] and len(late) > int(tf / each) - int(t0 / each) and max(late[:-1]) < (each / 4 + 0.005 if where else 0.01), '%s: a file every %g: %d files, long steps of up to %s, files at %s after their times' %
+                 (where, each, len(late), max(re.findall(r'nfew: dt= *(\S+) +is', q[4]), key=float), ' '.join('%.4f' % v for v in late)))
+            worst.append(max(late[:-1]))
+        out.append('files at most %s after their times' % ', '.join('%.4f' % v for v in worst))
     kw = dict(on, tf='6.2d0', dtout='0.2d0', nkernel=2, nfew=64)
     must(last(go('threads', ball[2], threads=3, **kw)) == last(go('thread', ball[2], threads=1, **kw)), 'the result depends on the number of threads')
     q = go('tie', ball[2], ntie=256, **kw)
@@ -3691,20 +3816,29 @@ def t_few_steps(ctx):
     must(b[5] and b[3] < 1e-2, 'a run that starts from an ordinary file: %d steps with short ones, the energy moves by %.1e of itself' % (b[5], b[3]))
     out.append('the bytes do not depend on the threads, nor on a stop in a run of %d steps, %d of them with short ones' % (len(q[1]), q[5]))
     if not cpu:
+        def begun(path):      # (as after a checkpoint: two usual steps first.  A code that writes files that were due before the start writes them there)
+            with open(path, 'r+b') as f:
+                f.seek(56)
+                f.write(struct.pack('<i', 1000))
         for k, case in ((0, one), (1, ball), (2, ball)):
-            kw = dict(on, nkernel=k, tf='6.3d0', dtout='0.1d0', nfew=64, ngravevery=3, gravevtol='1.d-3', ngravbal=1, **dev)
+            kw = dict(dict(on, dtout=-3), change=begun, nkernel=k, tf='6.3d0', nfew=64, ngravevery=3, gravevtol='1.d-3', ngravbal=1, **dev)
             r = ok('dev', go('dev%d' % k, case[k], **kw))
             must(r[5], 'nobody makes short steps (nkernel=%d)' % k)
-            for tag, v in [('SPHGPU_' + v, '1') for v in ('NOFEWLEAD', 'NOENDONE', 'NODTDEV', 'NOSTART', 'NOTREESRC', 'NOGRAVAHEAD', 'NOSORTAHEAD', 'NOOWNEARLY', 'SLOWDRAIN')] + [('STARSMASHER_TREE_NODES', '40')]:
+            for tag, v in [('SPHGPU_' + v, '1') for v in ('NOFEWLEAD', 'NOENDONE', 'NODTDEV', 'NOSTART', 'NOTREESRC', 'NOGRAVAHEAD', 'NOSORTAHEAD', 'NOOWNEARLY')] + [('STARSMASHER_TREE_NODES', '40')]:
                 q = ok(tag, go('%s%d' % (tag, k), case[k], env={tag: v}, **kw))
                 must(last(q) == last(r) and q[5] == r[5] and len(q[1]) == len(r[1]), '%s=%s (nkernel=%d) changes the bytes: %d and %d steps, %d and %d of them with short ones' % (tag, v, k, len(q[1]), len(r[1]), q[5], r[5]))
+            # the files do not change the run; and without files it is the same when the particles do not stay on the device (there the CPU ends the step of a file, and a long step ends before it)
+            p, q = (ok('no files', go('nofiles%d%d' % (k, m), case[k], env=e, **dict(kw, dtout='1.d30'))) for m, e in enumerate(({}, {'SPHGPU_SLOWDRAIN': '1'})))
+            must(p[1] == r[1] and p[5] == r[5] and len(r[2]) > len(p[2]) and 'snapshots made from what the device held' in r[4], 'nkernel=%d: the files change the run: %d and %d steps, %d and %d of them with short ones' %
+                 (k, len(r[1]), len(p[1]), r[5], p[5]))
+            must(last(q) == last(p) and q[5] == p[5] and len(q[1]) == len(p[1]), 'SPHGPU_SLOWDRAIN=1 (nkernel=%d) changes the bytes: %d and %d steps, %d and %d of them with short ones' % (k, len(q[1]), len(p[1]), q[5], p[5]))
         # (visits of the tree that find no room and are made again: so is the end of the step)
         kw = dict(kw, treeacc='0.3d0', nleafgrav=8)
         r, q = (ok('pool', go('pool%d' % m, ball[2], env=dict({'STARSMASHER_TREE_HEAVY': '24'}, **e), **kw)) for m, e in enumerate(({}, {'STARSMASHER_TREE_POOL': '20'})))
         again = len(re.findall('the call is done again', q[0].stdout + q[0].stderr))
         must(again and r[5] and last(q) == last(r), 'visits made again (%d) change the bytes: %d and %d steps, %d and %d of them with short ones' % (again, len(q[1]), len(r[1]), q[5], r[5]))
         # (particles that the device leaves to the CPU, which looks for their smoothing lengths from the same number whether the results are kept on the device or not)
-        r, q = (ok('left', go('left%d' % m, ball[2], env=dict({'SPHGPU_FLAGMOD': '7'}, **e), **kw)) for m, e in enumerate(({}, {'SPHGPU_SLOWDRAIN': '1'})))
+        r, q = (ok('left', go('left%d' % m, ball[2], env=dict({'SPHGPU_FLAGMOD': '7'}, **e), **dict(kw, dtout='1.d30'))) for m, e in enumerate(({}, {'SPHGPU_SLOWDRAIN': '1'})))
         left = [int(v) for v in re.findall(r'particles left to the CPUs: +(\d+)', r[4])]
         must(left and left[0] and r[5] and last(q) == last(r), '%s particles left to the CPUs change the bytes: %d and %d steps, %d and %d of them with short ones' % (left, len(q[1]), len(r[1]), q[5], r[5]))
         restart('devlong', **dict(long, **dev))
@@ -3817,6 +3951,7 @@ TESTS = {
     'gpu_state':        t_gpu_state,
     'gpu_devtree':      t_gpu_devtree,
     'gpu_keep':         t_gpu_keep,
+    'gpu_files':        t_gpu_files,
     'gpu_error':        t_gpu_error,
     'gpu_late':         t_gpu_late,
     'gravity_every':    t_gravity_every,

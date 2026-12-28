@@ -31,7 +31,9 @@
 !     the smoothing length in the force of a pair is divided by goes with F too, and does not fall either: it is small for a particle with few neighbors where their count changes with h, and one of
 !     F that comes there would be pushed, and push it, by that much too hard.
 !
-!     The step in which a file is written, a checkpoint is made or the run ends is a usual one, for all the particles, and a long step ends before the time of a file (few_until).
+!     The step in which a checkpoint is made or the run ends is a usual one, for all the particles.  So is the one of a file, and a long step ends before its time (few_until), where the CPUs end the
+!     step for it.  The GPU makes the file from what it holds, as if the run went on with the usual step, and goes on with the long one: the files do not change the run (gi_file in gpusph.f90), unless
+!     they are closer together than four long steps: then these are cut there too.
 !
 !     It is for one process, nheatbal=1, nav=3, hfloor=0 and no relaxation (main.f); with a point particle all the steps are usual ones.  On the GPU it needs the settings with which the particles
 !     stay there (those of nfast=1); the kernels k_few_* of SPHgrav_lib2/sph_gpu.cu make what the routines of this file make on the CPUs (ngpusph=0).  All the sums that the threads share are made
@@ -226,7 +228,7 @@
                s(1:n)=dl(1:n)
                dtn=min(dtn,few_near*few_kth(s,n,min(max(8,few_most/64),n-1)+1))
 !              (F is that of dtn, and the step may be shorter)
-               dtl=min(dtn,few_until(dt))
+               dtl=min(dtn,few_until(dt,0.d0))
                if(dtl.gt.few_gain*dt .and. .not.wanted(t+0.5d0*dtl)) then
                   do i=1,n
                      if(dl(i).lt.dtn) few_mark(i)=1
@@ -247,13 +249,18 @@
            ' times the shortest limit: ',merge(few_dnf,few_nf,few_card),' particles make shorter steps'
       end
 
-!     how long a step can be from x(n) on (t, where the usual step is d), so that the usual one behind it is the first to end after the time of the next file, or of the end of the run
-      real*8 function few_until(d)
+!     how long a step can be from x(n) on (t, where the usual step is d), so that the usual one behind it is the first to end after the time of the next file, or of the end of the run.  g>0: the GPU
+!     makes the files, that of this step too, and wants a step of the length g.  It may go over the time of a file, which is then written at its end, if the files are at least four such steps apart: a
+!     file is late by a quarter of dtout at most, and none is left out (output writes one for each step)
+      real*8 function few_until(d,g)
       include 'starsmasher.h'
       common /jumpcomm/ tjumpahead,rjump,rjumpfactor,rjumppercent,reentryfactor
-      real*8 d,tw
+      real*8 d,g,tw
+      integer k
       tw=min(tf,abs(tjumpahead))
-      if(dtout.gt.0.d0) tw=min(tw,dble(nout)*dtout)
+      k=nout
+      if(g.gt.0.d0 .and. t+0.5d0*d.ge.dble(nout)*dtout) k=nout+1
+      if(dtout.gt.0.d0 .and. (g.le.0.d0 .or. dtout.lt.4.d0*g)) tw=min(tw,dble(k)*dtout)
       few_until=tw-t-0.25d0*d
       end
 

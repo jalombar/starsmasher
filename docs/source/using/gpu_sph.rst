@@ -316,12 +316,17 @@ The step that stays on the device (one device)
 
 With the forces in single precision (``ngpusphprec`` 1 or 2, below) and the tree of the gravity made by the device (``ngravdevtree = 1``, see :doc:`gravity`) nothing on the CPU reads the particles in most steps.  They then stay on the
 device from one step to the next.  The CPU gets from it the numbers that it writes in the log and in the energy file (the sums, the smallest and the largest values and the particles that have them) and the limits of the step dt;
-it receives the particles when they are wanted: for a snapshot, a checkpoint, the end of the run, a particle that the CPU has to solve, or a step that is not the one the device went on with.  The number of threads
+it receives the particles when they are wanted: for a checkpoint, the end of the run, a particle that the CPU has to solve, or a step that is not the one the device went on with.  The number of threads
 hardly matters any more, and most of them sleep.
 
 It needs one rank, one device, shared steps, ``nrelax`` 0 or 1, ``neos = 1``, ``nintvar = 2`` and no point particles.  The dumps and the checkpoints have the same bytes as without it (``SPHGPU_NOKEEP=1``); in the energy file the last digit
-of a sum can be another one, because the CPU adds the particles in another order.  ``SPHGPU_KEEPCHECK=1`` (a test) fills with NaN the arrays that the CPU is not to read, and with 2 the CPU makes the same sums and stops at a
+of a sum can be another one, because the CPU adds the particles in another order, and the entropy, which is only printed, in double precision where the device uses single.  ``SPHGPU_KEEPCHECK=1`` (a test) fills with NaN the arrays that the CPU is not to read, and with 2 the CPU makes the same sums and stops at a
 difference.
+
+A snapshot does not stop this.  The device makes what the file holds besides the particles of the step (the velocities and the internal energy in the middle of the next step; for a file in double precision also the accelerations,
+``du/dt`` and ``div v``) and goes on with the next step, while the CPU gets the arrays of the file, 10 or 15, and writes them.  With 1.4 million particles on an L40S this saves the run
+about 30 ms a file, the time of three steps, and 40 to 85 ms with ``nfew``.  The files are the same bytes as when the CPU ends the step (``SPHGPU_NOFILE=1``).  In a relaxation the CPU still ends the step of every tenth snapshot, which comes with a ``col*.sph``.  It takes 32 bytes per
+particle in the memory of the device, or 72; without room for them the CPU ends the steps of the snapshots.
 
 Single precision (``ngpusphprec = 1`` and ``2``)
 ------------------------------------------------
@@ -376,7 +381,8 @@ Checking and measuring
 * ``SPHGPU_FLAGMOD=K`` (a test of the code, not for a run): every Kth particle is left to the CPU as if it had too many candidates, to
   check that the particles solved by the CPU and by the GPU in the same step give the same bits as the CPU alone.
 * Switches that send a part of the work back to the way it was done before, to look for the cause of a difference.  With each of them the bits must stay the same (the energy file apart, for the
-  step that stays on the device): ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs), ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE``, ``SPHGPU_NOKEEP`` (the sections above),
+  step that stays on the device): ``SPHGPU_NOMANY`` (the particles with more than 128 candidates solved by the CPUs), ``SPHGPU_NODIRECT``, ``SPHGPU_NOSTATE``, ``SPHGPU_NOKEEP``, ``SPHGPU_NOFILE`` (the sections above; ``SPHGPU_NOFILE=2``: the CPU
+  ends the step of a snapshot only when the GPU has gone on already),
   ``SPHGPU_NORATE`` (the gravity predicted by the CPUs with ``ngravevery``), ``SPHGPU_NOGRAVAHEAD`` (the visit of the gravity tree not queued in advance), ``SPHGPU_NOSORTAHEAD`` (nor the sort of the terms),
   ``SPHGPU_NOOWNEARLY`` (``div v`` and ``curl v`` made after the smoothing lengths and not with them), ``SPHGPU_NOSTART`` and ``SPHGPU_NOENDONE`` (more kernels at the start and at the end of a step in place of one),
   each set to 1.  ``SPHGPU_MANYROOM=K`` leaves room for the lists of few of the particles with many candidates (with ``ngpusphprec = 2`` it is the room for each particle at the start of the run, which then

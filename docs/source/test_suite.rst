@@ -186,6 +186,12 @@ something changed.  These tell you whether the answer is right.
        (``SPHGPU_KEEPCHECK = 1``) and with the sums made by the CPU too (2).  With a dump every 7 steps, across a checkpoint, in a relaxation, with particles left to
        the CPU, also when a solve is made again because its lists found no room, with a wrong dt now and then, with a tree made again, and with the gravity found every few steps
        (``ngravevery``).
+   * - ``gpu_files``
+     - The snapshots of a run whose particles stay on the GPU are made from what the GPU holds: all the files, the checkpoint and the energies are the bytes of ``SPHGPU_NOFILE = 1``, where the CPU ends the step of each (the total entropy,
+       which the two do not add up in the same precision, to a unit of its last printed digit), and so again with NaN in the arrays that the CPU is not to read (``SPHGPU_KEEPCHECK = 1``).  With a snapshot every 2 or 3 steps, light particles tied to their neighbours, a gravity predicted in most steps, a relaxation, checkpoints, a wrong dt
+       now and then, particles left to the CPU and an error of the GPU; a run that starts from such a snapshot goes on as from the other one.  With short steps for a few particles (``nfew``) the energies are those of a run
+       without snapshots, and the first snapshot is that of the CPU; where the CPU has to end the step though the GPU has gone on with a long one (``SPHGPU_NOFILE = 2``) nothing of that one is left, also with each of the
+       streams of the GPU late.  In a build with HDF5 also the ``out*.h5``.
    * - ``gpu_error``
      - An error of the GPU in the middle of a run (``SPHGPU_ERROR``, in the forces or in the smoothing lengths; one that comes when the GPU has begun the next step stops the run): the CPUs go on with the SPH, ``log0.sph`` says so, and the
        steps, the energies and the last positions are those of the run without the error but for the rounding; with the tree of the gravity made by the CPUs and by the GPU, and in single precision with

@@ -7,7 +7,8 @@
 //   LATE_STREAMS   the numbers of these streams with commas, in the order in which the program makes them (0: the default stream), or "all"
 //                  With the default stream also cudaMemcpy to the device from ordinary memory, always: it returns when the data have left the memory of the host, and they may arrive later, which
 //                  the streams that do not wait for the default one do not see
-//   LATE_SEED      for the random numbers that choose the kernels, the copies and the times (up to 0.8 ms)
+//   LATE_SEED      for the random numbers that choose the kernels, the copies and the times
+//   LATE_US        the longest of these times in microseconds (800)
 //   LATE_KERNEL    a part of the name of some kernels: 3 ms are waited before each of them
 //
 // At the end a line on the standard error says how many kernels there were, and how many kernels and copies each stream had.  (The declarations are those of cuda_runtime_api.h, which is not needed to compile this.)
@@ -34,6 +35,7 @@ std::map<const void *, const char *> name;
 const char *chosen = nullptr;
 long count[MOST], kernels = 0;
 bool ready = false, late[MOST];
+int longest = 800;
 int nstream = 0;
 unsigned long long state = 88172645463325252ULL;
 
@@ -60,6 +62,7 @@ void begin()
     s = *e ? e + 1 : e;
   }
   chosen = getenv("LATE_KERNEL");
+  if (getenv("LATE_US") && atoi(getenv("LATE_US")) > 0) longest = atoi(getenv("LATE_US"));
   if (r) state ^= 0x9E3779B97F4A7C15ULL * (unsigned long long)(atoll(r) + 1);
   atexit(report);
 }
@@ -84,7 +87,7 @@ void before(void *stream, const void *kernel)
     if (kernel) kernels++;
     if (chosen && kernel && name.count(kernel) && strstr(name[kernel], chosen)) us = 3000;
     else if (!late[k] || draw() % 2) return;
-    else us = 1 + draw() % 800;
+    else us = 1 + draw() % longest;
   }
   cudaLaunchHostFunc(stream, nap, (void *)us);
 }

@@ -125,7 +125,7 @@
       subroutine advance
 !     implements second-order accurate leap-frog sph step
       use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gw_dlate,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed,&
-           gi_sdev,gi_vold,gi_vsync,gi_shere,gi_wanted
+           gi_sdev,gi_vold,gi_vsync,gi_shere,gi_wanted,gi_cpu
       use few_mod, only: few_most
       use enout_early_mod, only: eo_ready
       use gravrate_mod, only: gr_pred,gr_row
@@ -431,7 +431,7 @@
 !     (it does all of it when nothing reads the particles at the end of this step: gi_state in gpusph.f90)
       if(gi_sdev) then
          t=t+dthnew
-         if(gi_wanted(t)) stop 'advance: the particles are wanted at the end of a step that was left to the device'
+         if(gi_cpu(t)) stop 'advance: the particles are wanted at the end of a step that was left to the device'
          return
       endif
 

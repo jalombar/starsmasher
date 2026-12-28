@@ -271,8 +271,26 @@ c     1 if this build has the HDF5 writer (make HDF5=1), 0 if not
 ********************************************************************
       subroutine output
 c     output at every iteration
+      use gpusph_mod, only: gi_sdev,gi_file,gi_ft,gi_fdt
       include 'starsmasher.h'
-      
+      real*8 tnow,dtnow
+
+c     (the particles have gone on on the GPU: if a snapshot is due it has given
+c     what it holds, see gi_file in gpusph.f90)
+      if(gi_sdev) then
+         if(.not.gi_file) return
+         call gpu_sph_file_wait
+         tnow=t
+         dtnow=dt
+         t=gi_ft
+         dt=gi_fdt
+         call duout
+         nout=nout+1
+         t=tnow
+         dt=dtnow
+         return
+      endif
+
 c     output every dtout:
       if (dtout.gt.0.d0) then
          if ((t.ge.dble(nout)*dtout).or.(t.ge.tf)) then
