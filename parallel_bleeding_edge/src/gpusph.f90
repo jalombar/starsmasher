@@ -106,6 +106,8 @@
 !     the smoothing lengths, sums and lists of this step were just made on the GPU (the forces use what the devices hold if the
 !     library can, see gpu_sph_forces)
       logical, save :: gs_fresh=.false.
+!     the lists of the neighbours of this step are in list() (they may have stayed on the GPU, see gpusph_lists)
+      logical, save :: gs_lhere=.true.
 !     1 for the particles of the rank (i-n_lower+1) that the GPU did not do
       integer, allocatable, save :: gs_flag(:)
 !     the same particles as a list (gs_list(1:gs_nlist), in increasing order): rho_and_h solves only those
@@ -400,6 +402,7 @@
 !     compares (checking=.true.).
 !***********************************************************************
       subroutine gpusph_rhoh(divv,done,nflag,ltot,checking)
+      use few_mod, only: few_most
       include 'starsmasher.h'
       real*8 hnarg,hdarg
       real*8 divv(*)
@@ -415,6 +418,7 @@
       done=.false.
       checking=.false.
       gs_fresh=.false.
+      gs_lhere=.true.
       nflag=0
       ltot=0
       call gpusph_usable(why,1)
@@ -437,7 +441,11 @@
 !     (if the particles are on the device only, so are the guesses: the library puts them in hp itself if it does not finish)
       gs_hp0=.false.
       call gpu_sph_keep_now(kept)
-      if(kept.eq.0) call gs_hguess
+      if(kept.eq.0) then
+!        (nfew: those of the particles that have made short steps come with the state)
+         if(gi_sdev .and. few_most.gt.0) call gpu_sph_state_wait(2)
+         call gs_hguess
+      endif
       listcap=nnmax*nmax
 !     Verlet lists (bit 4 of ngpusph): the margin of the candidate lists kept between steps, as a fraction of the radius; 0 for none
       skinarg=0.d0
@@ -537,6 +545,7 @@
       endif
       gs_nlist=nflag
       done=.true.
+      gs_lhere=skiplist.eq.0
 !     (with particles the CPU solves, the devices hold the data too when there are several: the library says so, and the forces
 !     take what the CPU made of those particles to the devices; otherwise the forces read the arrays of the CPU)
       gs_fresh=.true.
@@ -565,6 +574,22 @@
          ltot=0
       endif
       end subroutine gpusph_rhoh
+
+!     the lists of the neighbours of this step, with what else was made with them, in the arrays of the CPU, if they have stayed on the GPU
+      subroutine gpusph_lists
+      include 'starsmasher.h'
+      include 'mpif.h'
+      integer ierr
+      if(gs_lhere) return
+      call gpu_sph_getlists(list,ierr)
+      if(ierr.ne.0) then
+         write(6,*) 'gpusph: the neighbour lists are not on the GPU either after an error of CUDA in the forces:'
+         write(6,*) '   the run stops.  Start it again in the same directory: it goes on from the last checkpoint'
+         call flush(6)
+         call mpi_abort(mpi_comm_world,1,ierr)
+      endif
+      gs_lhere=.true.
+      end subroutine gpusph_lists
 
 !     the guesses of h of this rank's particles, kept
       subroutine gs_hguess
@@ -621,6 +646,7 @@
       subroutine gi_state
       use enout_early_mod, only: eo_ready
       use tie_mod, only: tie_dev,tie_devdt
+      use few_mod, only: few_ddev,few_ddt
       include 'starsmasher.h'
       integer ok
       gi_sdev=.false.
@@ -630,6 +656,8 @@
       if(dtforce.gt.0.d0) gi_sdt=dtforce
 !     (ntie>0: tie_end will give dt the step without the light particles, which the device has found)
       if(tie_dev) gi_sdt=tie_devdt
+!     (nfew: the long step that the device goes on with)
+      if(few_ddev) gi_sdt=few_ddt
       if(gi_wanted(t+0.5d0*gi_sdt)) return
       call gpu_sph_state(n,gi_sdt,ok)
       gi_sdev=ok.eq.1
@@ -874,6 +902,7 @@
       subroutine gi_go
       use gravrate_mod, only: gr_pred,gr_nev,gr_line,gr_a1,gr_a2,gr_w,gr_give
       use tie_mod, only: tie_n
+      use few_mod, only: few_dcpu
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -913,7 +942,7 @@
       call gpu_sph_int_heat(merge(2,nheatbal,nheatbal.eq.1 .and. nrelax.eq.1 .and. t.lt.treloff))
       call gi_vpred
       call gpu_sph_int_go(n,n_lower,n_upper,dt,dth,dthnew,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,vxo,vyo,vzo,uo,&
-           vxdot,vydot,vzdot,udot,uijmax,divv,tie_n,status)
+           vxdot,vydot,vzdot,udot,uijmax,divv,merge(-1,tie_n,few_dcpu),status)
       gi_pending=status.eq.0
       end subroutine gi_go
 
@@ -954,6 +983,7 @@
       subroutine gi_arm
       use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_line,gr_a1,gr_a2,gr_w,gr_give
       use tie_mod, only: tie_dev
+      use few_mod, only: few_most,few_card,few_cour,few_ddev,few_dold
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -963,7 +993,7 @@
       common/commdivv/divv
       integer armed,ngrav,skiplist,gok,ikeep
       real*8 skinarg,cn(4)
-      type(c_funptr), save :: cbf,cbt
+      type(c_funptr), save :: cbf,cbt,cbw
       logical needvdotsm
       external needvdotsm
       gi_limok=.false.
@@ -1023,6 +1053,12 @@
       tie_dev=.false.
       cbt=c_funloc(gi_tie_cb)
       call gpu_sph_int_tie(merge(ntie,0,armed.eq.1 .and. .not.dtforce.gt.0.d0),tielight,cbt)
+!     (nfew: the few particles with the shortest limits make steps of their own, fewstep.f90.  A run that starts from a checkpoint has nothing on the device in its first two steps, and makes them
+!     without; so does the run that has written the checkpoint, see gi_few_cb)
+      few_ddev=.false.
+      cbw=c_funloc(gi_few_cb)
+      call gpu_sph_int_few(merge(few_most,0,few_card .and. ikeep.eq.1),merge(1,0,few_dold),fewratio,few_cour,&
+           merge(1,0,mod(nit,nitch).lt.3),cbw)
       call gpu_sph_int_arm(armed,n,n_lower,n_upper,dth,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,cn,dtforce,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,cbf)
       end subroutine gi_arm
@@ -1066,6 +1102,27 @@
       tie_devn=gn
       tie_dev=.true.
       end subroutine gi_tie_cb
+
+!     nfew: may the device go on with the long step gdt, in which gnf particles make short ones?  Not if the CPU is to have the particles at the end of this step
+      subroutine gi_few_cb(gdt,gnf,gyes) bind(C, name='gi_few_cb')
+      use few_mod, only: few_gain,few_ddev,few_ddt,few_dnf
+      include 'starsmasher.h'
+      real*8, external :: few_until
+      real(c_double) :: gdt
+      integer(c_int) :: gnf,gyes
+      real*8 dtl
+      gyes=0
+!     (not in the first steps after a checkpoint: a run that starts from it has nothing on the device yet, and is to give the same bits)
+      if(mod(nit,nitch).lt.3) return
+      dtl=min(gdt,few_until(gi_dtall))
+      if(.not.dtl.gt.few_gain*gi_dtall) return
+      if(gi_wanted(t+0.5d0*gi_dtall) .or. gi_wanted(t+0.5d0*dtl) .or. gi_dbg .or. .not.gi_limok) return
+      gdt=dtl
+      few_ddt=dtl
+      few_dnf=gnf
+      few_ddev=.true.
+      gyes=1
+      end subroutine gi_few_cb
 
 !     limit j of particle i: the smallest so far, and the first particle that has it (what the loop of tstep finds)
       subroutine gi_least(j,d,i)
@@ -1200,6 +1257,7 @@
 !     after the GPU, on the same data; the two are compared (one line in log0.sph) and the arrays hold the results of the CPU.
 !***********************************************************************
       subroutine gpusph_forces(nloop,alpha1,beta1,mvx,mvy,mvz,mgx,mgy,mgz,done)
+      use few_mod, only: few_dfrc
       include 'starsmasher.h'
       include 'mpif.h'
       integer nloop,ndir
@@ -1222,6 +1280,7 @@
       character(len=32) what
       what='the pair sums (forces)'
       done=.false.
+      few_dfrc=.false.
       call gpusph_usable(why,2)
       if(why.ne.0) then
          call gpusph_pres
@@ -1324,13 +1383,7 @@
             call gpusph_fail(7)
             call gpusph_say(what,7,2)
 !           (the lists may have stayed on the GPU: the CPU forces need them)
-            call gpu_sph_getlists(list,ierr)
-            if(ierr.ne.0) then
-               write(6,*) 'gpusph: the neighbour lists are not on the GPU either after an error of CUDA in the forces:'
-               write(6,*) '   the run stops.  Start it again in the same directory: it goes on from the last checkpoint'
-               call flush(6)
-               call mpi_abort(mpi_comm_world,1,ierr)
-            endif
+            call gpusph_lists
             if(gpusph_cmpidle(7)) then
                call gpusph_fidle(nloop,alpha1,beta1,mvx,mvy,mvz,mgx,mgy,mgz)
                done=.true.
@@ -1342,6 +1395,7 @@
       endif
       call gpusph_say(what,0,2)
       done=.true.
+      few_dfrc=iand(ngpusphcheck,2).eq.0
 !     the terms the viscosity gave a huge value (uvchunk writes one line for each and stops a run with a tiny time step)
       if(nlarge.gt.0) then
          write(69,*)'c warning large udbij: ',nlarge,' terms'
@@ -1524,3 +1578,9 @@
       end subroutine gpusph_fcompare
 
       end module gpusph_mod
+
+!     gpusph_lists for fewstep.f90, whose own module gpusph_mod uses
+      subroutine few_lists
+      use gpusph_mod, only: gpusph_lists
+      call gpusph_lists
+      end subroutine few_lists

@@ -416,6 +416,26 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       real*8 light
       type(c_funptr) cb
       end
+      subroutine gpu_sph_int_few(most,old,ratio,cour,start,cb)
+      use iso_c_binding
+      integer most,old,start
+      real*8 ratio,cour
+      type(c_funptr) cb
+      end
+      subroutine gpu_sph_few_old(room,m,who,p,g,last,made)
+      integer room,m,who(*),made
+      real*8 p(4,*),g(14,*),last
+      made=0
+      m=0
+      last=0.d0
+      end
+      subroutine gpu_sph_few_undo
+      end
+
+      subroutine gpu_sph_few_stats(s)
+      integer*8 s(6)
+      s=0
+      end
       subroutine gpu_sph_direct_hyd(n,hx,hy,hz)
       integer n
       real*8 hx(*),hy(*),hz(*)

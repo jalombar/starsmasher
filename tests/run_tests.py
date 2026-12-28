@@ -993,7 +993,7 @@ def t_gpu_many(ctx):
                         raise Fail('%s, %s %s: %s particles with more than 128 candidates and left to the CPUs' % (name, mode, sub, b[2]))
                     if not sub:
                         out.append('%s %s: %d in %d rows, %d of them left' % (name, mode, b[2][0], len(b[0]), b[2][1]))
-            single = dict(ngpusph=7, ngpusphprec=2, nvpred=1, cn1='0.3d0', cn3='0.1d0')
+            single = dict(ngpusph=7, ngpusphprec=2, nvpred=1, cn1='0.3d0', cn3='0.1d0', nfew=0)
             a, b = go('%s_single' % name, start, **single), go('%s_single_nomany' % name, start, {'SPHGPU_NOMANY': '1'}, **single)
             off = max(abs(x[4] - y[4]) for x, y in zip(a[0], b[0])) / abs(a[0][0][4])
             if abs(len(a[0]) - len(b[0])) > 1 or off > 2e-6 or b[2] is None or b[2][1] == 0:
@@ -1754,7 +1754,7 @@ def t_gpu_integ(ctx):
     out = []
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24, ntie=0)
+    base = dict(POLY, nrelax=0, tf=1, dtout=1, ngravtree=2, treeacc=0.45, nleafgrav=24, ntie=0, nfew=0)
     paths = (('noeos', {'SPHGPU_NOEOS': '1'}), ('gravfirst', {'SPHGPU_GRAVFIRST': '1'}), ('split0', {'SPHGPU_TREESPLIT': '0'}), ('split1', {'SPHGPU_TREESPLIT': '1'}),
              ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}), ('dtwrong', {'SPHGPU_DTWRONG': '3', 'SPHGPU_INTCHECK': '1'}),
              ('dp0', {'SPHGPU_FASTDP': '0'}), ('dp1', {'SPHGPU_FASTDP': '1'}))
@@ -2008,7 +2008,7 @@ def t_gravity_device(ctx):
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, ngravdevtree=0)
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, ngravdevtree=0, nfew=0)
     names_env = ('SPHGPU_NOTREESRC', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NOAHEAD', 'SPHGPU_NDEV', 'STARSMASHER_TREE_HEAVY')
     saved = {k: os.environ.get(k) for k in names_env}
     out, star = [], []
@@ -2069,7 +2069,7 @@ def t_gpu_direct(ctx):
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, nfew=0)
     names_env = ('SPHGPU_NODIRECT', 'SPHGPU_NORATE', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'SPHGPU_FASTDP', 'SPHGPU_NOAHEAD', 'SPHGPU_NODTDEV', 'SPHGPU_DTWRONG', 'SPHGPU_NOINT', 'SPHGPU_GRAVFIRST',
                  'STARSMASHER_TREE_HEAVY', 'STARSMASHER_TREE_POOL')
     saved = {k: os.environ.get(k) for k in names_env}
@@ -2132,7 +2132,7 @@ def t_gpu_state(ctx):
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
-    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, nfew=0)
     names_env = ('SPHGPU_NOSTATE', 'SPHGPU_NORATE', 'SPHGPU_NODIRECT', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'SPHGPU_NOAHEAD', 'SPHGPU_NODTDEV', 'SPHGPU_DTWRONG', 'SPHGPU_NOINT',
                  'STARSMASHER_TREE_HEAVY', 'STARSMASHER_TREE_POOL')
     saved = {k: os.environ.get(k) for k in names_env}
@@ -2160,7 +2160,7 @@ def t_gpu_state(ctx):
     hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
     cases = [('plain', {}, {}, True), ('t1', {}, dict(th=1), True), ('t4', {}, dict(th=4), True), ('order4', {}, dict(ngravorder=4, treeacc=0.6), True), ('rebuild4', {}, dict(ngravrebuild=4), True),
              ('vpred2', {}, dict(nvpred=2), True), ('vpred3', {}, v3, True), ('every7', {}, dict(dtout=-7), True), ('v3every7', {}, dict(v3, dtout=-7), True),
-             ('checkpoint', {}, dict(v3, n=1000, tf=14, dtout=7, cn1='0.3d0', ntie=0), True), ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('v3fm100', {'SPHGPU_FLAGMOD': '100'}, v3, True),
+             ('checkpoint', {}, dict(v3, n=1000, tf=14, dtout=7, cn1='0.3d0', ntie=0, nfew=0), True), ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('v3fm100', {'SPHGPU_FLAGMOD': '100'}, v3, True),
              ('nodtdev', {'SPHGPU_NODTDEV': '1'}, {}, True), ('dtwrong', {'SPHGPU_DTWRONG': '5'}, {}, True), ('v3dtwrong', {'SPHGPU_DTWRONG': '5'}, v3, True),
              ('v3noahead', {'SPHGPU_NOAHEAD': '1'}, v3, True), ('v3split1', {'SPHGPU_TREESPLIT': '1'}, v3, True), ('relax', {}, dict(nrelax=1, trelax=1.0), True),
              ('v3relax', {}, dict(v3, nrelax=1, trelax=1.0), True),
@@ -2485,7 +2485,7 @@ def t_gpu_keep(ctx):
     if not ctx.exe:
         raise Fail('no GPU executable')
     fast = dict(ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
-    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, nleafgrav=24, ngpusph=7, ngravdevtree=1, **fast)
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, nleafgrav=24, ngpusph=7, ngravdevtree=1, nfew=0, **fast)
     names_env = ('SPHGPU_NOKEEP', 'SPHGPU_KEEPCHECK', 'SPHGPU_NORATE', 'SPHGPU_NOSTATE', 'SPHGPU_NODIRECT', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'SPHGPU_NOAHEAD', 'SPHGPU_NODTDEV', 'SPHGPU_DTWRONG', 'SPHGPU_NOINT',
                  'SPHGPU_NOGRAVAHEAD', 'STARSMASHER_TREE_NODES', 'STARSMASHER_TREE_HEAVY', 'STARSMASHER_TREE_POOL', 'SPHGPU_NOENDONE', 'SPHGPU_NOOWNEARLY', 'SPHGPU_NOSORTAHEAD', 'SPHGPU_NOFORM', 'SPHGPU_NOROOM')
     saved = {k: os.environ.get(k) for k in names_env}
@@ -2540,7 +2540,7 @@ def t_gpu_keep(ctx):
              ('every4_fm1000_noroom', {'SPHGPU_FLAGMOD': '1000', 'SPHGPU_NOROOM': '30'}, dict(ngravevery=4)),
              ('every4_dtwrong', {'SPHGPU_DTWRONG': '5'}, dict(ngravevery=4)), ('every4_nodes', {'STARSMASHER_TREE_NODES': '40'}, dict(ngravevery=4)),
              ('every4_relax', {}, dict(ngravevery=4, nrelax=1, trelax=1.0)), ('every4_slow', {}, dict(slow, ngravevery=4)),
-             ('checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', cn1='0.3d0', ntie=0)), ('every4_checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', ngravevery=4, cn1='0.3d0', ntie=0))]
+             ('checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', cn1='0.3d0', ntie=0, nfew=0)), ('every4_checkpoint', {}, dict(n=1000, tf=14, dtout='1.d30', ngravevery=4, cn1='0.3d0', ntie=0, nfew=0))]
     none = [('double', {}, dict(ngpusphprec=0)), ('cputree', {}, dict(ngravdevtree=0)), ('nostate', {'SPHGPU_NOSTATE': '1'}, {}), ('nodirect', {'SPHGPU_NODIRECT': '1'}, {}), ('noint', {'SPHGPU_NOINT': '1'}, {}),
             ('norate', {'SPHGPU_NORATE': '1'}, dict(ngravevery=4)), ('point', {}, hole), ('block', {}, dict(nblock=1)), ('ndev2', {'SPHGPU_NDEV': '2'}, {})]
     try:
@@ -3137,6 +3137,37 @@ def stirred(src, dst, seed=3):
         struct.pack_into('<d', data, q + 96, struct.unpack_from('<d', data, q + 96)[0] * 10.0 ** rng.uniform(-1.0, 1.0))
     open(dst, 'wb').write(data)
 
+def star_runs(ctx, name, star, says):
+    """The runs of the tests in which some particles of a star are changed by hand.  go(tag, start=(dump, r0, light, hot, ...)) starts from the dump with that particle (see hot_particle), copy= from a dump as it is, two= makes the
+    file star.sph of a 'hyp' run.  It gives the process, the energies, the dumps, the largest relative change of the energy, the text of log0.sph and how often the words says are in it."""
+    def go(tag, start=None, env={}, copy=None, two=None, first=None, change=None, **kw):
+        d = ctx.dir('%s_%s' % (name, tag))
+        for s in start if isinstance(start, list) else [start] if start else []:      # (a list: one particle after the other, all but the first one in the file that is already there)
+            hot_particle(s[0] or os.path.join(d, 'restartrad.sph'), os.path.join(d, 'restartrad.sph'), *s[1:])
+        if first:      # (the length of the first step, which a run that starts from a file takes from its header)
+            with open(os.path.join(d, 'restartrad.sph'), 'r+b') as f:
+                f.seek(112)
+                f.write(struct.pack('<d', first))
+        if change:
+            change(os.path.join(d, 'restartrad.sph'))
+        if copy:
+            shutil.copy(copy, os.path.join(d, 'restartrad.sph'))
+        if two:
+            hot_particle(*two[:1] + (os.path.join(d, 'star.sph'),) + two[1:])
+        old = {a: os.environ.get(a) for a in env}
+        os.environ.update(env)
+        try:
+            p, e = run(ctx.exe, d, **dict(star, **dict({'threads': 4, 'np': 1}, **kw)))
+        finally:
+            for a, v in old.items():
+                os.environ.pop(a) if v is None else os.environ.__setitem__(a, v)
+        E = [float(l.split()[4]) for l in open(e)] if os.path.exists(e) else []
+        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        g = os.path.join(d, 'log0.sph')
+        log = open(g, errors='replace').read() if os.path.exists(g) else ''
+        return p, E, f, max(abs(x / E[0] - 1) for x in E) if E else 9.0, log, log.count(says)
+    return go
+
 def t_steep_step(ctx):
     """cnsteep keeps the energy of a run with a light particle much hotter than its neighbours, which without it gains energy at every step.
 
@@ -3403,32 +3434,7 @@ def t_tied_particles(ctx):
         raise Fail('no executable')
     cpu = ctx.exe.endswith('_cpu_sph')
     star = dict(POLY, n=1300, nrelax=0, starmass='1.d0', starradius='1.d0', nnopt=23, nvpred=3, ngpusph=0, ngravtree=1, treeacc=0.45, nleafgrav=24, cn3='0.3d0')
-    def go(tag, start=None, env={}, copy=None, two=None, first=None, change=None, **kw):
-        d = ctx.dir('tied_%s' % tag)
-        for s in start if isinstance(start, list) else [start] if start else []:      # (a list: one particle after the other, all but the first one in the file that is already there)
-            hot_particle(s[0] or os.path.join(d, 'restartrad.sph'), os.path.join(d, 'restartrad.sph'), *s[1:])
-        if first:      # (the length of the first step, which a run that starts from a file takes from its header)
-            with open(os.path.join(d, 'restartrad.sph'), 'r+b') as f:
-                f.seek(112)
-                f.write(struct.pack('<d', first))
-        if change:
-            change(os.path.join(d, 'restartrad.sph'))
-        if copy:
-            shutil.copy(copy, os.path.join(d, 'restartrad.sph'))
-        if two:
-            hot_particle(*two[:1] + (os.path.join(d, 'star.sph'),) + two[1:])
-        old = {a: os.environ.get(a) for a in env}
-        os.environ.update(env)
-        try:
-            p, e = run(ctx.exe, d, **dict(star, **dict({'threads': 4, 'np': 1}, **kw)))
-        finally:
-            for a, v in old.items():
-                os.environ.pop(a) if v is None else os.environ.__setitem__(a, v)
-        E = [float(l.split()[4]) for l in open(e)] if os.path.exists(e) else []
-        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
-        g = os.path.join(d, 'log0.sph')
-        log = open(g, errors='replace').read() if os.path.exists(g) else ''
-        return p, E, f, max(abs(x / E[0] - 1) for x in E) if E else 9.0, log, log.count('particles go with their neighbours')
+    go = star_runs(ctx, 'tied', star, 'particles go with their neighbours')
     def last(q):
         return open(q[2][-1], 'rb').read() if q[2] else None
     def ok(tag, q):
@@ -3595,6 +3601,146 @@ def t_tied_particles(ctx):
     out.append('where it cannot be used it is off')
     return 'ntie: ' + '; '.join(out)
 
+def t_few_steps(ctx):
+    """nfew: the few particles with the shortest limits make short steps of their own, all the others a longer one, and what they give to each other stays exact.
+
+    A polytrope settles for six time units; then one of its particles, or all those of a small ball, are made much lighter and hotter, and the run goes on with the settings for shorter runs.
+    """
+    if not ctx.exe:
+        raise Fail('no executable')
+    cpu = ctx.exe.endswith('_cpu_sph')
+    star = dict(POLY, n=1300, nrelax=0, starmass='1.d0', starradius='1.d0', nnopt=23, nvpred=3, ngpusph=0, ngravtree=1, treeacc=0.45, nleafgrav=24, cn3='0.3d0')
+    go = star_runs(ctx, 'few', star, 'particles make shorter steps')
+    def must(right, say, *q):
+        if not right:
+            raise Fail(say + ''.join('\n%s' % (a[0].stdout + a[0].stderr)[-400:] for a in q))
+    def last(q):
+        return open(q[2][-1], 'rb').read() if q[2] else None
+    def ok(tag, q):
+        must(q[0].returncode == 0 and q[2], '%s: return code %d' % (tag, q[0].returncode), q)
+        return q
+    on = dict(nheatbal=1, cnsteep='0.6d0', cn1='0.4d0', cn3='0.6d0', dtout='1.d30')
+    dev = dict(ngpusph=7, ngravtree=2, ngpusphprec=2, ngravdevtree=1)
+    first = {k: ok('the star of kernel %d' % k, go('star%d' % k, tf='6.d0', dtout='6.d0', nkernel=k))[2][-1] for k in (0, 1, 2)}
+    one = {k: (first[k], 0.4, 100.0, 300.0) for k in first}
+    ball = {k: (first[k], 0.4, 100.0, 300.0, 0.15) for k in first}
+    out = []
+    for where, how in (('', {}),) + (() if cpu else (('dev', dev),)):
+        worst, less = 0.0, 1e30
+        for name, case in (('one', one), ('ball', ball)):
+            for k in (0, 1, 2):
+                a, q = (go('%s%s%d_%d' % (where, name, k, m), case[k], first=1e-6, tf='7.d0', nkernel=k, nfew=m, **dict(on, **how)) for m in (0, 64))
+                must(not a[0].returncode and not q[0].returncode and q[5] and q[3] < 1e-2 and 3 * len(q[1]) < 2 * len(a[1]), '%s%s, nkernel=%d: %d steps against %d, %d of them with short ones; the energy moves by %.1e of itself (%.1e with nfew=0)' %
+                     (where, name, k, len(q[1]), len(a[1]), q[5], q[3], a[3]), q)
+                worst, less = max(worst, q[3]), min(less, len(a[1]) / len(q[1]))
+        out.append('%s%.1f times fewer steps at least, the energy holds within %.1e' % ('on the device ' if where else '', less, worst))
+        for name, kw, two in (('fall', dict(sep0='2.8d0', rp='1.2d0', vinf2='0.d0', tf='7.d0'), (first[2], 0.7, 100.0, 300.0, 0.3)), ('shot', dict(sep0='2.8d0', rp='0.1d0', vinf2='10.d0', tf='3.d0'), (first[2], 0.7, 1.0, 1.0))):
+            kw = dict(on, init="'hyp'", startfile1="'star.sph'", startfile2="'star.sph'", nkernel=2, ngravevery=3, gravevtol='1.d-3', **dict(kw, **how))
+            a, q = (go('%s%s_%d' % (where, name, m), two=two, nfew=m, **kw) for m in (0, 64))
+            must(not a[0].returncode and not q[0].returncode and q[5] and q[3] < max(5e-3, 4 * a[3]) and 10 * len(q[1]) < 9 * len(a[1]), '%s%s: %d steps against %d, %d of them with short ones; the energy moves by %.1e of itself (%.1e with nfew=0)' %
+                 (where, name, len(q[1]), len(a[1]), q[5], q[3], a[3]), q)
+            out.append('%d steps against %d and %.1e in %s' % (len(q[1]), len(a[1]), q[3], name))
+        for name, case, kw in (('cold', (first[2], 0.4, 100.0, 1e-12), {}), ('bomb', (first[2], 0.4, 30.0, 1e4), {}), ('fly', (first[2], 0.4, 30.0, 30.0, 0.0, 10.0), {})):
+            a, q = (go('%s%s_%d' % (where, name, m), case, first=1e-6, tf='6.3d0', nkernel=2, nfew=m, **dict(on, **how)) for m in (0, 64))
+            must(not a[0].returncode and not q[0].returncode and q[5] and q[3] < max(1e-3, 2 * a[3]) and len(q[1]) <= len(a[1]) + 20, '%s%s: %d steps against %d, %d of them with short ones; the energy moves by %.1e of itself (%.1e with nfew=0)' %
+                 (where, name, len(q[1]), len(a[1]), q[5], q[3], a[3]), q)
+    # without gravity: the momentum and K+U of the files
+    def moves(tag, case, **kw):
+        q, w, m = ok(tag, go('free_' + tag, case, first=1e-6, **dict(dict(on, ngr=0, tf='6.6d0', dtout='0.1d0', nfew=64), **kw))), [], []
+        must(q[5], '%s: nobody makes short steps' % tag)
+        for f in q[2]:
+            p = read_dump(f, full=True)[1]
+            w.append(math.fsum(a[3] * (0.5 * (a[6] ** 2 + a[7] ** 2 + a[8] ** 2) + a[12]) for a in p))
+            m.append([math.fsum(a[3] * a[c] for a in p) for c in (6, 7, 8)] + [math.fsum(a[3] * abs(a[c]) for a in p for c in (6, 7, 8))])
+        must(len(w) >= 4, '%s: only %d files' % (tag, len(w)))
+        return max(abs(x / w[0] - 1) for x in w), max(abs(a[c] - m[0][c]) / max(b[3] for b in m) for a in m for c in (0, 1, 2))
+    most = [0.0, 0.0]
+    for k in (0, 1, 2):
+        for a, c in (('one', one), ('ball', ball)):
+            e, m = moves('%s%d' % (a, k), c[k], nkernel=k)
+            must(e < 1e-12 and m < 1e-13, '%s, nkernel=%d: without gravity K+U moves by %.1e of itself, the momentum by %.1e' % (a, k, e, m))
+            most = [max(most[0], e), max(most[1], m)]
+    out.append('without gravity K+U moves by %.0e and the momentum by %.0e at most' % tuple(most))
+    # the files are written at their times
+    for where, how in (('', {}),) + (() if cpu else (('dev', dev),)):
+        q = ok('files', go(where + 'files', ball[2], first=1.e-3, tf='6.6d0', nkernel=2, nfew=64, **dict(on, dtout='0.05d0', **how)))
+        late = [(struct.unpack_from('<d', open(f, 'rb').read(120), 60)[0], 0.05 * int(re.search(r'(\d+)\.sph', f).group(1))) for f in q[2]]
+        late = [a - b for a, b in late if b > read_dump(first[2])[0]]      # (without those that were due before the start)
+        must(q[5] and len(late) >= 10 and max(late) < 0.01, '%s: files at %s after their times' % (where, ' '.join('%.4f' % v for v in late)))
+        out.append('files at most %.4f after their times' % max(late))
+    kw = dict(on, tf='6.2d0', dtout='0.2d0', nkernel=2, nfew=64)
+    must(last(go('threads', ball[2], threads=3, **kw)) == last(go('thread', ball[2], threads=1, **kw)), 'the result depends on the number of threads')
+    q = go('tie', ball[2], ntie=256, **kw)
+    must('nfew: ntie=0' in q[4] and last(q) == last(go('thread', ball[2], threads=1, **kw)), 'nfew does not turn ntie off')
+    kw = dict(on, nkernel=2, tf='6.2d0', dtout='0.2d0')
+    must(last(ok('zero', go('zero', one[2], nfew=0, **kw))) == last(ok('none', go('none', one[2], **kw))), 'nfew=0 changes a bit of a run without the option')
+    q = go('auto', one[2], nfew=-1, **dict(kw, **({} if cpu else dev)))
+    must('nfew=-1: nfew=0' in q[4] and last(q) == last(go('auto0', one[2], nfew=0, **dict(kw, **({} if cpu else dev)))), 'nfew=-1 is not nfew=0 with %d particles' % 1300)
+    def restart(tag, env={}, **kw):
+        q = ok(tag, go(tag, ball[2], env=env, **kw))
+        ck = os.path.join(os.path.dirname(q[2][-1]), 'restartrad.sph')
+        must(read_dump(ck)[0] > read_dump(first[2])[0], '%s: the run of %d steps wrote no checkpoint' % (tag, len(q[1])))
+        r = ok(tag + 'again', go(tag + 'again', copy=ck, env=env, **kw))
+        must(last(r) == last(q) and r[5], '%s: a run that starts from a checkpoint of another one does not end as that one (%d of its steps with short ones)' % (tag, r[5]))
+        return q
+    long = dict(on, nkernel=2, tf='9.d0', dtout='9.d0', cn1='0.017d0', cn3='0.017d0', nfew=64)
+    q = restart('long', **long)
+    kw = dict(kw, nfew=64, dtout='0.1d0')
+    a = ok('stop', go('stop', ball[2], **dict(kw, tf='6.4d0')))
+    b = ok('goon', go('goon', copy=a[2][-2], **dict(kw, tf='7.d0')))
+    must(b[5] and b[3] < 1e-2, 'a run that starts from an ordinary file: %d steps with short ones, the energy moves by %.1e of itself' % (b[5], b[3]))
+    out.append('the bytes do not depend on the threads, nor on a stop in a run of %d steps, %d of them with short ones' % (len(q[1]), q[5]))
+    if not cpu:
+        for k, case in ((0, one), (1, ball), (2, ball)):
+            kw = dict(on, nkernel=k, tf='6.3d0', dtout='0.1d0', nfew=64, ngravevery=3, gravevtol='1.d-3', ngravbal=1, **dev)
+            r = ok('dev', go('dev%d' % k, case[k], **kw))
+            must(r[5], 'nobody makes short steps (nkernel=%d)' % k)
+            for tag, v in [('SPHGPU_' + v, '1') for v in ('NOFEWLEAD', 'NOENDONE', 'NODTDEV', 'NOSTART', 'NOTREESRC', 'NOGRAVAHEAD', 'NOSORTAHEAD', 'NOOWNEARLY', 'SLOWDRAIN')] + [('STARSMASHER_TREE_NODES', '40')]:
+                q = ok(tag, go('%s%d' % (tag, k), case[k], env={tag: v}, **kw))
+                must(last(q) == last(r) and q[5] == r[5] and len(q[1]) == len(r[1]), '%s=%s (nkernel=%d) changes the bytes: %d and %d steps, %d and %d of them with short ones' % (tag, v, k, len(q[1]), len(r[1]), q[5], r[5]))
+        # (visits of the tree that find no room and are made again: so is the end of the step)
+        kw = dict(kw, treeacc='0.3d0', nleafgrav=8)
+        r, q = (ok('pool', go('pool%d' % m, ball[2], env=dict({'STARSMASHER_TREE_HEAVY': '24'}, **e), **kw)) for m, e in enumerate(({}, {'STARSMASHER_TREE_POOL': '20'})))
+        again = len(re.findall('the call is done again', q[0].stdout + q[0].stderr))
+        must(again and r[5] and last(q) == last(r), 'visits made again (%d) change the bytes: %d and %d steps, %d and %d of them with short ones' % (again, len(q[1]), len(r[1]), q[5], r[5]))
+        # (particles that the device leaves to the CPU, which looks for their smoothing lengths from the same number whether the results are kept on the device or not)
+        r, q = (ok('left', go('left%d' % m, ball[2], env=dict({'SPHGPU_FLAGMOD': '7'}, **e), **kw)) for m, e in enumerate(({}, {'SPHGPU_SLOWDRAIN': '1'})))
+        left = [int(v) for v in re.findall(r'particles left to the CPUs: +(\d+)', r[4])]
+        must(left and left[0] and r[5] and last(q) == last(r), '%s particles left to the CPUs change the bytes: %d and %d steps, %d and %d of them with short ones' % (left, len(q[1]), len(r[1]), q[5], r[5]))
+        restart('devlong', **dict(long, **dev))
+        out.append('the bytes are the same on every path of the step, and after a stop')
+        a, q = (ok('room', go('room%d' % m, ball[2], first=1e-6, tf='7.d0', nkernel=2, nfew=64, env=dict({'SPHGPU_FEWROOM': '1500'}, **e), **dict(on, **dev))) for m, e in enumerate(({}, {'SPHGPU_NOFEWLEAD': '1'})))
+        none = [int(v) for v in re.findall(r'no room for the pairs in (\d+) steps', a[4])]
+        must(none and none[0] > 0 and a[5] and a[3] < 1e-2 and last(a) == last(q), 'lists without room: %s steps without it, %d of %d with short ones, the energy moves by %.1e of itself' % (none, a[5], len(a[1]), a[3]))
+        out.append('lists that find no room (%d times) make usual steps' % none[0])
+        # the device does not go on by itself in some steps: found late, when it has already made the sums of the pairs of the last interval, or early (then the CPU makes them)
+        kw = dict(on, nkernel=2, tf='6.6d0', nfew=64, ngravevery=3, gravevtol='1.d-3', ngravbal=1, **dev)
+        for name, case in (('one', one[2]), ('ball', ball[2])):
+            p, q = (ok('refuse', go('refuse%s%d' % (name, k), case, first=1e-6, env={'SPHGPU_INTREFUSE': str(k)}, **kw)) for k in (-3, 3))
+            must(p[5] > 5 and q[5] > 5 and abs(len(p[1]) - len(q[1])) <= 2 and max(p[3], q[3]) < 1e-2, '%s: steps that the CPU ends after short ones: %d and %d steps, %d and %d with short ones, the energy moves by %.1e and %.1e of itself' %
+                 (name, len(p[1]), len(q[1]), p[5], q[5], p[3], q[3]))
+        # a star just made, whose second step has a gravity that finds no room for its tree and is made again, and does not go on on the device after that: the CPU must not take the first one
+        q = ok('again', go('again', tf='0.25d0', nkernel=2, nfew=64, env={'SPHGPU_INTREFUSE': '2', 'STARSMASHER_TREE_NODES': '100'}, **dict(on, **dev)))
+        must('it is made again' in q[0].stdout + q[0].stderr and q[3] < 5e-3, 'a gravity made again and not gone on with: the energy moves by %.1e of itself%s' %
+             (q[3], '' if 'it is made again' in q[0].stdout + q[0].stderr else ', but the tree had room'))
+        # an error of the device in the forces, and in the smoothing lengths, after an interval with short steps: the CPUs go on alone
+        for k in (12, 13, -12, -13):
+            q = ok('error', go('error%d' % k, one[2], first=1e-6, env={'SPHGPU_ERROR': str(k)}, **kw))
+            must('error of CUDA' in q[4] and q[5] and q[3] < 1e-2, 'an error of the device (%d): %d steps, %d with short ones, the energy moves by %.1e of itself%s' % (k, len(q[1]), q[5], q[3], '' if 'error of CUDA' in q[4] else ', and log0.sph does not say it'))
+        out.append('the CPU can end every step, and goes on after an error of the device')
+        q, z = (ok('nomemory', go('nomemory%d' % m, ball[2], first=1e-6, tf='6.3d0', nkernel=2, nfew=m, env={'SPHGPU_FEWROOM': '0'}, **dict(on, **dev))) for m in (64, 0))
+        must(not q[5] and 'has no room for the lists of the short steps' in q[0].stdout + q[0].stderr and last(q) == last(z), 'with a device that has no memory for them the run is not that of nfew=0', q)
+    for tag, kw in (('blocks', dict(nblock=1, nvpred=1)), ('nobalance', dict(nheatbal=0)), ('relaxation', dict(nrelax=1, trelax=1.0)), ('floor', dict(hfloor='0.01d0'))) + (() if cpu else (('double', dict(dev, ngpusphprec=0)),)):
+        kw = dict(dict(on, tf='6.05d0', dtout='0.05d0', nkernel=2), **kw)
+        q = go(tag, one[2], nfew=64, **kw)
+        must(q[0].returncode == 0 and re.search('^nfew (is only for|needs the forces).*nfew=0$', q[4], flags=re.M), '%s does not turn nfew off with a line in log0.sph' % tag, q)
+        must(last(q) == last(go(tag + '0', one[2], nfew=0, **kw)), '%s turns nfew off, but the run is not that with nfew=0' % tag)
+    for tag, kw, say in (('little', dict(nfew=20), 'nfew must be 0 (off), at least 64, or below 0'), ('part', dict(nfew=-4), 'nfew=-k means one particle in k'), ('ratio', dict(nfew=64, fewratio='30.d0'), 'fewratio must be from 1.5 to 16')):
+        q = go(tag, tf='1.d0', nkernel=2, **kw)
+        must(not q[1] and say in q[0].stdout + q[0].stderr, '%s was not refused with its message' % kw, q)
+    out.append('where it cannot be used it is off')
+    return 'nfew: ' + '; '.join(out)
+
 def t_hnewton(ctx):
     """hnewton ends the solve of the smoothing lengths at a longer Newton step: the smoothing lengths are as accurate, with other last digits.
 
@@ -3682,6 +3828,7 @@ TESTS = {
     'steep_step':       t_steep_step,
     'heat_balance':     t_heat_balance,
     'tied_particles':   t_tied_particles,
+    'few_steps':        t_few_steps,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'startfiles':       t_startfiles,
@@ -3703,9 +3850,9 @@ class Ctx:
         return d
 
 # These compare an option with the default, need a run without the option that goes wrong, or ask for what the fast settings do not promise (limits of the differences of rounding that
-# were measured with the default steps, the exact pull on a black hole in every step): they do not get nfast from STARSMASHER_TEST_EXTRA, the other entries they do
-ALONE = ('fast_settings', 'gpu_devtree', 'gpu_forces', 'gpu_mixed', 'gpu_rebuild', 'gravity_balance', 'gravity_every', 'gravity_order', 'heat_balance', 'hnewton', 'point_mass',
-         'steep_step', 'tied_particles', 'velocity_prediction')
+# were measured with the default steps, the exact pull on a black hole in every step): they do not get nfast and nfew from STARSMASHER_TEST_EXTRA, the other entries they do
+ALONE = ('fast_settings', 'few_steps', 'gpu_devtree', 'gpu_forces', 'gpu_mixed', 'gpu_rebuild', 'gravity_balance', 'gravity_every', 'gravity_order', 'heat_balance', 'hnewton',
+         'point_mass', 'steep_step', 'tied_particles', 'velocity_prediction')
 # These compare the SPH of the GPU with that of the CPUs to the last bits: with nfast=1 in STARSMASHER_TEST_EXTRA they get double precision and the tree of the CPUs too
 DOUBLE = ('gpu_hostpath', 'gpu_integ', 'gpu_many', 'gpu_multidev', 'gpu_ranks', 'gpu_resident', 'gpu_search', 'gpu_sph', 'h_search', 'vdotsm')
 
@@ -3760,7 +3907,7 @@ def main():
             sys.stdout.write('%-*s ... ' % (width, n)); sys.stdout.flush()
             t0 = time.time()
             if extra and n in ALONE:
-                os.environ['STARSMASHER_TEST_EXTRA'] = ','.join(e for e in extra.split(',') if e.split('=')[0].strip() not in ('nfast',))
+                os.environ['STARSMASHER_TEST_EXTRA'] = ','.join(e for e in extra.split(',') if e.split('=')[0].strip() not in ('nfast', 'nfew'))
             elif n in DOUBLE and 'nfast=1' in (extra or ''):
                 os.environ['STARSMASHER_TEST_EXTRA'] = extra + ',ngpusphprec=0,ngravdevtree=0'
             try:

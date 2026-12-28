@@ -126,6 +126,7 @@
 !     implements second-order accurate leap-frog sph step
       use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gw_dlate,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed,&
            gi_sdev,gi_vold,gi_vsync,gi_shere,gi_wanted
+      use few_mod, only: few_most
       use enout_early_mod, only: eo_ready
       use gravrate_mod, only: gr_pred,gr_row
       use velpred_mod, only: vp_begin,vp_on,vp_n,vp_b,vp_c,vpax,vpay,vpaz,vqax,vqay,vqaz
@@ -340,6 +341,8 @@
       endif
 !     (ntie>0: of the particles that went with their neighbours in the last step the accelerations that are remembered are their own, tie.f90)
       if(ntie.gt.0) call tie_remember
+!     (nfew: the particles that have made short steps are where these have left them, fewstep.f90)
+      if(few_most.gt.0) call few_over
 
       t=t+dth
 
@@ -420,6 +423,8 @@
       call tstep
 !     (ntie>0: the step without the light particles that can go with their neighbours, tie.f90)
       if(ntie.gt.0) call tie_end(gi_sdev)
+!     (nfew: the step that the others make when the few with the shortest limits make short ones, fewstep.f90)
+      if(few_most.gt.0) call few_choose(gi_sdev,gi_wanted)
       dthnew=0.5d0*dt
 !     the device goes on by itself (the corrector of this step, the predictor and the smoothing lengths of the next one) while the CPU does the same below
       call gi_go
@@ -430,6 +435,8 @@
          return
       endif
 
+!     (nfew: the part of the forces that the pairs of the few make)
+      if(few_most.gt.0) call few_sums
 !     (nheatbal=1: du/dt with the velocity in the middle of the change that is made here, heatbal.f90)
       if(nheatbal.eq.1) call hb_heat(dthnew)
 !     advance velocities:
@@ -484,6 +491,7 @@
          endif
       enddo
       if(ntie.gt.0) call tie_after
+      if(few_most.gt.0) call few_kick(dthnew)
 
       call gpu_sph_direct_wait(3)
 

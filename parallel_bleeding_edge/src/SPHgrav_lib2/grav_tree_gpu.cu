@@ -2560,6 +2560,7 @@ int *h_work = NULL;
 D4 *h_out = NULL;
 bool t_leave = false;       // the next launch leaves the results on the device (gpu_tree_leave_)
 bool t_again = false;       // the last visit that was waited for had to be made again (gpu_tree_again_)
+int t_fail = 0;             // what gpu_tree_wait_ said of a visit that the SPH library waited for (gpu_tree_redo_), if even the second one had no room or the library did not use it: for the call
 // The tree and the visit of the next step, queued before the host asks for them (gpu_tree_ahead_)
 struct TreeAhead
 {
@@ -3738,6 +3739,27 @@ extern "C"
     return a;
   }
 
+  void gpu_tree_wait_(int *ierr);
+  // For the SPH library, which has read the results of the visit in flight on the device (gpu_tree_dev_ with early=1): 1 if these were not the right ones, because the visit had no room.  It has been made
+  // again then, and the right ones are in the same place.  Waits for the visit
+  int gpu_tree_redo_()
+  {
+    if (!t_pending || tdev.size() != 1 || tdev[0].cnt <= 0 || !tdev[0].events) return 0;
+    CUDA_SAFE_CALL(cudaEventSynchronize(tdev[0].e3));
+    if (t_host_st[0].err == 0) return 0;
+    int ierr = 0;
+    gpu_tree_wait_(&ierr);
+    t_again = false;
+    t_fail = std::max(ierr, 0);
+    return ierr < 0;
+  }
+  // The SPH library has not used the right ones after all: gpu_tree_wait_ says to the call of this visit that it was made again, as it does if the library has not asked
+  void gpu_tree_redone_()
+  {
+    if (t_fail == 0) t_fail = -1;
+    t_again = true;
+  }
+
   // on=1: the results of the next visit stay on the device (one device): the SPH library, which reads them there (gpu_tree_dev_), gives them to the CPU itself
   void gpu_tree_leave_(int on)
   {
@@ -3775,9 +3797,11 @@ extern "C"
   {
     int cur = 0;
     CUDA_SAFE_CALL(cudaGetDevice(&cur));
-    *ierr = 0;
+    *ierr = t_fail;
+    t_fail = 0;
     if (!t_pending)
       return;
+    *ierr = 0;
     std::vector<double> k1ms(t_nd, 0.0);
     bool redone = false;
     for (int k = 0; k < t_nd; k++)

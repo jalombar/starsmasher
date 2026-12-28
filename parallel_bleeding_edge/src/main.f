@@ -123,6 +123,7 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
                call gpusph_report
                call gi_report
                if(ntie.gt.0) call tie_report
+               if(nfew.ne.0) call few_report
                call gt_report(nbld,nreu,nvis,ndvis)
                if(ndvis.gt.0) write(69,'(a,i0,a,i0,a)') 'gravity: the device made the particles of ',ndvis,' of the ',nvis,
      $              ' visits of the tree'
@@ -330,6 +331,8 @@ c     nheatbal=1 (heatbal.f90) is about du/dt and the corrector of the common st
       endif
       if(nheatbal.eq.1 .and. myrank.eq.0) write(69,'(a)')
      $     'nheatbal=1: the internal energy pays for the work of the pressure and the viscosity in every step'
+c     nfew (fewstep.f90): the few particles with the shortest limits make steps of their own, and ntie has nothing to do
+      call few_begin
 c     ntie>0 (tie.f90) is about the corrector of the common step
       if(ntie.gt.0 .and. (nheatbal.ne.1 .or. nrelax.ne.0 .or. nav.eq.4 .or. cn2.lt.1.d29 .or. cn4.lt.1.d29 .or.
      $     dtforce.gt.0.d0 .or. nstartramp.eq.1 .or. periodic)) then
@@ -398,6 +401,7 @@ c     nfast=1 (init.f): what the settings that it stands for are in this run
      $        ' ngravdevtree=',ngravdevtree,' hnewton=',hnewton,' cnsteep=',cnsteep
          write(69,'(a,i0,a,i0,a,f5.3,a,f5.3,a,i0,a,i0,a,es7.1,a,i0)') 'nfast=1: nvpred=',nvpred,' nheatbal=',nheatbal,' cn1=',cn1,
      $        ' cn3=',cn3,' ntie=',ntie,' ngravevery=',ngravevery,' gravevtol=',gravevtol,' ngravbal=',ngravbal
+         write(69,'(a,i0,a,f5.2)') 'nfast=1: nfew=',nfew,' fewratio=',fewratio
       endif
 
 c     ngravoverlap=-1 (automatic): the overlap of the gpus with the smoothing-length solve is on, except for the direct sum on more

@@ -699,6 +699,134 @@ this is the file that says what the code thought it was doing at the time.
    is nothing to gain.  The option is for ``nheatbal=1``; in a relaxation it is turned
    off, with a line in ``log0.sph``.
 
+   **A few particles set the step of all (nfew).**  All the particles make the same step,
+   that of the one with the shortest limit.  Where two stars meet nearly head on, some
+   hundreds of particles that the shock has heated ask for steps five to ten times
+   shorter than the others need.  In a calm collision a single particle can halve
+   the step of all.
+
+   With ``nfew=-85`` these few make several short steps while the others make one long
+   step.  The long step is the shortest limit of all the particles but one in 85, and at
+   most ``fewratio`` (8) times the shortest limit of all.  The particles whose limits are
+   below it make the short steps, each at most half of the shortest limit among them,
+   and with them
+
+   - those that swing among heavier neighbours faster than the long step can follow, and
+   - those that are near to a particle whose limit is below a quarter of the long step, or
+     come near to it during the step: the steps of two particles that act on each other
+     should not differ by more than a factor of four (Saitoh and Makino 2009, ApJ 697, L99).
+
+   Every pair with one of these particles in it is found again in each short step, for
+   both of its particles, with the smoothing lengths, the densities and the pressures of
+   that moment.  The gravity and all the other pairs are found once in the long step.
+   The momentum stays the same to the last digits, and so does, without gravity, the sum
+   of the kinetic and the internal energy.  A long step is made only if it is at least 1.2
+   times the usual one.  ``ntie`` is not used then: the light particles make short steps
+   too.
+
+   The step in which a file or a checkpoint is written is a usual one, and the long step
+   before a file, or before the end of the run, is cut so that this comes at its time.  So
+   runs that differ in ``dtout`` or ``tf`` differ in the last digits.  A run that starts
+   from a checkpoint goes on as the other did, to the last bit.  One that starts from an
+   ``out*.sph`` goes on as well, with other last digits: what the last short steps gave is
+   not in that file.
+
+   The steps and the largest :math:`|\Delta E/E|`, with the settings for one GPU and
+   1.4 million particles (the pairs of the last tables):
+
+   .. list-table::
+      :header-rows: 1
+
+      * - collision (one NVIDIA L40S)
+        - ``ntie=256``
+        - ``nfew=-85``
+      * - A, to t=50
+        - 12635 steps, 134 s, 1.7e-5
+        - 7304 steps, 97 s, 3.4e-5
+      * - such a pair relaxed before, ``rp=1.2``, to t=50
+        - 10237 steps, 111 s, 2.8e-5
+        - 7454 steps, 92 s, 1.6e-5
+      * - the same, ``rp=0.8`` to 0.8002, three runs
+        - 14984 to 16765 steps, 170 s in the mean, up to 1.6e-5
+        - 7236 to 7339 steps, 98 s in the mean, up to 5.1e-5
+      * - A with ``rp=0.25``, to t=8
+        - 7400 steps, 78 s, 1.2e-4
+        - 1734 steps, 27 s, 3.8e-4
+      * - A head on, ``rp=0.01`` and ``vinf2=0``, to t=6
+        - 10944 steps, 114 s, 3.3e-5
+        - 1868 steps, 27 s, 3.3e-4
+      * - A with ``rp=0.1`` and ``vinf2=10``, to t=8
+        - 11931 steps, 125 s, 1.6e-4
+        - 1998 steps, 28 s, 2.8e-4
+      * - A with ``rp=0.05`` and ``vinf2=40``, to t=3
+        - 9216 steps, 97 s, 1.8e-5
+        - 1456 steps, 22 s, 6.7e-5
+      * - B with ``rp=0.3`` and ``vinf2=3``, to t=5
+        - 6621 steps, 70 s, 4.6e-5
+        - 1327 steps, 21 s, 3.5e-4
+      * - C with ``rp=0.5`` and ``vinf2=1``, to t=6
+        - 4930 steps, 52 s, 2.3e-5
+        - 1274 steps, 20 s, 7.6e-5
+
+   Stars with fewer particles or with more, and three stars:
+
+   .. list-table::
+      :header-rows: 1
+
+      * - other encounters
+        - ``ntie=256``
+        - ``nfew=-85``
+      * - two stars of 499860, ``rp=0.25``, to t=8
+        - 3889 steps, 26 s, 2.1e-4 (8.6e-5 at the end)
+        - 831 steps, 10 s, 2.3e-3 (7.7e-5 at the end)
+      * - the same, ``rp=0.1`` and ``vinf2=10``, to t=8
+        - 3196 steps, 22 s, 1.1e-4 (3.1e-5 at the end)
+        - 997 steps, 11 s, 1.1e-3 (1.3e-5 at the end)
+      * - one of them and a red dwarf of 50160, ``rp=0.25``, to t=8
+        - 3209 steps, 12 s, 1.2e-4 (5.2e-5 at the end)
+        - 881 steps, 6 s, 1.9e-3 (5.2e-5 at the end)
+      * - a circular pair of two of them and a third one, to t=30
+        - 14959 steps, 148 s, 1.1e-4 (7.1e-5 at the end)
+        - 4271 steps, 60 s, 5.3e-4 (4.2e-5 at the end)
+      * - a Sun of 999864 and a red dwarf of 400038 in a circular pair, and a Sun of 99954 particles, to t=30
+        - 9801 steps, 112 s, 5.2e-5 (3.6e-5 at the end)
+        - 4550 steps, 66 s, 4.4e-5 (2.2e-5 at the end)
+      * - the same three, head on from two sides, to t=10
+        - 20903 steps, 238 s, 1.4e-4 (3.9e-5 at the end)
+        - 2651 steps, 41 s, 1.1e-3 (2.8e-5 at the end)
+      * - two stars of 999864, ``rp=0.5``, to t=4
+        - 4632 steps, 72 s, 2.2e-5 (1.7e-5 at the end)
+        - 927 steps, 22 s, 1.4e-4 (2.1e-5 at the end)
+      * - two stars of 1999728, ``rp=0.5``, to t=3
+        - 5663 steps, 176 s, 2.4e-5 (1.4e-6 at the end)
+        - 956 steps, 46 s, 9.0e-5 (1.4e-5 at the end)
+
+   The energy changes more than with the short step for all, by about the square of the
+   long step.  With ``fewratio=4`` it changes less, and where the stars only graze each
+   other the run takes the same time.
+
+   Most of that change is not in the particles.  ``energy*.sph`` has the kinetic and the
+   internal energy of the velocities and the ``u`` that are predicted for the time of the
+   forces.  Where a shock arrives the prediction over a long step is rougher, so the
+   printed energy is off for as long as two stars plough into each other, and comes back
+   after that.  In the first pair of the last table it moves by 2.3e-3, the energy of
+   the particles by 1.7e-4 (from the files, with ``v`` and ``u`` taken back by half a
+   step to the time of the positions).
+
+   With 200,000 particles the short steps cost nearly the time that they save, and in the
+   pairs that merge the energy changes by up to 2.3e-3.  So ``nfast=1`` sets
+   ``nfew=-1``, which is -85 from 500,000 particles on and 0 below.
+
+   It is for one process with one GPU, with the settings that keep the particles there
+   (``ngpusph=7``, ``ngpusphprec=2``, ``ngravdevtree=1`` and ``ngravtree=2``), for
+   ``nheatbal=1`` and shared steps, and not for a relaxation.  Elsewhere it is turned
+   off, with a line in ``log0.sph``.  (It works with the SPH on the CPUs too,
+   ``ngpusph=0``, where the short steps are slow: that is there for the tests.)
+   It needs about 220 bytes per particle in the memory of the GPU; where there is no room
+   for them all the particles make the same step, and the run says so (``nfew=0`` with
+   ``ntie=256`` is faster then).  ``log0.sph`` has a line for each long step and a summary
+   at the end of the run.
+
    **When energy conservation is strongly violated.**  It should vary by about a percent
    or less over a run, and the trace in ``energy*.sph`` is where you see this.  If
    it does not, the usual response is to take smaller steps by tightening the

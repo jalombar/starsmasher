@@ -260,6 +260,20 @@ something changed.  These tell you whether the answer is right.
        and so do two ranks or two devices with the SPH on the GPU.
        With block steps, with ``nheatbal = 0`` and in a relaxation the run is the one with ``ntie = 0``; values out of the
        range are refused.
+   * - ``few_steps``
+     - ``nfew``.  One particle of a star, or all those of a small ball, are made much lighter and hotter: with the three kernels
+       the run needs less than two thirds of the steps of ``nfew = 0``, and the energy holds within 1e-2.  Two such stars that fall
+       on each other, and two that are shot at each other, need fewer steps too, and their energy moves by less than 5e-3 or
+       four times what it does with ``nfew = 0``.  A light particle without heat, one with ten thousand times the heat of its neighbours
+       and one that flies through them do not stop the run.  Without gravity the momentum stays the same to 1e-13 and the sum of
+       the kinetic and the internal energy to 1e-12.  The files are written at their times.  The bytes do not depend on the threads
+       nor on a stop at a checkpoint; on a GPU they are the same on every path of the step, when the visit of the tree of the gravity
+       has to be made again, and when the device leaves particles to the CPUs.  Where the lists of the short steps find no room the
+       step is a usual one, and so are all the steps on a device without memory for these lists.  The CPUs end the steps that the device
+       does not go on with, and after an error of the device they go on alone, with usual steps.  ``nfew = 0``, and ``nfew = -1``
+       with few particles, give the bytes of a run without the option, and so does ``nfew`` where it cannot be used: with block
+       steps, with ``nheatbal = 0``, in a relaxation, with ``hfloor`` and on a GPU in double precision.  Values out of the range
+       are refused.
    * - ``hnewton``
      - An unrelaxed polytrope with ``hnewton = 3.d-4``: the smoothing lengths of the first step differ from
        those of the default by less than its tolerance (2e-6 of themselves), the energy moves as much, and

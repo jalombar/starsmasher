@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **128** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **130** settings.
 
 
 .. _sph-input-time-and-output:
@@ -493,7 +493,7 @@ Parallelism and GPUs
    * - ``nfast``
      - ``0``
      - every run
-     - 1: the settings for shorter runs that the documentation advises for collisions and encounters of stars, all together, in place of the defaults: ngravtree=2, nleafgrav=24, ngravorder=4, treeacc=0.60, ngravrebuild=-1, ngpusph=7, hnewton=3.d-4, cnsteep=0.6, nvpred=3, nheatbal=1, cn1=0.4 (0.6/alpha with alpha above 1.5), cn3=0.6, ntie=256 (with nrelax=0), ngravevery=3, gravevtol=1.d-3, ngravbal=1, ngpusphprec=2 and ngravdevtree=1.  Any of them that is written in sph.input keeps the value written there.  Without an NVIDIA gpu ngravtree=1 and the SPH stays on the cpus; with nintvar=1 or cooling, where nheatbal cannot be used, cn1=0.3 (0.3/alpha with alpha above 1), cn3=0.3 and ngravevery=4; with block steps (nblock=1) those that need shared steps (nvpred, nheatbal, cn1, cn3, ntie, ngravevery, gravevtol, ngravbal) stay at their defaults.  The results are not the bits of the defaults, and as accurate (see the page on the settings for shorter runs).  0: the default, every option as it is written
+     - 1: the settings for shorter runs that the documentation advises for collisions and encounters of stars, all together, in place of the defaults: ngravtree=2, nleafgrav=24, ngravorder=4, treeacc=0.60, ngravrebuild=-1, ngpusph=7, hnewton=3.d-4, cnsteep=0.6, nvpred=3, nheatbal=1, cn1=0.4 (0.6/alpha with alpha above 1.5), cn3=0.6, ntie=256 and, with a gpu, nfew=-1 (both with nrelax=0), ngravevery=3, gravevtol=1.d-3, ngravbal=1, ngpusphprec=2 and ngravdevtree=1.  Any of them that is written in sph.input keeps the value written there.  Without an NVIDIA gpu ngravtree=1 and the SPH stays on the cpus; with nintvar=1 or cooling, where nheatbal cannot be used, cn1=0.3 (0.3/alpha with alpha above 1), cn3=0.3 and ngravevery=4; with block steps (nblock=1) those that need shared steps (nvpred, nheatbal, cn1, cn3, ntie, nfew, ngravevery, gravevtol, ngravbal) stay at their defaults.  The results are not the bits of the defaults, and as accurate (see the page on the settings for shorter runs).  0: the default, every option as it is written
    * - ``ngravtree``
      - ``0``
      - every run
@@ -713,6 +713,14 @@ Other settings
      - ``0d0``
      - ``erg``
      - twozone=1 only: >0 places the transition at this radius instead of finding it from A.  <=0: 90% of the first radius beyond 10% of the star's where A=P/rho^(5/3) decreases outward
+   * - ``nfew``
+     - ``0``
+     - every run
+     - with nfew not 0 (-85 is the value to use, or -1: -85 on one gpu from 500000 particles on, where it is worth most, and 0 elsewhere) the few particles that ask for the shortest steps make short steps of their own, and all the others a longer one.  In the code all the particles make the step of the one with the shortest limit; where two stars meet nearly head-on some hundreds of hot particles make it five to ten times shorter than the others need, and in a calm collision one particle is enough to make it twice as short.  Below 0: one particle in so many (-85: 1.2 per cent of them, at least 64); above 0: about nfew of them.  The long step is the shortest limit of the particles that are not among these, and at most fewratio times the shortest one of all.  Every pair with one of the few in it goes through the short steps, on both sides, with its density and smoothing length found again; the gravity and the other pairs make the long step.  Mass, momentum and energy are kept as without it.  For nheatbal=1, nintvar=2 and nav=3, one process, no relaxation; on one gpu with ngpusph=7, ngpusphprec=2, ngravdevtree=1, ngravtree=2 and neos=1 (nfast=1 sets all of these), or with the SPH on the cpus (ngpusph=0), where it pays only if the steps become more than twice as long.  ntie is not used then.  0, the default: off (fewstep.f90)
+   * - ``fewratio``
+     - ``8.d0``
+     - every run
+     - with nfew: the step of the most is at most this many times the shortest limit of all, from 1.5 to 16.  The shorter, the more exact: the energy changes with about the square of the long step
    * - ``rjumppercent``
      - ``95d0``
      - every run

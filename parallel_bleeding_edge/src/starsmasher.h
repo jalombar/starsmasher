@@ -102,6 +102,10 @@
       integer ntie
       real*8 tielight
       common/tiepar/tielight,ntie
+!     nfew: how many particles, those with the shortest limits, make short steps of their own (below 0: one in so many; 0: none); fewratio: how much longer the step of the others may be (fewstep.f90)
+      integer nfew
+      real*8 fewratio
+      common/fewpar/fewratio,nfew
 !     cnsteep: a particle swings in its own density by at most this many radians in a step (steepfac of balAV3.f; 0: off)
       real*8 cnsteep
       common/cnsteeppar/cnsteep
