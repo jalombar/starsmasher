@@ -28,7 +28,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `energy` | Total energy is conserved over the run to within a tolerance. |
 | `quiet` | A relaxed star stays put: kinetic energy stays negligible. |
 | `ranks` | The answer does not depend on how many MPI ranks are used. |
-| `relax_ranks` | A relaxation gives the same star on one rank and on several where it uses the density outside the forces: with a negative `trelax`, whose drag goes with the density, and for two equal stars held at one separation, whose particles are averaged in pairs. |
+| `relax_ranks` | A relaxation gives the same star on one rank and on several where it uses the density outside the forces: with a negative `trelax`, whose drag goes with the density, and for two equal stars held at one separation, whose particles are averaged in pairs. With the negative `trelax` it is also the same bytes on 1, 5 and 7 threads. |
 | `cpu_gpu` | The CPU and GPU builds agree. |
 | `block_cpu_gpu` | With block timesteps, where gravity is computed on the active particles only, the CPU and GPU builds agree. |
 | `gpu_hilo` | GPU gravity with and without the float remainders of the positions (`ngravhilo`) agrees for a single star. |
