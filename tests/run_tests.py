@@ -118,6 +118,61 @@ def t_virial(ctx):
         out += ', nintvar=1: U=%.6f (-W/2=%.6f)' % (U, -W/2)
     return out
 
+def t_energy_watch(ctx):
+    """The line about the total energy at the end of a run has the numbers of energy0.sph, and a run that changes its energy by more than a percent says so once.
+
+    A star that is left to itself, on several ranks; the same star flying so fast that its total energy is nearly zero,
+    where the change is divided by a tenth of the gravitational energy; a relaxation, which has no such line as long as
+    there is the drag; and a star whose steps are much too long, which must have the warning, at the first row beyond a
+    percent.
+    """
+    star = dict(POLY, n=1000, nrelax=0, dtout='1.d0')
+    def look(tag, np_=1, start=None, since=0.0, **kw):
+        # since: the energy counts from the first row after this time (None: never)
+        d = ctx.dir('energy_watch_%s' % tag)
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
+        p, e = run(ctx.exe, d, np=np_, **dict(star, **kw))
+        rows, texts = energies(e), (open(os.path.join(d, 'log0.sph'), errors='replace').read(), p.stdout)
+        a, b = [re.findall(r'energy: the largest change of the total is (\S+) of (.*?) \(at t=(\S+?)\); at the end (\S+)', q) for q in texts]
+        v, w = [re.findall(r'warning: the total energy has changed by (\S+) of (.*?) \(at t=(\S+?), iteration', q) for q in texts]
+        if a != b or v != w:
+            raise Fail('%s: the log and the screen do not say the same: %s and %s, %s and %s' % (tag, a, b, v, w))
+        if p.returncode == 0 and len(a) != (0 if since is None else 1):
+            raise Fail('%s: %d lines about the energy at the end of the run' % (tag, len(a)))
+        if since is None:
+            return d, rows, 0.0, v
+        why = ''
+        for k in [i for i, r in enumerate(rows) if r[0] > since][:2] if since else [0]:
+            scale = max(abs(rows[k][4]), 0.1 * abs(rows[k][1]))
+            c = [(r[4] - rows[k][4]) / scale for r in rows[k:]]
+            most, same = max(c, key=abs), lambda x, y: abs(x - y) < 0.006 * abs(y) + 5e-7
+            at = [x for x, r in zip(c, rows[k:]) if a and abs(r[0] - float(a[0][2])) < 2e-5]
+            if a and not (same(float(a[0][0]), most) and same(float(a[0][3]), c[-1]) and any(same(x, most) for x in at)):
+                why = 'the line says %s; energy0.sph has %.2e at most and %.2e at the end' % (a[0], most, c[-1])
+            elif a and ('tenth' in a[0][1]) != (abs(rows[k][4]) < 0.1 * abs(rows[k][1])):
+                why = 'the line says %s, with E = %.3g and W = %.3g at the start' % (a[0], rows[k][4], rows[k][1])
+            elif any(abs(x) > 1.02e-2 for x in c) != bool(v) and not any(0.98e-2 < abs(x) < 1.02e-2 for x in c):
+                why = 'the energy changes by %.2e and the run has the warnings %s' % (most, v)
+            elif len(v) > 1 or v and abs(rows[k:][next(i for i, x in enumerate(c) if abs(x) > 0.999e-2)][0] - float(v[0][2])) > 2e-5:
+                why = 'the warnings %s are not for the first row beyond a percent' % v
+            else:
+                return d, rows, most, v
+        raise Fail('%s: %s' % (tag, why))
+    d, rows, free, v = look('free', np_=ctx.np, tf='1.d0')
+    data = bytearray(open(sorted(glob.glob(os.path.join(d, 'out*.sph')))[0], 'rb').read())
+    n, one, size = struct.unpack_from('<i', data, 4)[0], struct.unpack_from('<i', data, 0)[0] + 8, struct.calcsize(PART_FMT) + 8
+    fast = math.sqrt(-2.0 * rows[0][4] / 0.2)
+    for q in range(one + 4, one + n * size + 4, size):
+        struct.pack_into('<d', data, q + 48, struct.unpack_from('<d', data, q + 48)[0] + fast)
+    zero = look('zero', start=bytes(data), tf='1.d0')[2]
+    look('relaxed', nrelax=1, trelax='0.5d0', treloff='1.d30', tf='0.5d0', since=None)
+    off = look('released', nrelax=1, trelax='0.5d0', treloff='0.5d0', tf='1.d0', since=0.5)[2]
+    bad = look('long', tf='1.d0', cn1='1.d0', cn3='1.d0')
+    if not bad[3]:
+        raise Fail('the star with steps much too long keeps its energy within %.1e: this test sees no warning' % bad[2])
+    return 'the line has the numbers of energy0.sph: %.1e for a star, %.1e with E = 0, %.1e after a relaxation; %.1e with steps much too long, with its warning' % (free, zero, off, bad[2])
+
 def t_energy(ctx):
     """Total energy is conserved through the run."""
     _, e = run(ctx.exe, ctx.dir('energy'), np=ctx.np, **POLY)
@@ -1023,6 +1078,7 @@ def t_hdf5_dump(ctx):
 TESTS = {
     'virial':           t_virial,
     'energy':           t_energy,
+    'energy_watch':     t_energy_watch,
     'h_search':         t_h_search,
     'quiet':            t_quiet,
     'held_pair':        t_held_pair,
