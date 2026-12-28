@@ -14,4 +14,5 @@
  ngravbal=1,                                    ! no net force and torque from the tree
  ngpusphprec=2,                                 ! the sums over the neighbours in single precision
  ngravdevtree=1, ngravrebuild=-1,               ! the gravity tree made by the GPU, and its structure kept for some steps
+ nfew=-1,                                       ! from 500000 particles on: short steps only for the few particles that ask for them
  &end

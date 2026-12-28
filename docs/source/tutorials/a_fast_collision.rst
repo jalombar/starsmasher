@@ -4,7 +4,7 @@ A fast collision on a GPU
 The defaults of ``sph.input`` are the precise ones, and nothing is made faster
 unless you ask for it.  This page says what to ask for: how to build the code,
 what to write in ``sph.input`` and how to start the run, so that a collision of
-200,000 particles takes 4.7 s on one GPU instead of the 15 minutes of the defaults,
+200,000 particles takes 4.5 s on one GPU instead of the 15 minutes of the defaults,
 with the energy conserved as well.
 
 The files are in ``example_input/collision_fast``, and everything below was run
@@ -72,6 +72,7 @@ The collision wants the two stars as ``sph.start1u`` and ``sph.start2u``::
      ngravbal=1,
      ngpusphprec=2,
      ngravdevtree=1, ngravrebuild=-1,
+     nfew=-1,
     &end
 
 The first two lines are the encounter, as in :doc:`a_collision`; change them, and
@@ -117,8 +118,12 @@ lines are the fast settings, the same for every collision:
        and energies stay in double.
    * - ``ngravdevtree=1, ngravrebuild=-1``
      - The GPU makes the tree too, and keeps its structure for some steps.
+   * - ``nfew=-1``
+     - From 500,000 particles on, the few that ask for the shortest steps make them
+       alone, and the others a longer one.  It changes nothing here.
 
-With the last two rows the particles stay on the GPU from one step to the next.
+With ``ngpusphprec=2`` and ``ngravdevtree=1`` the particles stay on the GPU from one step
+to the next.
 :doc:`../using/faster_settings` has the reasons, the times of other collisions and
 how far the results are from an accurate run.
 
@@ -141,7 +146,7 @@ Check the run
 The largest relative change of the total energy::
 
     $ awk 'NR==1 {e=$5} {d=($5-e)/e; if (d<0) d=-d; if (d>m) m=d} END {print m}' energy0.sph
-    5.92631e-05
+    5.98463e-05
 
 Below 1e-3 is good.  Above 5e-3, try shorter steps (``cn1=0.2, cn3=0.2``) and
 compare with a run with the defaults.
@@ -149,7 +154,7 @@ compare with a run with the defaults.
 Whether the particles stayed on the GPU::
 
     $ grep "stayed there" log0.sph
-    integration on the device: steps whose particles stayed there 2479, copied to the CPU after all in 32
+    integration on the device: steps whose particles stayed there 2537, copied to the CPU after all in 32
 
 The number must be close to the number of steps.
 
@@ -172,7 +177,7 @@ Precise, on the GPU
         ngravtree=2, nleafgrav=24, ngpusph=7,
 
 Fast, with any number of GPUs and processes
-    17 s, energy within 4.8e-5::
+    16 s, energy within 4.9e-5::
 
         ngravtree=2, nleafgrav=24, ngpusph=7,
         nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,
@@ -183,13 +188,13 @@ Fast, with any number of GPUs and processes
     says so.
 
 The fastest, with one GPU and one process
-    4.7 s, energy within 5.9e-5::
+    4.5 s, energy within 6.0e-5::
 
         ngravtree=2, nleafgrav=24, ngpusph=7,
         nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,
         ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,
         ngravevery=3, gravevtol=1.d-3, ngravbal=1,
-        ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1,
+        ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1, nfew=-1,
 
 Fast, without a GPU
     Build with ``make cpu OPENMP=1`` and give the run all the cores.  4.0 minutes with

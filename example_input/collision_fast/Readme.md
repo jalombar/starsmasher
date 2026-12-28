@@ -1,6 +1,6 @@
 # A fast collision on a GPU
 
-Two stars like the Sun, of 100,000 particles each, meet on a parabolic orbit.  With the settings of this folder the collision takes 4.7 s on one NVIDIA L40S; with the defaults of `sph.input` it takes 15 minutes.
+Two stars like the Sun, of 100,000 particles each, meet on a parabolic orbit.  With the settings of this folder the collision takes 4.5 s on one NVIDIA L40S; with the defaults of `sph.input` it takes 15 minutes.
 Nothing has to be downloaded: the first run makes the star, the second one collides two copies of it.  All the commands below were run as they are written.
 
 ## 1. Build
@@ -38,6 +38,7 @@ Start it as **one process** (`-np 1`).  With more processes than GPUs the run wo
 
 For your own collision change `sph.start1u`, `sph.start2u` and the first lines of `sph.input` (the orbit, `tf`, `dtout`), and keep the fast settings as they are.
 `cnsteep` changes little in this collision, but do not leave it out: where two stars touch, a light particle can become so hot that without it the run stops.  `ntie` changes little here too; in a long run, one such particle that has sunk into a star can otherwise make the steps of all the others four or five times shorter.
+`nfew=-1` does something only from 500,000 particles on: there the few particles that ask for the shortest steps make them alone, and a violent collision takes a third of the time.
 If your stars were relaxed with another kernel, add it to `sph.input`: `nkernel=0` is the cubic spline, the default until August 2024.
 Use a new folder for each run: if there is a `restartrad.sph` in it, the code goes on from there.
 
@@ -49,7 +50,7 @@ The largest relative change of the total energy:
 awk 'NR==1 {e=$5} {d=($5-e)/e; if (d<0) d=-d; if (d>m) m=d} END {print m}' energy0.sph
 ```
 
-Here it is 5.92631e-05.  Below 1e-3 is good; above 5e-3 the run needs shorter steps (`cn1=0.2, cn3=0.2`) or more particles.
+Here it is 5.98463e-05.  Below 1e-3 is good; above 5e-3 the run needs shorter steps (`cn1=0.2, cn3=0.2`) or more particles.
 
 Whether the particles stayed on the GPU, which is what makes the run fast:
 
@@ -67,8 +68,8 @@ Copy the lines of the version you want into `sph.input`; what is not written kee
 |---|---|---|
 | the defaults | nothing | 15 minutes, 8.7e-5 |
 | precise, on the GPU | `ngravtree=2, nleafgrav=24, ngpusph=7,` | 56 s, 7.0e-5 |
-| fast, with any number of GPUs and processes | the line above and<br>`nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,`<br>`ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,`<br>`ngravevery=3, gravevtol=1.d-3, ngravbal=1,` | 17 s, 4.8e-5 |
-| **the fastest, with one GPU and one process** | all the lines above and<br>`ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1,` | **4.7 s**, 5.9e-5 |
+| fast, with any number of GPUs and processes | the line above and<br>`nvpred=3, nheatbal=1, cn1=0.4d0, cn3=0.6d0, cnsteep=0.6d0, ntie=256,`<br>`ngravorder=4, treeacc=0.60d0, hnewton=3.d-4,`<br>`ngravevery=3, gravevtol=1.d-3, ngravbal=1,` | 16 s, 4.9e-5 |
+| **the fastest, with one GPU and one process** | all the lines above and<br>`ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1, nfew=-1,` | **4.5 s**, 6.0e-5 |
 | fast, without a GPU (`make cpu OPENMP=1`) | those of the third line, with `ngravtree=1` and without `ngpusph` | 4.0 minutes, 5.2e-5 |
 
 The first four were run on an L40S with 8 threads, the last one on 16 cores of an EPYC 9224.
