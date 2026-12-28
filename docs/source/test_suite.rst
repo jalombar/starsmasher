@@ -31,6 +31,9 @@ something changed.  These tell you whether the answer is right.
        particles than ``nnopt``, the run stops and says why.
    * - ``quiet``
      - A relaxed star stays put: kinetic energy remains negligible.
+   * - ``start_kernel``
+     - A collision and a restart from stars that were relaxed with another
+       smoothing kernel warn and name the kernel; with the right one they say nothing.
    * - ``held_pair``
      - The particles of a held pair of two equal stars (``nrelax=2``) keep
        their velocities from one step to the next, in the three directions.

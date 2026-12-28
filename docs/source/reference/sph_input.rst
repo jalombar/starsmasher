@@ -179,7 +179,7 @@ Equation of state and physics
    * - ``nkernel``
      - ``2``
      - every run
-     - smoothing kernel: 0=cubic spline, 1=Wendland 3,3, 2=Wendland C4
+     - smoothing kernel: 0=cubic spline, 1=Wendland 3,3, 2=Wendland C4. Stars must go on with the kernel that they were relaxed with (until August 2024 the default was 0): a run warns when the densities in the files that it starts from are those of another one
    * - ``ncooling``
      - ``0``
      - every run
