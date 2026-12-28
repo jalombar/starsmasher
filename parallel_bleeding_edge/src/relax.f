@@ -135,7 +135,11 @@ c     them is found here by every rank
 !$omp parallel do schedule(static) private(i) firstprivate(trelaxuse) reduction(min:trelaxmin) reduction(max:trelaxmax)
          do i=1,ntot
             if(trelax.lt.0.d0) then
-               trelaxuse=-trelax/rho(i)**0.5d0
+c     (sqrt, not **0.5d0: in a loop the compiler makes the power as a square
+c     root where it takes several particles at a time and as a power for the
+c     few that are left, and the last digits of the two may differ: which
+c     particles are left depends on the number of threads)
+               trelaxuse=-trelax/sqrt(rho(i))
                trelaxmin=min(trelaxmin,trelaxuse)
                trelaxmax=max(trelaxmax,trelaxuse)
             endif

@@ -32,7 +32,8 @@ something changed.  These tell you whether the answer is right.
      - A relaxation gives the same star on one rank and on several where it uses
        the density outside the forces: with a negative ``trelax``, whose drag
        goes with the density, and for two equal stars held at one separation,
-       whose particles are averaged in pairs.
+       whose particles are averaged in pairs.  With the negative ``trelax`` it
+       is also the same bytes on 1, 5 and 7 threads.
    * - ``cpu_gpu``
      - The CPU and GPU builds agree.
    * - ``block_cpu_gpu``

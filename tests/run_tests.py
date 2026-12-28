@@ -190,6 +190,10 @@ def t_relax_ranks(ctx):
     the particles; and two equal stars that are held at one separation (nrelax=2) are averaged particle by particle,
     the densities too.  But a rank finds only the densities of its own particles: those of the others were what
     they had been long before, or a step before, and with a negative trelax the star collapsed.
+
+    With one rank and a negative trelax the files are the same bytes with any number of threads.  The root was written
+    as a power of 0.5: where the compiled loop takes several particles at a time that is a square root, for the few that
+    are left a call of pow, whose last digit may be another one, and which are left depends on the number of threads.
     """
     np_, out = max(ctx.np, 2), []
     def last(d):
@@ -215,7 +219,26 @@ def t_relax_ranks(ctx):
     run(ctx.exe, d, np=np_, **dict(POLY, n=2000, tf=2, dtout=1))
     compare('binary', {'body_one.sph': last(d), 'body_two.sph': last(d)}, "'2cr'", tf='0.1d0', dtout='0.05d0', nrelax=2, trelax='0.7d0', treloff='1.d30',
             sep0='0.9d0', sepfinal='0.9d0', ngravprocs=1, startfile1="'body_one.sph'", startfile2="'body_two.sph'")
-    return '%d ranks against one: %s' % (np_, '; '.join(out))
+    old = os.environ.get('OMP_NUM_THREADS')
+    try:
+        for n in (400, 800):
+            ref = None
+            for th in (1, 5, 7):
+                os.environ['OMP_NUM_THREADS'] = str(th)
+                d = ctx.dir('relax_ranks_threads_%d_%d' % (n, th))
+                _, e = run(ctx.exe, d, np=1, **dict(POLY, n=n, tf='1.6d0', dtout='0.5d0', trelax='-1.d0', treloff='1.d30', ngravprocs=1))
+                energies(e)
+                files = [e] + sorted(glob.glob(os.path.join(d, 'out*.sph')))
+                r = [open(f, 'rb').read() for f in files]
+                ref = ref or r
+                if len(r) < 4 or r != ref:
+                    raise Fail('a star of about %d particles with trelax=-1 on %d threads: %s' % (n, th, 'only %d files' % len(r) if len(r) < 4 else 'other bytes than on one in ' +
+                               ', '.join(os.path.basename(f) for f, x, y in zip(files, r, ref) if x != y)))
+    finally:
+        os.environ.pop('OMP_NUM_THREADS', None)
+        if old is not None:
+            os.environ['OMP_NUM_THREADS'] = old
+    return '%d ranks against one: %s; the same bytes on 1, 5 and 7 threads' % (np_, '; '.join(out))
 
 def tree2_extra():
     """True when STARSMASHER_TEST_EXTRA asks for ngravtree=2 or -1: the GPU build then runs the tree on the GPU
