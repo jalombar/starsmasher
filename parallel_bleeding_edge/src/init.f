@@ -143,10 +143,7 @@ c     another time.
             else if(dtout.lt.0.d0) then
                nout=nit/max(1,int(abs(dtout)))+1
             endif
-            if(myrank.eq.0) then
-               write(69,*)'nout changed to',nout
-               call warnnout
-            endif
+            if(myrank.eq.0)write(69,*)'nout changed to',nout
          endif
 
          if(tjumpahead.gt.0) tjumpahead=-tjumpahead ! negative tjumpahead is so that tjumpahead will not be changed by changetf just because old eint value is not known in changetf
@@ -282,6 +279,8 @@ c         endif
                endif
             endif
          endif
+c     (after the reset of nout above, so that it names the right file)
+         if(myrank.eq.0 .and. dtoutold.ne.dtout) call warnnout
 
 c     trelax=0 asks relax.f to derive the drag schedule, but it can only do
 c     so at its first call, later than the tests below, which would take
