@@ -1287,7 +1287,7 @@ def t_gpu_multidev(ctx):
             for k, name in ((1, 'W'), (3, 'U'), (4, 'Etot')):
                 close(rk[k], r1[k], 1e-9, '%s with %d logical devices against 1' % (name, nd))
         out.append('%d devices: %d rows' % (nd, len(res[nd])))
-    # With several devices a step with particles the CPU solves (more than 128 candidates; SPHGPU_FLAGMOD=K leaves every Kth particle to the CPU as if they had) is summed as the
+    # With several devices a step with particles the CPU solves (more than 416 candidates; SPHGPU_FLAGMOD=K leaves every Kth particle to the CPU as if they had) is summed as the
     # other steps are: the results do not depend on which steps have such particles.  ngpusph=7, no check against the CPU: the bytes of the dump and the energies of every row.
     ref = None
     saved = {k: os.environ.get(k) for k in ('SPHGPU_NDEV', 'SPHGPU_FLAGMOD')}

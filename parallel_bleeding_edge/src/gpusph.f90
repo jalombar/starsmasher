@@ -4,7 +4,7 @@
 !     ngpusph is a bit mask; bit 1 (value 1) solves the smoothing lengths on the GPU and makes the neighbour lists, the
 !     density and the other sums of the SPH (rho, omega, 0mega, psi, wn) there.  The results are the bits the CPU gives: the
 !     same sequence of trial values and steps as solve_particle, the same sums in the same order (the neighbours in the order
-!     of their index), in double precision without fused multiply-add.  A particle that the GPU does not do (more than 128
+!     of their index), in double precision without fused multiply-add.  A particle that the GPU does not do (more than 416
 !     candidates) is solved by the CPU with the code that always did it.  Where the GPU cannot do what is asked the CPU does the
 !     whole step, and a line of log0.sph says why (once, and again when the reason changes).  The reasons are fixed by the build
 !     and the input, never by how long something takes:

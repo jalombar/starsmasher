@@ -52,10 +52,10 @@ GRAVLIB = libSPHgrav.a
 
 all: $(GRAVLIB)
 
-# the flags of the last build, so that a change of OMPCXX (the top Makefile passes it) or of the optimisation rebuilds the objects
+# the flags of the last build, so that a change of OMPCXX (the top Makefile passes it), of SPHCAP or of the optimisation rebuilds the objects
 FLAGSTAMP = cu_flags.stamp
 $(FLAGSTAMP): FORCE
-	@echo "$(subst ",,$(NVCCFLAGS) $(CXXFLAGS))" > $@.tmp; if cmp -s $@.tmp $@; then /bin/rm -f $@.tmp; else mv $@.tmp $@; fi
+	@echo "$(subst ",,$(NVCCFLAGS) $(CXXFLAGS) $(SPHDEFS))" > $@.tmp; if cmp -s $@.tmp $@; then /bin/rm -f $@.tmp; else mv $@.tmp $@; fi
 FORCE:
 
 $(GRAVLIB): $(OBJS)
@@ -71,7 +71,11 @@ $(GRAVLIB): $(OBJS)
 # The SPH on the GPU (ngpusph) must give the bits of the CPU: no fused multiply-add (--fmad=false), whatever NVCCFLAGS says.  A
 # build of the CPU code for the machine it runs on (MARCH), or for a processor that fuses by default, does not give the same
 # bits, and the library says so (SS_CPU_FMA, gpu_sph_available_)
+# SPHCAP: most candidates of one particle on the GPU (416 if not given; a multiple of 32): make gpu SPHCAP=512
 SPHDEFS =
+ifneq ($(SPHCAP),)
+  SPHDEFS += -DSPHCAP=$(SPHCAP)
+endif
 ifneq ($(MARCH),)
   SPHDEFS += -DSS_CPU_FMA
 else ifneq ($(shell uname -m),x86_64)

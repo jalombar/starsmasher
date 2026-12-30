@@ -68,7 +68,12 @@ __device__ unsigned long long g_clk[16];
 #define CLKADD(i, a, b) do { } while (0)
 #endif
 
-constexpr int CAP = 128;      // most candidates of one particle on the GPU
+// most candidates of one particle on the GPU: a setting of the build (make gpu SPHCAP=512), see docs/source/using/gpu_sph.rst
+#ifndef SPHCAP
+#define SPHCAP 416
+#endif
+constexpr int CAP = SPHCAP;
+static_assert(CAP >= 32 && CAP % 32 == 0, "SPHCAP must be a multiple of 32");
 constexpr int VMINLIFE = 12;  // calls a set of Verlet lists has to serve (the build included) for them to be worth building
 #ifndef SPH_LEAF
 #define SPH_LEAF 8
@@ -936,6 +941,8 @@ int chunk_size()
 // room for n particles of which nown are the rank's, in chunks of ch
 void reserve(Dev &d, int n, int nown, int ch)
 {
+  // the places in the lists of a device are held in an int
+  if (((size_t)nown + ch) * CAP > 2147483647ULL) throw SphError(4, "too many particles for the lists of one GPU: a smaller SPHCAP, more ranks or more GPUs");
   CK(cudaSetDevice(d.id));
   if (n > d.ncap || nown > d.nowncap || ch > d.chcap)
   {
