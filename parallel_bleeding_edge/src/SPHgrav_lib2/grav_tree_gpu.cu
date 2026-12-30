@@ -908,6 +908,19 @@ __device__ __forceinline__ int size_class(const float4 *nf, const int leaf)
   return min(max(__float_as_int(__ldg(&nf[4 * leaf].w)) >> 20, 0), TREE_SORTB - 1);
 }
 
+// the lanes of the warp (all 32 active) that hold the same c as this one, a bit for each.  The instruction for it needs compute capability 7.0:
+// older cards (Pascal: 6.x) compare with the lanes one after the other
+__device__ __forceinline__ unsigned same_as_mine(int c)
+{
+#if __CUDA_ARCH__ >= 700
+  return __match_any_sync(0xffffffffu, c);
+#else
+  unsigned m = 0;
+  for (int q = 0; q < 32; q++) m |= (unsigned)(__shfl_sync(0xffffffffu, c, q) == c) << q;
+  return m;
+#endif
+}
+
 // the number of leaves of each class (the lanes of a warp that have the same class add together: one atomic for them all)
 __global__ void k_sort_count(const int *work, const float4 *nf, const int n, int *cnt)
 {
@@ -921,7 +934,7 @@ __global__ void k_sort_count(const int *work, const float4 *nf, const int n, int
     const int i = i0 + threadIdx.x;
     const bool v = i < n;
     const int c = v ? size_class(nf, __ldg(&work[i])) : -1;
-    const unsigned m = __match_any_sync(0xffffffffu, c);
+    const unsigned m = same_as_mine(c);
     if (v && lane == __ffs(m) - 1)
       atomicAdd(&sh[c], __popc(m));
   }
@@ -982,7 +995,7 @@ __global__ void k_sort_put(const int *work, const float4 *nf, const int n, int *
       leaf = __ldg(&work[i]);
       c = size_class(nf, leaf);
     }
-    const unsigned m = __match_any_sync(0xffffffffu, c);
+    const unsigned m = same_as_mine(c);
     const int lead = __ffs(m) - 1;
     int base = 0;
     if (v && lane == lead)
