@@ -29,7 +29,7 @@ walks it with one thread for each particle of the rank, tests the points in sing
 index.  A rank with several GPUs (``ngpuperrank``) divides its particles among them in fixed parts.  The
 particles are done in chunks and the results of a chunk are copied to the CPU while the next one is computed.
 
-A particle with more than 128 candidates is left to the CPU, which solves it with the code that always did
+A particle with more than 416 candidates (``SPHCAP``, below) is left to the CPU, which solves it with the code that always did
 it; the CPU tree is then made, for those particles only.  With several devices for the rank (``ngpuperrank``) the
 neighbour lists stay on the devices in such a step too: the forces take the smoothing length, the sums and the list that the CPU made of
 each of those particles to the device that owns it, so that the pair sums of a step with such particles are divided among the devices and added
@@ -38,8 +38,30 @@ in the same way as in a step without them.  A run with several devices therefore
 versions before this change: the sums are added in another grouping, so that they differ at the level of the rounding and the difference
 grows as the run goes on.  In 200 steps of the collision of two Suns at 2 or 4 devices the dump of the new version differs from the old one by 1e-10 to 6e-9
 (largest, positions) and 1e-6 to 1e-5 (largest, velocities), 3e-10 to 1e-9 in the median of the positions at the epoch with the most such steps,
-and one or two of the 200 rows of ``energy0.sph`` change in the seventh digit.  Runs without such steps (no particle with more than 128 candidates:
+and one or two of the 200 rows of ``energy0.sph`` change in the seventh digit.  Runs without such steps (no particle left to the CPU:
 the models of the tests, the stars at rest) and runs with one device have the bits of the old version.
+
+The most candidates of a particle (``SPHCAP``)
+----------------------------------------------
+
+The candidates of a particle are the neighbors within a radius 4% larger than the one asked for, about 1.125 times as many.
+The GPU has room for 416 of them.  That covers ``nnopt`` up to about 80 with ``gflag = 2``, which gives about three neighbors for each
+unit of ``nnopt``, and more with the default ``gflag = 1``.  Beyond that more and more particles are left to the CPU, and the run gets
+slower.  Another limit, a multiple of 32, is a setting of the build, for example a smaller one to save memory or a larger one for
+more neighbors::
+
+   make gpu SPHCAP=512
+
+The most candidates of a particle in two relaxed MESA stars of 10000 particles each (``gflag = 2``) were 180 with ``nnopt = 36``, 310 with
+60, 410 with 80 and 520 with 100.
+
+The limit decides only whether the GPU or the CPU solves a particle, so the results are the same bytes.  The lists take 4 bytes for each
+candidate of each particle of the rank, and the Verlet lists below as much again: 3.3 GB for a million particles with 416 and
+``ngpusph = 7``.  If one GPU gets too many particles for its lists (5 million with 416), the CPUs do that work instead.
+
+With many neighbors the list of a rank can also run out of room on the CPU side.  It holds ``NNMAX`` times ``NMAX`` neighbors (170 times
+900000 by default) for the particles of that rank: with 240 neighbors for each, about 640000 particles on one rank.  For more, use more
+ranks or a larger ``NNMAX``.
 
 When the CPU does the step
 --------------------------
@@ -111,7 +133,7 @@ in the same order, and the final filter on the squared distance is the same, so 
 ``ngpusphskin``.  It works with one GPU for the rank; with several the search is as without it.  With the forces on the GPU (``ngpusph = 7``, shared steps)
 the neighbour lists then stay on the GPU, where the forces read them, and are not copied to the CPU; they are copied only if the CPU needs them (particles it
 solves itself, an error of CUDA in the forces, or a time step that uses the smoothed accelerations: ``nrelax`` other than 1 with ``cn2`` or ``cn4`` below
-``1d29``, the default is ``1d30``, which makes ``tstep`` sum the accelerations over the lists on the CPU).  A particle whose list would hold more than 128
+``1d29``, the default is ``1d30``, which makes ``tstep`` sum the accelerations over the lists on the CPU).  A particle whose list would hold more than ``SPHCAP``
 candidates has none.  ``SPHGPU_PROF=1`` writes whether the lists were built or used, the largest displacement and the number of lists that did not reach.
 
 Single precision for the forces (``ngpusphprec = 1``)
