@@ -149,6 +149,14 @@ and writes the choice in the log of rank 0, for example::
 
    gravity: ngravtree=-1 (auto): N=499770 >= ngravtreeauto=5000 and a GPU -> ngravtree=2 (tree walked on the GPU)
 
+.. warning::
+
+   With ``ngravtree = -1`` the code can take the tree, which does not conserve the angular momentum as the direct sum does.
+   How well it does depends on the opening angle ``treeacc``: a smaller angle conserves it better and takes more time,
+   above all when the CPUs walk the tree.  A small change of the total energy does not show that the angular momentum is
+   conserved, so check both.  Where the angular momentum matters, keep ``ngravtree = 0``, the default: ``ngpusph = -1`` still
+   chooses the part of the SPH done on the GPU then.
+
 The rule is:
 
 * no GPU (the CPU build, or no GPU on the node): the tree on the CPUs (1);
