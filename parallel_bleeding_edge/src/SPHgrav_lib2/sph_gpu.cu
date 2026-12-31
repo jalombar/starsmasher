@@ -722,9 +722,12 @@ struct SolveSt
   int phase;     // 0: the next evaluation is the first one; 1: the loop of label 10; 2: the loop of label 12; 3: done (hsol is the smoothing length without the floor); 4: failed
 };
 
+// the guess without the floor.  (A guess that is not above the floor was not made with it, as in a start file written without one: it is taken as it is)
+__device__ __forceinline__ double no_floor(double h, double hfloor) { return h > hfloor ? h - hfloor : h; }
+
 __device__ __forceinline__ void solve_init(const View &V, double hin, double divvi, SolveSt &S)
 {
-  const double h0 = hin - V.hfloor;
+  const double h0 = no_floor(hin, V.hfloor);
   S.xacc = 2.0e-6 * h0;
   const double a1 = h0 * (1.0 + (divvi * V.dt) / 3.0);
   const double hpguess = a1 > S.xacc ? a1 : S.xacc;
@@ -768,6 +771,7 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df)
     }
     // label 10: the root is not yet bracketed, drift a little more
     S.xh = S.xl - S.dx;
+    if (S.xh < 5.0e4 * S.xacc) { S.phase = 4; return; }      // (less than a tenth of the guess, whose tolerance is then too wide: the CPU takes the particle)
     S.h = S.xh;
     S.phase = 1;
     return;
@@ -783,8 +787,10 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df)
     if (S.fl * f > 0.0)
     {
       S.dx = copysign(S.dx, f);
+      if (S.dx >= S.xh) S.dx = 0.5 * S.xh;      // (dxmax is made from the guess: a step down from a smaller h must not arrive at 0)
       S.xl = S.xh;
       S.xh = S.xl - S.dx;
+      if (S.xh < 5.0e4 * S.xacc) { S.phase = 4; return; }      // (as above)
       S.h = S.xh;
       return;
     }
@@ -1167,7 +1173,7 @@ __global__ void __launch_bounds__(NTHR, NBLK) k_solve(View V)
     {
       // the first search reaches past the guess by the margin, the later ones past the radius asked for
       const double divvi = V.divv[i - V.nlow];
-      const double hg = hin - V.hfloor;
+      const double hg = no_floor(hin, V.hfloor);
       const double hguess0 = hg * (1.0 + (divvi * V.dt) / 3.0);
       const double hstart = hguess0 > 2.0e-6 * hg ? hguess0 : 2.0e-6 * hg;
       if (ok) ok = first_search(V, slot, r.x, r.y, r.z, 4.0 * (hstart * hstart), C);
