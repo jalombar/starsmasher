@@ -169,13 +169,13 @@ The rule is:
   sum, with the reason in the log, rather than a stop;
 * a GPU that cannot walk the tree (the Metal build): the direct sum.
 
-The choice depends on nothing but N and the hardware, never on a time measured during
-the run, so a run and its restart choose the same, and the results are bit for bit
-those of the value chosen, set by hand.  The part of the SPH done on the GPUs is chosen the same way
-by ``ngpusph = -1`` from the gravity chosen here, the threads per rank and the GPUs (see :doc:`gpu_sph`).  ``ngravtreeauto`` was measured on one kind
-of node (63 cores and Blackwell GPUs); on other hardware the best value may be
-different; :doc:`autotune` measures the pairs of ``ngravtree`` and ``ngpusph`` on your machine and your input and says which values to write.  ``ngravoverlap = -1`` (the default) then takes the value that suits the
-choice, 1 for the tree on the GPU.  With several MPI processes
-the rule is the same, but the tree is built by each of them, so one process is
-advised.  The default stays ``ngravtree = 0``, which keeps the results of earlier
-versions.
+The choice does not involve any timing, so a run and its restart choose the same solver on
+the same hardware, and the results are identical to those obtained by setting that value by
+hand.  The part of the SPH done on the GPUs can be chosen in the same way with
+``ngpusph = -1`` (see :doc:`gpu_sph`).  The best value of ``ngravtreeauto`` depends on the
+hardware, and the script described in :doc:`autotune` can be used to compare the solvers on
+your machine.
+
+With ``ngravoverlap = -1``, the default, the overlap of the CPU and GPU work is set to suit
+the solver that is chosen.  Because each MPI process builds its own copy of the tree, we
+recommend using one process with the tree.  The default remains ``ngravtree = 0``.
