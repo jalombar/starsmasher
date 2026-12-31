@@ -1805,11 +1805,11 @@ void fetch_records()
 // takes whole chunks).  With the viscosity off, or where no term goes through the root of the viscosity, the sums are the bits of the CPU.
 //
 // The results come back to the host while the sums are still being made, on a stream of their own: the results of the targets (FOut) and the count of the large terms as
-// soon as the pair terms are done, and the six sums of the particles in FSLICES slices of the particles, each slice when the scatter kernel of that slice is done (the
+// soon as the pair terms are done, and the six sums of the particles in slices of the particles, each slice when the scatter kernel of that slice is done (the
 // sum of a particle is made by one thread, so a slice is final when its kernel is): only the copy of the last slice is left to wait for, which takes a few per cent of
 // the time of the copy of all of them (0.6 ms on an L40S at the collision of two stars, 0.1 ms after).  It changes no number.
 constexpr int PBCHUNK = 512;   // pb_chunk of pairbuf.f90
-constexpr int FSLICES = 4;     // the sums on the neighbours are made and brought back to the host in this many slices of the particles
+constexpr int FSLICES = 16;    // room for the slices of the sums on the neighbours: 1 + log2(1 + n / 100000) of them, at most 15 for any n that an int holds
 #ifndef SPH_FTHR
 #define SPH_FTHR 128
 #endif
@@ -3430,12 +3430,15 @@ extern "C"
           {
             // The scatter in slices of the particles (a thread makes the sum of one particle, so the slices are independent): each slice of the sums goes back
             // on that stream while the next one is made, and only the copy of the last slice is left to wait for.
-            for (int sl = 0; sl < FSLICES; sl++)
+            // nsl: the number of slices.  1 below 100000 particles (a small slice does not fill the GPU and takes about as long as all of them together), 2 from there,
+            // 3 from 300000, 4 from 700000, 5 from 1.5 million, ...
+            const int nsl = 1 + (int)std::log2(1 + n / 100000);
+            for (int sl = 0; sl < nsl; sl++)
             {
-              V.q0 = (int)(((long long)n * sl) / FSLICES); V.q1 = (int)(((long long)n * (sl + 1)) / FSLICES);
+              V.q0 = (int)(((long long)n * sl) / nsl); V.q1 = (int)(((long long)n * (sl + 1)) / nsl);
               if (V.q1 > V.q0) k_fscat<<<nblocks(V.q1 - V.q0, FTHR), FTHR, 0, st>>>(V);
               CK(cudaGetLastError());
-              if (sl == FSLICES - 1 && mk) mark("f scatter", st);
+              if (sl == nsl - 1 && mk) mark("f scatter", st);
               CK(cudaEventRecord(f.evs[sl], st));
               CK(cudaStreamWaitEvent(f.stc, f.evs[sl], 0));
               CK(cudaMemcpy2DAsync(f.hacc + V.q0, (size_t)n * sizeof(double), f.acc + V.q0, (size_t)n * sizeof(double), (size_t)(V.q1 - V.q0) * sizeof(double), 6,
