@@ -16,6 +16,14 @@ no ``restartrad.sph``), the input files, and the executable::
 
    python3 /path/to/parallel_bleeding_edge/tools/sph_autotune.py --exe ./my_run_gpu_sph --threads 16
 
+.. note::
+
+   The fastest pair can change during a run, so for a collision or a disruption measure a later stage too: copy an ``out*.sph``
+   of that stage to ``restartrad.sph`` in a folder with the ``sph.input``, and start the tool there.  In a collision of two Suns
+   of 9966 particles each, with the direct sum and 32 threads on an L40S, ``ngpusph = 7`` was the fastest at t = 5 (13.9 ms a step
+   against 18.5 with 0), but ``ngpusph = 0`` at t = 20 (28.6 against 38.2 ms), when some of the ejected particles have thousands
+   of neighbors, which the CPUs solve.
+
 It runs the executable the way you give in ``--launch`` (by default ``mpirun -np 1 --bind-to none``: write your own launch command there, for example ``mpirun -np 2 --map-by
 slot:PE=8 --bind-to core``), once for each candidate.  The options:
 
