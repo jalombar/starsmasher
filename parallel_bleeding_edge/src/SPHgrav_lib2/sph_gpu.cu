@@ -510,76 +510,19 @@ __device__ __forceinline__ int dense_exact(const View &V, double xi, double yi, 
   return m;
 }
 
-// The search as it was before: the test in double precision inside the visit and an insertion sort of the candidates.  It is the way of a search with more
-// than CAP places through the single precision test, which finds out whether the candidates are more than CAP (a place that passes is not always a
-// candidate) and gives them when they are not.
-__device__ int collect_by_insertion(const View &V, double xi, double yi, double zi, double Rc2, unsigned *ck, double *cd, int st)
+// The exact test of the places found so far, when there is no room for another one: those that are not candidates make room.  Gives the number that stays.
+__device__ int make_room(const View &V, double xi, double yi, double zi, double Rc2, double *cd, int st)
 {
-  if (!(Rc2 < 1e300)) return -1;
-  const double R = sqrt(Rc2);
-  // the single precision tests can only let too many through: the radius has a margin for the rounding of the positions
-  // (relative to the largest side of the box) and of the arithmetic
-  const float Rf = (float)(R * (1.0 + 2.0e-4) + 1.0e-6 * V.bb[6]);
-  const float Rf2 = Rf * Rf;
-  const float qx = (float)(xi - V.bb[0]), qy = (float)(yi - V.bb[1]), qz = (float)(zi - V.bb[2]);
-  int stk[3 * MAXLEV + 4];
-  int sp = 0, m = 0;
-  stk[sp++] = (V.nlev - 1) << LSH;
-  while (sp > 0)
+  int m = 0;
+  for (int a = 0; a < CAP; a++)
   {
-    const int e = stk[--sp];
-    const int l = e >> LSH, i = e & LMASK;
-    if (l == 0)
-    {
-      const int p0 = i * LEAF, p1 = min(p0 + LEAF, V.n);
-      for (int p = p0; p < p1; p++)
-      {
-        const float4 f = V.frec[p];
-        const float dx = f.x - qx, dy = f.y - qy, dz = f.z - qz;
-        if ((dx * dx + dy * dy) + dz * dz <= Rf2)
-        {
-          const D4 r = V.rec[p];
-          const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
-          const double d2 = (ex * ex + ey * ey) + ez * ez;
-          if (d2 <= Rc2)
-          {
-            if (m == CAP) return -1;
-            ck[m * st] = ((unsigned)V.perm[p] << 1) | (f.w > 0.5f ? 1u : 0u);
-            cd[m * st] = d2;
-            m++;
-          }
-        }
-      }
-    }
-    else
-    {
-      const int c0 = BR * i, c1 = min(c0 + BR, V.lcnt[l - 1]);
-      for (int c = c0; c < c1; c++)
-      {
-        const int nd = V.loff[l - 1] + c;
-        const float4 lo = V.box[2 * nd], hi = V.box[2 * nd + 1];
-        const float gx = fmaxf(fmaxf(lo.x - qx, qx - hi.x), 0.0f);
-        const float gy = fmaxf(fmaxf(lo.y - qy, qy - hi.y), 0.0f);
-        const float gz = fmaxf(fmaxf(lo.z - qz, qz - hi.z), 0.0f);
-        if ((gx * gx + gy * gy) + gz * gz <= Rf2) stk[sp++] = ((l - 1) << LSH) | c;
-      }
-    }
-  }
-  // By index (insertion: the lists have a few tens of entries).  Other ways were tried: the rank of each key found by comparing it
-  // with all the others, and a walk of the tree by the 32 threads of a warp together for a group of particles, the points sorted once
-  // and each thread taking its own from the sorted list; neither was faster than this in the time of the whole kernel.
-  for (int a = 1; a < m; a++)
-  {
-    const unsigned k = ck[a * st];
-    const double d = cd[a * st];
-    int b = a - 1;
-    while (b >= 0 && ck[b * st] > k) { ck[(b + 1) * st] = ck[b * st]; cd[(b + 1) * st] = cd[b * st]; b--; }
-    ck[(b + 1) * st] = k;
-    cd[(b + 1) * st] = d;
+    const u64 e = ent_ld(cd, a * st);
+    const D4 r = V.rec[(unsigned)(e & 0xffffffffull)];
+    const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
+    if ((ex * ex + ey * ey) + ez * ez <= Rc2) ent_st(cd, (m++) * st, e);
   }
   return m;
 }
-
 
 __device__ int collect(const View &V, double xi, double yi, double zi, double Rc2, unsigned *ck, double *cd, int st)
 {
@@ -606,7 +549,14 @@ __device__ int collect(const View &V, double xi, double yi, double zi, double Rc
         const float dx = f.x - qx, dy = f.y - qy, dz = f.z - qz;
         if ((dx * dx + dy * dy) + dz * dz <= Rf2)
         {
-          if (np == CAP) return collect_by_insertion(V, xi, yi, zi, Rc2, ck, cd, st);
+          if (np == CAP)
+          {
+            // a place that passes is not always a candidate; this one has to be, or it could be taken for one too many
+            const D4 r = V.rec[p];
+            const double ex = xi - r.x, ey = yi - r.y, ez = zi - r.z;
+            if (!((ex * ex + ey * ey) + ez * ez <= Rc2)) continue;
+            if ((np = make_room(V, xi, yi, zi, Rc2, cd, st)) == CAP) return -1;
+          }
           const unsigned key = ((unsigned)V.perm[p] << 1) | (f.w > 0.5f ? 1u : 0u);
           ent_st(cd, np * st, ((u64)key << 32) | (unsigned)p);
           np++;
