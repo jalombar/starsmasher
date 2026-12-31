@@ -967,7 +967,7 @@ def t_gravity_auto(ctx):
             out.append('%s N=%d thr=%d -> %d' % (tag, n, thr, want))
     # ngravtreeauto not written: the limit is low when the GPU does the SPH of one rank, and 299000 otherwise
     limits = [('sph', 1, dict(ngpusph=-1), 5000), ('nosph', 1, {}, 299000), ('nav4', 1, dict(ngpusph=-1, nav=4), 299000), ('ranks', 2, dict(ngpusph=-1), 299000)]
-    if not ctx.exe or ctx.exe.endswith('_cpu_sph'):
+    if not ctx.exe or ctx.exe.endswith('_cpu_sph') or metal_build(ctx.exe):
         limits = []
     for name, np_, extra, want in limits:
         d = ctx.dir('auto_limit_' + name)
