@@ -952,6 +952,17 @@ def t_gravity_auto(ctx):
                 raise Fail('%s build, ngravtree=-1 and ngravtree=%d by hand do not give the same '
                            'energies' % (tag, want))
             out.append('%s N=%d thr=%d -> %d' % (tag, n, thr, want))
+    # ngravtreeauto not written: the limit is low when the GPU does the SPH of one rank, and 299000 otherwise
+    limits = [('sph', 1, dict(ngpusph=-1), 5000), ('nosph', 1, {}, 299000), ('nav4', 1, dict(ngpusph=-1, nav=4), 299000), ('ranks', 2, dict(ngpusph=-1), 299000)]
+    if not ctx.exe or ctx.exe.endswith('_cpu_sph'):
+        limits = []
+    for name, np_, extra, want in limits:
+        d = ctx.dir('auto_limit_' + name)
+        run(ctx.exe, d, np=np_, ngravtree=-1, **dict(POLY, tf=0.1, dtout=1, **extra))
+        m = re.search(r'ngravtree=-1 \(auto\):[^\n]*ngravtreeauto=(\d+)', open(os.path.join(d, 'log0.sph')).read())
+        if not m or int(m.group(1)) != want:
+            raise Fail('%s: the limit is %s, expected %d' % (name, m.group(1) if m else 'not in log0.sph', want))
+        out.append('limit %s %d' % (name, want))
     return 'chosen as expected and the same bits as by hand: ' + '; '.join(out)
 
 def t_gpu_sph(ctx):
