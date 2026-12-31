@@ -1,206 +1,205 @@
 SPH on the GPUs
 ===============
 
-``ngpusph`` in ``sph.input`` puts parts of the SPH on the GPUs.  Its value is a bit mask: 0 (the code as it was, which is the default), 1, 3 or 7;
--1 chooses one of 0, 1 and 7 from the configuration (below).  The SPH on the GPUs is off unless it is asked for; with a CUDA build
-``ngpusph = -1``, together with ``ngravtree = -1``, is the value recommended for speed.  Bit 1 (``ngpusph = 1``) solves the smoothing lengths on the GPU and makes the
-densities, the other sums over the neighbours (``omega``, ``0mega``, ``psi`` and ``wn`` of the code) and
-the neighbour lists there; everything else of the step (the pair forces, the pressure, the integrator)
-stays where it was.  Bit 2 (``ngpusph = 3``, always together with bit 1) also makes the pair sums of the
-forces on the GPU (below).  Bit 4 (``ngpusph = 7``) keeps the candidate lists of the
-smoothing-length search between steps (Verlet lists, below).
+The parameter ``ngpusph`` in ``sph.input`` determines which parts of the SPH
+calculation are done on the GPUs.  It requires a CUDA build.
 
-With ``ngpusph = 1`` the results are the same bits as with ``ngpusph = 0`` (for the same number of MPI ranks, and for any number of threads and GPUs).
-With ``ngpusph = 3`` and ``7`` the pair sums of the forces are made on the GPU and the results are not the bits of the CPUs: they differ at the
-level of the rounding of the forces (see the paragraph on the forces below), and ``ngpusph = 7`` gives the bits of ``ngpusph = 3``.
+.. list-table::
+   :header-rows: 1
+   :widths: 12 88
 
-The kernel does the arithmetic of ``rho_and_h`` one operation at a time in double precision, without fused
-multiply-add, in the same order (the sums run over the neighbours in the order of their index), with the
-same tables of the kernel and the same steps of the root finder: the same sequence of trial smoothing lengths
-and the same final sums.  A neighbour list is every particle at a squared distance below :math:`4h^2`,
-in the order of the index, which is what the CPU makes.
+   * - ``ngpusph``
+     - Done on the GPUs
+   * - 0
+     - Nothing.  This is the default.
+   * - 1
+     - The smoothing lengths, the densities and the other sums over neighbors in
+       ``rho_and_h``, and the neighbor lists.
+   * - 3
+     - The above and the pair forces.
+   * - 7
+     - The above, with the candidate neighbors kept on the GPU from one step to the
+       next (Verlet lists).
+   * - -1
+     - The code chooses 0, 1 or 7 at the start of the run.
 
-How it works
-------------
+The pressure and the time integration are always done on the CPUs.  Gravity is
+controlled separately by ``ngravtree`` (see :doc:`gravity`).
 
-For each call the GPU makes a tree of boxes over all the particles (a Morton curve, leaves of 8 particles),
-walks it with one thread for each particle of the rank, tests the points in single precision with a margin
-(it can only let too many pass), puts those that pass in the order of the index (a merge sort in the thread) and
-then tests them in double precision, in that order, so that the candidates are in the order of the index.  A rank with several GPUs (``ngpuperrank``) divides its particles among them in fixed parts.  The
-particles are done in chunks and the results of a chunk are copied to the CPU while the next one is computed.
+For a given number of MPI ranks, ``ngpusph = 1`` gives results identical to those of
+``ngpusph = 0``, down to the last bit, regardless of the number of threads and GPUs.
+The pair forces calculated on the GPUs differ from those of the CPUs at the level of
+roundoff, so runs with ``ngpusph = 3`` or 7 are not bit-for-bit the same as a CPU run.
+The values 3 and 7 give the same results as each other.
 
-The smoothing length of a particle is found by a root finder that evaluates a sum over the candidates (a function of the trial length) once for each trial.  Most
-particles need two evaluations; the few that a shock has heated need tens or hundreds, one after the other, and a warp is as slow as its slowest thread.  At the collision
-of two stars the few threads that make more than 8 evaluations (one in 200) took a third to a half of the time of the kernel on a GPU with slow double precision (the RTX cards, the L40S).  A thread therefore makes its first three
-evaluations by itself, and when at most three threads of its warp are not done the 32 threads of the warp make the evaluations of each of them together: every thread has some of the candidates,
-the terms of the sum are made at once and added in the order of the index, so the sums and the results are the same bits.  On an L40S the kernel takes 28 to 65% less time on dumps of the code (29% at the 500000-particle star, 55% at the pericentre of the collision), on an H100 9 to 49% less (33% at the pericentre).
+The automatic choice
+--------------------
 
-A particle with more than 416 candidates (``SPHCAP``, below) is left to the CPU, which solves it with the code that always did
-it; the CPU tree is then made, for those particles only.  With one rank the CPUs make that tree while the GPU solves the other
-particles, if the step before left some to them (the tree is the one they would make afterwards from the same positions).  With several devices for the rank (``ngpuperrank``) the
-neighbour lists stay on the devices in such a step too: the forces take the smoothing length, the sums and the list that the CPU made of
-each of those particles to the device that owns it, so that the pair sums of a step with such particles are divided among the devices and added
-in the same way as in a step without them.  A run with several devices therefore gives the same bits whichever steps have such particles
-(``SPHGPU_FLAGMOD`` below changes nothing); with one device nothing changed.  The last digits of a run with several devices and such steps are not those of the
-versions before this change: the sums are added in another grouping, so that they differ at the level of the rounding and the difference
-grows as the run goes on.  In 200 steps of the collision of two Suns at 2 or 4 devices the dump of the new version differs from the old one by 1e-10 to 6e-9
-(largest, positions) and 1e-6 to 1e-5 (largest, velocities), 3e-10 to 1e-9 in the median of the positions at the epoch with the most such steps,
-and one or two of the 200 rows of ``energy0.sph`` change in the seventh digit.  Runs without such steps (no particle left to the CPU:
-the models of the tests, the stars at rest) and runs with one device have the bits of the old version.
+With ``ngpusph = -1`` the choice is based only on the build, the input parameters, the
+number of particles and the available hardware.  Because no timing is involved, a run
+and its restart make the same choice on the same hardware.  The choice and the reason
+for it are written to ``log0.sph``.  The rules are applied in this order:
 
-The most candidates of a particle (``SPHCAP``)
-----------------------------------------------
+* If the GPUs cannot be used for the smoothing lengths, we use 0.  This is the case for a
+  build without CUDA, a node without a GPU, a build in which the CPU code fuses
+  multiplications and additions (``MARCH``), a periodic box, or ``dynhco`` greater than 0.
+* If ``nav = 4`` or ``nintvar = 3``, we use 1, because the pair forces of these options
+  are available only on the CPUs.
+* If gravity is a direct sum and there is more than one rank, or ``ngpuperrank`` is not 1,
+  we use 1.
+* If gravity is a direct sum on one GPU, the choice depends on the number of threads per
+  rank, because the gravity kernels keep the GPU busy while the CPUs could be doing the
+  SPH.  We use 7 with at most 8 threads and 0 with 32 or more.  In between, we use 7 for
+  fewer than 300000 particles and 0 otherwise.
+* If gravity is done with a tree, or if there is no gravity, we use 7.
 
-The candidates of a particle are the neighbors within a radius 4% larger than the one asked for, about 1.125 times as many.
-The GPU has room for 416 of them.  That covers ``nnopt`` up to about 80 with ``gflag = 2``, which gives about three neighbors for each
-unit of ``nnopt``, and more with the default ``gflag = 1``.  Beyond that more and more particles are left to the CPU, and the run gets
-slower.  Another limit, a multiple of 32, is a setting of the build, for example a smaller one to save memory or a larger one for
-more neighbors::
+These rules do not account for the speed of a particular GPU, so another value can be
+faster on your machine.  The script described in :doc:`autotune` times the options for
+your own run.
+
+When the CPUs do the work
+-------------------------
+
+The GPUs solve for the smoothing lengths only if all of the following hold.  Otherwise
+the CPUs do so, and the reason is written to ``log0.sph``.
+
+* The executable is a CUDA build whose CPU code does not fuse multiplications and
+  additions.  Fused operations round differently, so the CPU and GPU results would no
+  longer be identical.
+* The box is not periodic.
+* ``dynhco`` is 0.
+* The time steps are shared (``nblock = 0``).
+* It is not the first step of the run.
+* The process has a GPU, and the neighbor lists fit in memory.
+
+The conditions for the pair forces are the same, except that the GPUs can calculate them
+in the first step and with block time steps, but not with the Riemann solver
+(``nav = 4``) or with ``nintvar = 3``.  If CUDA reports an error, the run continues on
+the CPUs.
+
+With ``ngpusph = 1``, a direct sum for gravity on one GPU and ``ngravoverlap = 1``, the
+gravity and the smoothing lengths compete for the same GPU.  This combination can
+therefore be slower than ``ngpusph = 0`` when there are many particles.
+
+Smoothing lengths and neighbor lists
+------------------------------------
+
+The GPU builds a tree of boxes that contains all of the particles, and it uses this tree
+to find the candidate neighbors of each particle.  The candidates are first selected in
+single precision with a safety margin, and then tested in double precision.  The
+smoothing length is solved for with the same root finder as on the CPUs, and the sums
+are done in the same order and with the same operations.  This is why the results are
+identical.
+
+Most particles need only a few evaluations of the sums to converge, although particles
+that have just been shocked can need many more.  When only a few particles in a group of
+32 threads have not converged, the whole group works on them together.
+
+With several GPUs per rank (``ngpuperrank``), the particles of the rank are divided among
+the GPUs.
+
+The maximum number of candidates
+--------------------------------
+
+The GPU has room for 416 candidate neighbors per particle.  The candidates are the
+particles within a radius slightly larger than :math:`2h`, so there are somewhat more of
+them than there are neighbors.  Any particle with more than 416 is done by the CPUs
+instead.  The results are the same either way, but the run slows down if there are many
+such particles, or if a few of them have thousands of neighbors, as can happen for
+material ejected in a collision.
+
+The limit of 416 is sufficient for ``nnopt`` up to about 80 with ``gflag = 2``, which
+gives about three neighbors for each unit of ``nnopt``, and for larger values with the
+default ``gflag = 1``.  It can be changed when the code is built, to any multiple of 32
+up to 512::
 
    make gpu SPHCAP=512
 
-The most candidates of a particle in two relaxed MESA stars of 10000 particles each (``gflag = 2``) were 180 with ``nnopt = 36``, 310 with
-60, 410 with 80 and 520 with 100.
+The lists use 4 bytes per candidate for each particle of the rank, and the Verlet lists
+use the same amount again.  A rank with one million particles therefore needs 3.3 GB for
+its lists with ``ngpusph = 7``, in addition to the memory for the forces.  If a GPU has
+too many particles for its lists (more than about 5 million), the CPUs do the work.
 
-The limit decides only whether the GPU or the CPU solves a particle, so the results are the same bytes.  The lists take 4 bytes for each
-candidate of each particle of the rank, and the Verlet lists below as much again: 3.3 GB for a million particles with 416 and
-``ngpusph = 7``.  If one GPU gets too many particles for its lists (5 million with 416), the CPUs do that work instead.
+On the CPU side, the neighbor lists of a rank have room for ``NNMAX`` times ``NMAX``
+entries.  If they run out of room, use more ranks or build with a larger ``NNMAX``.
 
-With many neighbors the list of a rank can also run out of room on the CPU side.  It holds ``NNMAX`` times ``NMAX`` neighbors (170 times
-900000 by default) for the particles of that rank: with 240 neighbors for each, about 640000 particles on one rank.  For more, use more
-ranks or a larger ``NNMAX``.
+Pair forces
+-----------
 
-When the CPU does the step
---------------------------
+With ``ngpusph = 3`` or 7 the GPUs calculate the hydrodynamic accelerations, ``du/dt``,
+the divergence and curl of the velocity, and the quantity ``uijmax`` used in the time
+step.  They do so for the same particles as the CPUs would, which with block time steps
+are the active particles and those that must be updated along with them.
 
-The criteria are fixed by the build and the input, never by how long something takes.  The CPU does the
-whole step, and ``log0.sph`` says why (once, and again when the reason changes), in these cases: the build has
-no GPU code (``make cpu``, the Metal build); the CPU code of the build fuses multiplications and additions
-(``MARCH``, or aarch64), whose bits are not the GPU's; a periodic box; ``dynhco`` above 0; block time steps
-(``nblock = 1``); a process without a GPU of its own; the first step of a run; the lists do not fit in ``list``; an error of CUDA
-(the run goes on on the CPUs).  For the forces (bit 2) the reasons are the same, except that block steps and the first step
-are done on the GPU, and that ``nav = 4`` (the Riemann solver) and ``nintvar = 3`` are left to the CPUs.
+Each thread calculates the pair terms of one particle in double precision.  The terms are
+then sorted by the particle on which they act, and added in the same order as on the
+CPUs.  The order never depends on the timing of the threads, so a run gives the same
+results every time.  Momentum and angular momentum are conserved as well as on the CPUs,
+because the two particles of a pair still receive equal and opposite terms.
 
-With the direct sum of the gravity on one GPU and ``ngravoverlap = 1`` the kernels of the gravity occupy the GPU while the smoothing
-lengths are solved, which the CPUs would do meanwhile at no cost: ``ngpusph = 1`` is then slower for many particles (106 ms against
-87 ms per step at 500000 particles) and faster for few (a 100000-particle star on one thread: 141 ms against 328 ms).  ``ngpusph``
-is a choice, and it is made as asked.
+The one difference from the CPUs is in the artificial viscosity, where the CPU code obtains
+a square root with a power function that rounds some results differently.  The resulting accelerations differ by a relative amount
+of order :math:`10^{-16}`, and this difference grows as a run proceeds, as it does for any
+change at the level of roundoff.
 
-The automatic choice (``ngpusph = -1``)
----------------------------------------
+If a rank uses several GPUs, the sums are grouped differently than with one GPU, and the
+results again differ at the level of roundoff.
 
-``ngpusph = -1`` chooses 0, 1 or 7 once, at the start of the run (and of every restart), from the configuration alone and never from a time measured, and writes
-the choice and the reason to ``log0.sph`` (as ``ngravtree = -1`` does).  The rules come from measurements of the step time with ``ngpusph`` 0, 1 and 7 for
-the direct sum on a GPU, the tree on a GPU and the tree on the CPUs, with 1, 4, 16 and 63 threads, for 100000 and 500000 particles, and with 4 and 8 ranks and
-8 GPUs); where two choices are within 5% the smaller is taken, because its results are closer to the CPU's.
+Verlet lists
+------------
 
-* No GPU code (CPU build, no GPU on the node), a build whose CPU code fuses multiplications and additions (``MARCH``), a periodic box, ``dynhco`` above 0: 0.
-* ``nav = 4`` or ``nintvar = 3`` (their forces stay on the CPUs): 1.
-* The direct sum on several GPUs (several ranks, or ``ngpuperrank`` not 1): 1.  For 500000 particles, 8 ranks of 7 threads: 26 ms a step against 41 with 0 and 27
-  with 7; 4 ranks of 15 threads: 37, 56 and 39; one rank with 8 GPUs: 28, 41 and 29.
-* The direct sum on one GPU, which the kernels of the gravity keep busy: with at most 8 threads per rank 7 (1 thread, 500000 particles: 180 ms against 1425; 4 threads:
-  119 against 362); with 32 or more threads 0 (63 threads: 87 ms against 100 with 7, 500000 particles); in between, 7 below 300000 particles (16 threads, 100000
-  particles: 11 ms against 24) and 0 from there (500000 particles: 98 ms against 105).
-* The tree walked on the GPU, the tree on the CPUs, or no gravity: 7 (tree on the GPU, 63 threads, 500000 particles: 24.5 ms against 37 with 0; 1 thread: 124
-  against 1457; tree on the CPUs, 63 threads: 60 against 75).
+Finding the candidates is the most expensive part of solving for the smoothing lengths.
+With ``ngpusph = 7`` we therefore search a radius that is larger by a fraction
+``ngpusphskin`` (0.3 by default), and keep the candidates on the GPU for later steps.  A
+list remains valid as long as the particles have not moved too far, which is checked at
+every step.  A particle whose list is no longer valid is searched for again, and once
+more than 2% of the lists are invalid, all of them are rebuilt.  The value of
+``ngpusphskin`` affects the speed and the memory, but not the results.
 
-The rule does not know how fast your GPU is, and the nodes do not always agree.  To find the fastest pair on your machine, for your input, measure it: :doc:`autotune` runs the
-pairs for a few tens of steps and says which values to write.
+Verlet lists are used only when the rank has one GPU.  With several GPUs per rank,
+``ngpusph = 7`` runs without them.
 
-Where the choice is 3 or 7 the results differ from the CPU's at the rounding level (the forces are formed once on the GPU, the root of the viscosity term differs), as
-in the paragraph below; ``ngpusph = 0`` gives back the CPU code of earlier versions.  The measurements are for one kind of node (63 cores, Blackwell GPUs): other
-hardware may need other rules.
+Pair forces in single precision
+-------------------------------
 
-The forces (``ngpusph = 3``)
-----------------------------
+With ``ngpusphprec = 1`` the pair terms of the forces are calculated in single precision,
+although the separations are still formed, and the terms still added, in double precision.
+The accelerations then differ from those of the default by a relative amount of order
+:math:`10^{-6}`.  This option is never chosen automatically.  The tolerances that it is
+tested against are those of the test ``gpu_mixed`` (see :doc:`../test_suite`).
 
-Bit 2 makes ``div v`` and ``curl v`` (``getderivs``), the accelerations and ``du/dt`` (the pair loop of ``uvdots`` with
-Balsara's viscosity) and ``uijmax`` on the GPU, for every particle that takes part in the step: all of them with shared
-steps, the active ones and the ones refreshed for them with block steps (``nblock = 1``), the same particles as the CPU.
-The pressure, the gravity, the integrator and the sums between the ranks stay where they were.  With one rank the CPUs make, while the
-GPUs do the pair sums, the sums of the energy line of the log that do not need the potential (the box, the extremes of the neighbour numbers,
-density, u, h and pressure, the internal and kinetic energies); the sum of the potential is made when the gravity is collected.
+Waiting threads
+---------------
 
-One thread for each particle forms the terms of its pairs with the operations, tables and order of the CPU
-(double precision, no fused multiply-add) and keeps them; the terms are then sorted by the particle they act on and
-added to it in the order the CPU adds them (the part from its own list first, then the part from the other particles
-chunk by chunk, as ``pairbuf.f90`` does).  There is no atomic operation on floating-point numbers, so a run gives the same
-bits every time, with any number of devices.  The results go back to the host while the sums are still being made (the results of the
-particles as soon as the pair terms are done, the sums in slices of the particles as the scatter finishes each of them, with more slices for more particles), and on a
-GPU that makes double precision at least an eighth as fast as single (the A100, the H100 and the like, not the GeForce and RTX cards)
-the sort by the particle runs beside the kernel of the pair terms, the keys being written by a light kernel before it; none of this
-changes a number.  The results are the bits of the CPU, with one exception: the CPU takes
-the root of the viscosity term with ``r2**0.5d0``, which the compiler turns into a call to ``pow``, and the GPU with the
-exactly rounded ``sqrt``; the two differ in the last bit of some terms, so that where particles approach each other the
-accelerations differ from the CPU's at the level of the rounding (about 1e-16 of the particle's), and the bits of a run
-with ``ngpusph = 3`` are not those of ``ngpusph = 1``.  Momentum and angular momentum are conserved by the same
-pairing of terms as on the CPU, to the rounding of the sums.
+The CPU threads often wait for a GPU for a short time.  The code can run much more slowly
+if the threads go to sleep while they wait, so ``OMP_WAIT_POLICY=passive`` should be
+avoided.  ``OMP_WAIT_POLICY=active`` keeps them awake, provided that each thread has a
+core of its own.
 
-Verlet lists (``ngpusph = 7``)
-------------------------------
-
-The search of the neighbours is the dearest part of the smoothing-length kernel (the visit of the tree and the sorting of the candidates by index).
-With bit 4 the candidates of the first search of each particle, which are every particle within a radius larger by ``ngpusphskin`` (0.3 by default)
-than the one asked for, are kept on the GPU from the call that made them.  Later calls read them from there, in the order of the index and with the
-squared distances of the CPU, as long as the lists are complete: the radius they cover from the positions of the build, less twice the largest
-displacement of a particle since then, must reach the radius the search needs.  A particle whose list does not reach goes to the tree as before, and
-when more than 2% of the lists do not reach the next call builds them again.  The criterion is geometric, never a time.  The candidates are the same,
-in the same order, and the final filter on the squared distance is the same, so the results are the bits of ``ngpusph = 3``, for any value of
-``ngpusphskin``.  It works with one GPU for the rank; with several the search is as without it.  With the forces on the GPU (``ngpusph = 7``, shared steps)
-the neighbour lists then stay on the GPU, where the forces read them, and are not copied to the CPU; they are copied only if the CPU needs them (particles it
-solves itself, an error of CUDA in the forces, or a time step that uses the smoothed accelerations: ``nrelax`` other than 1 with ``cn2`` or ``cn4`` below
-``1d29``, the default is ``1d30``, which makes ``tstep`` sum the accelerations over the lists on the CPU).  A particle whose list would hold more than ``SPHCAP``
-candidates has none.  ``SPHGPU_PROF=1`` writes whether the lists were built or used, the largest displacement and the number of lists that did not reach.
-
-The host side of a step (one device)
-------------------------------------
-
-The step of the collision of two Suns (199908 particles) on an H100 with 63 threads takes 9 to 12 ms, and the GPU was idle for 2.1 to 2.7 ms of it: the CPU makes the arrays the next kernel needs, and the results
-of one kernel make their way back before the next can start.  The code now shortens that path, without changing a bit of any result (``tests/run_tests.py gpu_hostpath``):
-
-* With one device and the lists kept on it (``ngpusph = 7``, up to 8 chunks, that is up to about a million particles) the copies of the results of the smoothing-length kernel are queued behind the kernels before the CPUs start their own work
-  (the tree of the gravity), and a kernel puts the records in the order of the particles first, so that what comes back is what the CPU reads (hp, rho, the number of neighbours and whether the particle was left to the CPU:
-  24 bytes for each particle instead of 64) and the CPU stores it in order.  The rest of the records (omega, 0mega, psi, wn and where the lists are) is read only by the pair sums of the CPU, which are not made in such a run; it is
-  brought and put in the arrays of the CPU if they are needed (``gpu_sph_getlists``, or forces made from the arrays of the CPU).  ``SPHGPU_SLOWDRAIN=1`` gives the earlier way (a test of the code, with the same bits).
-* The velocities and u, which the predictor made, are sent to the device and packed with the positions while it solves the smoothing lengths, and the forces send only the pressure term (in the steps of the integration, with shared steps and ``nrelax = 0``;
-  ``SPHGPU_NOEARLY=1`` gives the earlier way;
-  ``SPHGPU_FECHECK=1`` makes the forces compare the arrays of the CPU with what was sent and stop at a difference, a test of the code).
-* The positions are copied first and the masses, u, h and div v on a second stream while the box and the sort are made.
-* The particles left to the CPU (more than 128 candidates) are listed once, by the threads, and only those are solved on the CPU; the count and the list take one parallel region, and the loop that used to scan all the particles with chunks of 64 is gone.
-* The sums that come back from the forces, the results of the gravity of the tree, and the accelerations are copied and added in fewer passes and regions, each addition as it was.
-
-Measured on the H100 of the DGX with 63 threads and one device (mean step, 5 repetitions alternated with the code before the change): the collision of two Suns at its start 9.49 -> 8.34 ms (-12.1%), at t=8 12.01 -> 10.42 (-13.2%),
-at the pericentre 11.05 -> 9.57 (-13.3%) and late 11.48 -> 10.18 (-11.3%), the star of 500000 particles 23.04 -> 20.19 (-12.4%) and that of 2 million particles 95.74 -> 91.70 (-4.2%), which has 16 chunks and keeps the earlier copies of the results.
-The GPU was idle 2.1 to 2.7 ms of a step of the collision, and is now idle 1.2 to 1.7 ms.  Variables of the environment
-(not in the code): ``OMP_WAIT_POLICY=active`` or a large ``GOMP_SPINCOUNT`` keep the threads awake during the waits for the GPU and gave 1.4 to 1.7% on the same cells;
-``OMP_WAIT_POLICY=passive`` costs 36 to 79%.
-
-Single precision for the forces (``ngpusphprec = 1``)
------------------------------------------------------
-
-Never the default.  The terms of the pairs of the forces are made in single precision: the differences of positions and velocities are made in double
-precision and rounded to float, the term is float (the kernel tables too), and what is added up (accelerations, du/dt, ``uijmax``) is double.  ``div v`` and
-``curl v``, the smoothing lengths and the densities stay in double precision.  The results are not the bits of ``ngpusphprec = 0`` but differ from them, and from
-the CPU's, by about 1e-6 of the acceleration of a particle (``ngpusphcheck = 2`` writes the differences); the run is as repeatable as the double precision one
-(the same bits every time).  The tolerances it is qualified with are those of the test ``gpu_mixed`` (see :doc:`../test_suite`).
-
-Checking and measuring
+Checks and diagnostics
 ----------------------
 
-* ``ngpusphcheck = 1`` makes the CPU do the work too and compares: the run stops at the first particle whose
-  smoothing length, density, sums, number of neighbours or list has other bits, saying which quantity and the
-  two values.  It is a diagnostic and costs the time of both.
-* ``ngpusphcheck = 2`` makes the CPUs also form the pair sums of the forces after the GPU, on the same data, and writes one
-  line to ``log0.sph`` for each evaluation with the differences: the largest and rms difference of the acceleration relative
-  to the particle's own, the largest difference and the reference of ``du/dt``, ``uijmax`` and ``div v``, and how many
-  particles have exactly the same bits.  The run goes on with the results of the CPUs.  ``ngpusphcheck = 3`` is both checks.  A rank that has no GPU
-  of its own (more ranks than GPUs) or has lost it after an error of CUDA takes part in the comparison with the sums of its CPUs on both sides.
-* ``SPHGPU_PROF=1`` in the environment writes to the error output of every rank the time of the phases of
-  each call (upload and tree, kernel and copies, particles left to the CPU); ``SPHGPU_PROF=2`` also the
-  events between the kernels.  ``SPHGPU_CHUNK`` is the number of particles of a chunk (131072).
-* ``SPHGPU_NDEV=K`` (a test of the code, not for a run): the SPH and its forces use K logical devices, dealt out round the ``ngpuperrank`` physical devices of
-  the rank (logical device k is on physical device ``first + k % ngpuperrank``), each with its own stream and buffers; the gravity keeps the physical ones.  On one
-  GPU it gives the code paths, the division of the work and the bits of K devices, which is what the tests and the checks of the bits need; the times are not those
-  of K GPUs.
-* ``SPHGPU_FLAGMOD=K`` (a test of the code, not for a run): every Kth particle is left to the CPU as if it had too many candidates, to
-  check that the particles solved by the CPU and by the GPU in the same step give the same bits as the CPU alone.
+The following parameters in ``sph.input`` compare the GPU results with those of the CPUs.
+Both calculations are done, so these runs are slow.
+
+* ``ngpusphcheck = 1`` checks the smoothing lengths, densities, sums and neighbor lists,
+  and stops the run at the first value that is not identical.
+* ``ngpusphcheck = 2`` checks the pair forces, and writes the size of the differences to
+  ``log0.sph`` at each evaluation.  The run continues with the CPU results.
+* ``ngpusphcheck = 3`` does both.
+
+The following environment variables are for timing and testing the code.
+
+* ``SPHGPU_PROF=1`` writes the time spent in each part of the GPU work to the standard
+  error of every rank, along with whether the Verlet lists were rebuilt.
+  ``SPHGPU_PROF=2`` also gives the time of each kernel.
+* ``SPHGPU_CHUNK`` is the number of particles that the GPU treats at a time (131072 by
+  default).
+* ``SPHGPU_NDEV=K`` divides the SPH among K logical GPUs, whatever the number of real
+  ones.  It tests the code for several GPUs on a machine with only one.
+* ``SPHGPU_FLAGMOD=K`` gives every Kth particle to the CPUs, as if it had too many
+  candidates.
+* ``SPHGPU_SLOWDRAIN=1`` and ``SPHGPU_NOEARLY=1`` turn off two of the ways in which the
+  copies between the CPU and the GPU overlap with other work.  The results do not change.
+* ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
+  the GPU are not those that the forces need.
