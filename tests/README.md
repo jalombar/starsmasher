@@ -67,7 +67,7 @@ of an array, and a segfault when `ngravprocs` exceeded the GPU count.
 commas; the entries a test sets itself win. For example
 
 ```
-STARSMASHER_TEST_EXTRA="ngravtree=1,treeacc=0.45" python3 tests/run_tests.py
+STARSMASHER_TEST_EXTRA="ngravtree=1,treeacc=0.3" python3 tests/run_tests.py
 ```
 
 runs the whole suite with the gravity tree on the CPUs. The reference values and

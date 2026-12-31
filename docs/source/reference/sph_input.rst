@@ -451,7 +451,7 @@ Parallelism and GPUs
      - every run
      - ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  -1: 5000 if there is one rank and the gpu does the SPH too (ngpusph=3, 7 or -1, where it can), 299000 otherwise.  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  On other hardware another value may be better
    * - ``treeacc``
-     - ``0.45d0``
+     - ``0.3d0``
      - every run
      - opening angle theta of the tree (ngravtree=1 or 2): a node is used as a whole if theta^2 r^2 > (size\_A + size\_B)^2 and the nodes are farther apart than their softening lengths.  Smaller is more accurate and slower; 0 gives the direct sum
    * - ``nleafgrav``

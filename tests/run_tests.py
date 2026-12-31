@@ -56,7 +56,7 @@ def build(target='gpu', base=None, hdf5=False):
     return exe[0]
 
 def sph_input(cpu=False, **kw):
-    # STARSMASHER_TEST_EXTRA="ngravtree=1,treeacc=0.45" adds namelist entries to every run (the
+    # STARSMASHER_TEST_EXTRA="ngravtree=1,treeacc=0.3" adds namelist entries to every run (the
     # settings of a test win), to run the suite with another gravity solver; the reference values
     # of the tests are not changed
     for item in filter(None, os.environ.get('STARSMASHER_TEST_EXTRA', '').split(',')):
