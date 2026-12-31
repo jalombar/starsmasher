@@ -809,7 +809,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       nkernel=2 ! smoothing kernel: 0=cubic spline, 1=Wendland 3,3, 2=Wendland C4
       ngravhilo=1 ! GPU gravity only: 1 sends each position to the card as a float plus the float's remainder, so separations keep single precision however far the pair is from the reference point (the gas centre of mass), and with block timesteps the rounding of a pair's force cancels between its two particles.  0 sends the float alone, at the same cost for the whole system and about 15% less for the active particles of block steps, but a star far from that point loses digits in its close separations, and with nblock=1 momentum and angular momentum drift
       ngravtree=0 ! gravity solver.  0: direct sum, on the gpus if there are any.  1: tree on the cpus, O(N log N), using the threads of every rank and no gpu.  2: the same tree walked on the gpus (CUDA build, nleafgrav<=32).  -1: chosen once from the number of particles N and the gpus: see ngravtreeauto.  The tree needs nselfgravity=1 (set when it is used) and does not conserve momentum and angular momentum to machine precision
-      ngravtreeauto=299000 ! ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  Measured on one kind of node (63 cores, Blackwell gpus): other hardware may need another value
+      ngravtreeauto=-1 ! ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  -1: 5000 if there is one rank and the gpu does the SPH too (ngpusph=3, 7 or -1, where it can), 299000 otherwise.  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  On other hardware another value may be better
       treeacc=0.45d0 ! opening angle theta of the tree (ngravtree=1 or 2): a node is used as a whole if theta^2 r^2 > (size_A + size_B)^2 and the nodes are farther apart than their softening lengths.  Smaller is more accurate and slower; 0 gives the direct sum
       nleafgrav=24 ! most particles in a leaf of the gravity tree (ngravtree=1 or 2; at most 32 for 2, a leaf being one warp of the gpu); the particles of a leaf share one Taylor series of the far field
       ngravoverlap=-1 ! 1 lets the gpus work while the cpus do something else, 0 does not; -1: 1, except for the direct sum on more than one gpu (ngravprocs>1 or ngpuperrank not 1), where it costs a little.  ngravtree=0: the far tiles start on the gpus before the smoothing lengths are solved; the result differs from 0 in the last bits of the force.  ngravtree=2: the visit of the tree is queued when the tree is made and collected after the pair loop; the same bits as 0.  Not used with nblock=1 for ngravtree=0, or with ngravtree=1
@@ -924,7 +924,7 @@ c     the tree gravity (gravtree.f90) is collected as the gpu's is: nusegpus=1 a
 c     self-gravity, every rank (up to ngravprocsmax of them) does the gravity of its
 c     own range of particles
       if(ngravtree.lt.-1 .or. ngravtree.gt.2) stop 'init: ngravtree must be -1, 0, 1 or 2'
-      if(ngravtreeauto.lt.0) stop 'init: ngravtreeauto must not be negative'
+      if(ngravtreeauto.lt.-1) stop 'init: ngravtreeauto must be -1 or more'
       if(ngpuperrank.lt.0) stop 'init: ngpuperrank must not be negative'
       if(ngravhilo.ne.0 .and. ngravhilo.ne.1) stop 'init: ngravhilo must be 0 or 1'
       if(ngravoverlap.lt.-1 .or. ngravoverlap.gt.1) stop 'init: ngravoverlap must be -1, 0 or 1'
@@ -1066,12 +1066,20 @@ c     (nleafgrav>32 does not fit the tree on the gpu: the direct sum then).  The
 c     settings that get_input makes for the value chosen are made here.
       include 'starsmasher.h'
       include 'mpif.h'
-      integer choice,ierr
+      integer choice,ierr,ok
       character*120 why
       character*40 desc
       character*24 snum,sthr
       character*300 msg
       write(snum,'(i0)') ntot
+c     ngravtreeauto=-1: when the gpu does the SPH (the conditions of sph_auto for 7) the cpus are free to make the tree, which then wins early
+c     (from 5000 to 200000 particles in every case measured, with 1, 4 and 8 threads on an A30 and an L40S)
+      if(ngravtreeauto.eq.-1) then
+         ngravtreeauto=299000
+         call gpu_sph_available(ok)
+         if(ok.eq.1 .and. nprocs.eq.1 .and. (ngpusph.eq.-1 .or. ngpusph.ge.3) .and. .not.periodic .and.
+     $        dynhco.eq.0 .and. .not.hcolim .and. nav.ne.4 .and. nintvar.ne.3) ngravtreeauto=5000
+      endif
       write(sthr,'(i0)') ngravtreeauto
       choice=0
       if(ngr.eq.0) then

@@ -147,7 +147,7 @@ Letting the code choose
 ``ngravtree = -1`` chooses the solver once, when the number of particles N is known,
 and writes the choice in the log of rank 0, for example::
 
-   gravity: ngravtree=-1 (auto): N=499770 >= ngravtreeauto=299000 and a GPU -> ngravtree=2 (tree walked on the GPU)
+   gravity: ngravtree=-1 (auto): N=499770 >= ngravtreeauto=5000 and a GPU -> ngravtree=2 (tree walked on the GPU)
 
 The rule is:
 
@@ -155,6 +155,8 @@ The rule is:
 * a GPU and N below ``ngravtreeauto``: the direct sum (0);
 * a GPU and N at least ``ngravtreeauto``: the tree walked on the GPU (2), if
   ``nleafgrav`` is at most 32, and the direct sum otherwise;
+* ``ngravtreeauto = -1``, the default, is 5000 when there is one process and the GPU does the SPH too
+  (``ngpusph`` 3, 7 or -1, in a run whose forces the GPU can do), and 299000 otherwise;
 * no gravity (``ngr = 0``), no self-gravity or an invalid tree setting: the direct
   sum, with the reason in the log, rather than a stop;
 * a GPU that cannot walk the tree (the Metal build): the direct sum.

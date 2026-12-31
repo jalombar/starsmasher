@@ -447,9 +447,9 @@ Parallelism and GPUs
      - every run
      - gravity solver.  0: direct sum, on the gpus if there are any.  1: tree on the cpus, O(N log N), using the threads of every rank and no gpu.  2: the same tree walked on the gpus (CUDA build, nleafgrav<=32).  -1: chosen once from the number of particles N and the gpus: see ngravtreeauto.  The tree needs nselfgravity=1 (set when it is used) and does not conserve momentum and angular momentum to machine precision
    * - ``ngravtreeauto``
-     - ``299000``
+     - ``-1``
      - every run
-     - ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  Measured on one kind of node (63 cores, Blackwell gpus): other hardware may need another value
+     - ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  -1: 5000 if there is one rank and the gpu does the SPH too (ngpusph=3, 7 or -1, where it can), 299000 otherwise.  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  On other hardware another value may be better
    * - ``treeacc``
      - ``0.45d0``
      - every run
