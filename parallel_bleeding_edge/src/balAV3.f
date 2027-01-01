@@ -1,5 +1,6 @@
       subroutine uvdots
       use riemann_data
+      use gravbal_mod, only: gb_apply
       use gpusph_mod
 c     evaluate right-hand sides of equations of motion:
 c=======================================================================
@@ -336,6 +337,7 @@ c     90% are active, when the symmetric pair loop over all pairs is cheaper
                call get_gravity_using_cpus
             endif
          endif   
+         if(ngravbal.eq.1) call gb_apply(n,am,x,y,z,gx,gy,gz)
          if(myrank.eq.ngravprocs-1) call wall_time(time1)
 c     (with block steps the potential is needed only when every particle is active, for the energies)
          if(ngravprocs.gt.1 .and. (nblock.ne.1 .or. count(actblk(1:ntot)).eq.ntot)) then

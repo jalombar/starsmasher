@@ -1301,6 +1301,85 @@ def t_gravity_auto(ctx):
         out.append('limit %s %d' % (name, want))
     return 'chosen as expected and the same bits as by hand: ' + '; '.join(out)
 
+def t_gravity_balance(ctx):
+    """ngravbal=1 takes away the net force and the net torque that the gravity of a tree leaves: the center of mass and the angular momentum stay where they are.
+
+    An unrelaxed polytrope that turns and moves is followed with the tree at a wide angle, on the GPU (if there is one) and on the CPUs.  The momentum and the angular momentum of the last dump must have
+    changed by less than a twentieth of what they change without the option, and the energy must be conserved as well as without it.  The bytes must not depend on the number of threads, and a run that
+    starts from the checkpoint must give the last dump of the one that went on.  ngravbal=0 is the default; the direct sum, block steps and two ranks turn the option off and log0.sph says so, and 2 is refused.
+    """
+    exe = ctx.exe or ctx.cpu_exe
+    if not exe:
+        raise Fail('no executable')
+    gpu = not exe.endswith('_cpu_sph')
+    trees = (2, 1) if gpu else (1,)
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=trees[0], treeacc=0.8, nleafgrav=16, ngpusph=7 if gpu else 0)
+    out = []
+    def go(tag, start=None, np=1, threads=None, **kw):
+        d = ctx.dir('gb_%s' % tag)
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
+        p, e = run(exe, d, np=np, threads=threads, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], d
+    def log(r):
+        return open(os.path.join(r[2], 'log0.sph'), errors='replace').read()
+    def moved(r):
+        """how much the momentum and the angular momentum have changed from the first dump to the last"""
+        v = []
+        for f in (r[1][0][0], r[1][-1][0]):
+            q = read_dump(os.path.join(r[2], f), full=True)[1]
+            v.append([math.fsum(a[3] * a[6 + c] for a in q) for c in range(3)] +
+                     [math.fsum(a[3] * (a[(c + 1) % 3] * a[6 + (c + 2) % 3] - a[(c + 2) % 3] * a[6 + (c + 1) % 3]) for a in q) for c in range(3)])
+        w = [b - a for a, b in zip(*v)]
+        return math.sqrt(sum(x * x for x in w[:3])), math.sqrt(sum(x * x for x in w[3:]))
+    a, b = go('default'), go('0', ngravbal=0)
+    if a[:2] != b[:2]:
+        raise Fail('ngravbal=0 changes the energies or a dump of the default')
+    # the star of the first dump, turning about the z axis and moving
+    snap = bytearray(a[1][0][1])
+    pos = struct.unpack_from('<i', snap, 0)[0] + 8
+    for i in range(struct.unpack_from('<i', snap, 4)[0]):
+        q = struct.unpack_from('<9d', snap, pos + 4)
+        struct.pack_into('<3d', snap, pos + 4 + 48, q[6] - 0.5 * q[1] + 0.02, q[7] + 0.5 * q[0] - 0.01, q[8] + 0.01)
+        pos += struct.calcsize(PART_FMT) + 8
+    for nt in trees:
+        turn = dict(start=bytes(snap), tf=3, ngravtree=nt)
+        a, b, c = go('%d_off' % nt, **turn), go('%d_on' % nt, ngravbal=1, threads=1, **turn), go('%d_on3' % nt, ngravbal=1, threads=3, **turn)
+        (p0, j0), (p1, j1) = moved(a), moved(b)
+        if p1 > 0.05 * p0 or j1 > 0.05 * j0:
+            raise Fail('ngravtree=%d: the momentum changes by %.2e and the angular momentum by %.2e, without the option by %.2e and %.2e' % (nt, p1, j1, p0, j0))
+        d0, d1 = [max(abs(x[4] - r[0][0][4]) for x in r[0]) / abs(r[0][0][4]) for r in (a, b)]
+        if d1 > 2 * d0 + 1e-4:
+            raise Fail('ngravtree=%d: the energy moves by %.2e of the total, without the option by %.2e' % (nt, d1, d0))
+        if 'net torque of the tree are removed' not in log(b):
+            raise Fail('log0.sph does not say that the option is on')
+        if b[:2] != c[:2]:
+            raise Fail('ngravtree=%d: the energies or a dump are not the same with 1 and 3 threads' % nt)
+        out.append('ngravtree=%d: the momentum changes by %.1e (%.1e without) and the angular momentum by %.1e (%.1e), the energy moves by %.1e (%.1e), the same bytes with 1 and 3 threads' % (nt, p1, p0, j1, j0, d1, d0))
+    long = dict(n=1000, tf=14, dtout='1.d30', ngravbal=1)
+    a = go('long', **long)
+    ck = os.path.join(a[2], 'restartrad.sph')
+    if not os.path.exists(ck):
+        raise Fail('the run of %d rows wrote no checkpoint' % len(a[0]))
+    b = go('restart', start=open(ck, 'rb').read(), **long)
+    x, y = a[1][-1][1], b[1][-1][1]
+    # (bytes 88..95 of the header are tjumpahead, which nothing reads back: see t_gpu_rebuild)
+    if len(x) != len(y) or x[:88] != y[:88] or x[96:] != y[96:]:
+        raise Fail('the last dump of the run started from the checkpoint is not that of the run that went on')
+    out.append('a run started from the checkpoint gives the last dump of the one that went on')
+    for name, kw in (('direct', dict(ngravtree=0)), ('block', dict(nblock=1)), ('ranks', dict(np=2))):
+        a, b = go(name + '0', tf=0.2, dtout=0.1, **kw), go(name + '1', tf=0.2, dtout=0.1, ngravbal=1, **kw)
+        if a[:2] != b[:2] or 'ngravbal=1 is not used with' not in log(b):
+            raise Fail('%s: the bytes are not those of ngravbal=0, or log0.sph does not say that the option is off' % name)
+    out.append('off, with a line in log0.sph, with the direct sum, block steps and two ranks')
+    p, e = run(exe, ctx.dir('gb_bad'), np=1, **dict(base, ngravbal=2))
+    if (os.path.exists(e) and os.path.getsize(e) > 0) or 'ngravbal must be 0 or 1' not in p.stdout + p.stderr:
+        raise Fail('ngravbal=2 was not refused with its message\n%s' % (p.stdout + p.stderr)[-500:])
+    return '; '.join(out)
+
 def t_gpu_sph(ctx):
     """ngpusph=1 (the SPH on the GPU) gives exactly the bits of ngpusph=0, and ngpusphcheck=1 finds no difference.
 
@@ -2232,6 +2311,7 @@ TESTS = {
     'gpu_hilo':         t_gpu_hilo,
     'gpu_tree':         t_gpu_tree,
     'gravity_auto':     t_gravity_auto,
+    'gravity_balance':  t_gravity_balance,
     'gpu_sph':          t_gpu_sph,
     'gpu_forces':       t_gpu_forces,
     'gpu_ranks':        t_gpu_ranks,

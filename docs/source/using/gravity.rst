@@ -33,7 +33,9 @@ The result does not depend on the number of threads (the same bits for any
 ``OMP_NUM_THREADS``), as in the rest of the code.  The tree, unlike the direct
 sum, is not antisymmetric in the forces it gives: the total momentum and angular
 momentum of the particles drift slowly, while the total energy is conserved as
-well as with the direct sum.  Use the direct sum where they must stay exact.
+well as with the direct sum.  ``ngravbal = 1`` removes most of this drift (see
+`Momentum and angular momentum with the tree`_).  Use the direct sum where they
+must stay exact.
 
 Things to know when running it:
 
@@ -180,8 +182,9 @@ and writes the choice in the log of rank 0, for example::
    With ``ngravtree = -1`` the code can take the tree, which does not conserve the angular momentum as the direct sum does.
    How well it does depends on the opening angle ``treeacc``: a smaller angle conserves it better and takes more time,
    above all when the CPUs walk the tree.  A small change of the total energy does not show that the angular momentum is
-   conserved, so check both.  Where the angular momentum matters, keep ``ngravtree = 0``, the default: ``ngpusph = -1`` still
-   chooses the part of the SPH done on the GPU then.
+   conserved, so check both.  With one rank, ``ngravbal = 1`` removes most of the drift (see below).  Where the angular
+   momentum must be conserved exactly, keep ``ngravtree = 0``, the default: ``ngpusph = -1`` still chooses the part of the
+   SPH done on the GPU then.
 
 The rule is:
 
@@ -205,3 +208,24 @@ your machine.
 With ``ngravoverlap = -1``, the default, the overlap of the CPU and GPU work is set to suit
 the solver that is chosen.  Because each MPI process builds its own copy of the tree, we
 recommend using one process with the tree.  The default remains ``ngravtree = 0``.
+
+Momentum and angular momentum with the tree
+-------------------------------------------
+
+In a direct sum the forces between two particles are equal and opposite, so the total momentum
+and angular momentum are conserved.  This is not true with a tree, which leaves a small net
+force and a small net torque on the system.  The center of mass then moves, and the angular
+momentum drifts during a long run.
+
+With ``ngravbal = 1`` the code removes the net force and the net torque at every step.  The
+correction of each particle is in proportion to the square of its own gravity, because the error
+of the tree is larger where the gravity is strong.  It is always a very small part of the gravity
+of the particle, and it hardly touches the gas that is far from the stars.  The drift of the
+angular momentum becomes much smaller, and the energy is conserved as well as before.
+
+* It is used with ``ngravtree`` of 1 or 2, one rank and shared time steps.
+* It is not used in the relaxation of a star whose core particle is held in place.
+* The CPUs make the correction, so they also advance the particles, even when the SPH is done
+  on the GPU (see :doc:`gpu_sph`).
+
+In the cases where it is not used the code turns it off, and ``log0.sph`` says so.

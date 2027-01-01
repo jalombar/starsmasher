@@ -219,7 +219,7 @@ NTAB ?= $(DEFAULT_NTAB)
 # ---------------------------------------------------------------- objects ----
 FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o eos_table_data.o riemann_data.o kdtree2.o advance.o balAV3.o  \
         blockstep.o                                              \
-        getderivs.o getTemperature.o                             \
+        getderivs.o getTemperature.o gravbal.o                   \
         initialize_hyperbolic.o init.o kernels.o                 \
         main.o output.o pressure.o                               \
         ran1.o spline.o splint.o initialize_polyes.o             \
@@ -281,7 +281,7 @@ $(LIMITS_FILE): Makefile FORCE
 initialize_parent.o initialize_polyes.o useeostable.o: eos_table_data.o
 advance.o balAV3.o pressure.o riemann.o: riemann_data.o
 advance.o balAV3.o blockstep.o kdtree2.o main.o output.o pressure.o relax.o resplintmu.o tstep.o grav.o pairbuf.o: omp_utils.o
-balAV3.o: pairbuf.o riemann_data.o gpusph.o
+balAV3.o: pairbuf.o riemann_data.o gpusph.o gravbal.o
 kdtree2.o: treebuild.o
 advance.o blockstep.o: kdtree2.o
 gravtree.o: treebuild.o gravpair.o
