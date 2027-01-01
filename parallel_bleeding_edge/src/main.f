@@ -12,7 +12,7 @@ c *****************************************
 
       real*8 xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
       common/centersofmass/xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
-      integer i,ierr
+      integer i,ierr,ntotbeforeeat
       common /jumpcomm/ tjumpahead,rjump,rjumpfactor,rjumppercent,
      $     reentryfactor
       logical autotf,autojump
@@ -95,7 +95,21 @@ c            beta=2.d0
          
          call mainit
 
-         if(reat.ge.0.d0) call eatem
+c     With block steps, eat only at a full synchronization, where v and u are
+c     exposed in the shared-step convention that eatem expects (the same state
+c     a dump restarts from).  eatem compacts the particle arrays, which would
+c     misalign advance_block's own per-particle arrays (bins, step starts, vh,
+c     uh), so when anything was eaten the block scheme starts again, as after
+c     a jump ahead.
+         if(reat.ge.0.d0 .and. (nblock.ne.1 .or. blksync)) then
+            ntotbeforeeat=ntot
+            call eatem
+            if(nblock.eq.1 .and. ntot.ne.ntotbeforeeat) then
+               blkrestart=.true.
+               if(myrank.eq.0) write(69,*)'eatem: ',ntotbeforeeat-ntot,
+     $              ' particles eaten at t=',t,'; block steps restart'
+            endif
+         endif
 
 c     With block steps, jump only at a full synchronization, when every
 c     particle's position, velocity and u are at the same time (out*.sph dumps,

@@ -32,6 +32,17 @@
       real*8 epoteat,ekineat,einteat
       common /eatenenergy/ epoteat,ekineat,einteat
 
+c     With block steps, rho_and_h, uvdots and gravforce work only on the
+c     particles flagged by the last substep, through its work lists.  Eating
+c     needs every particle, and the lists do not survive the renumbering (as
+c     in jumpahead).
+      if(nblock.eq.1) then
+         do i=1,nmax
+            actblk(i)=.true.
+            refblk(i)=.false.
+         enddo
+         blkdist=.false.
+      endif
       no=ntot
       ntot=0
       thrownawaymass=0.d0
