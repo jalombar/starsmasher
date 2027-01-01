@@ -65,6 +65,9 @@
       integer ngravtree,nleafgrav,ngravoverlap
       real*8 treeacc
       common/gravtreepars/treeacc,ngravtree,nleafgrav,ngravoverlap
+!     ngravbal=1: the net force and the net torque of the gravity, which are errors of the tree, are taken away from it (gravbal.f90); 0: they stay
+      integer ngravbal
+      common/gravbalpar/ngravbal
 !     ngravrebuild: the structure of the tree (ngravtree=1 or 2) is made every ngravrebuild steps, the steps in between use it with the positions of
 !     now (gravtree.f90, make_tree_struct); 1 every step (the default: the option is off unless written, it is faster only with few cpu threads for each gpu);
 !     -1 is replaced in gravquant (main.f)

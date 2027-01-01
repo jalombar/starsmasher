@@ -107,6 +107,12 @@ something changed.  These tell you whether the answer is right.
        walk the tree, the tree on the CPUs in the CPU build), writes the choice in
        ``log0.sph``, and gives exactly the energies of the value it chose, set by
        hand.
+   * - ``gravity_balance``
+     - ``ngravbal = 1`` removes the net force and torque of the gravity tree: for a star
+       that turns and moves, the momentum and the angular momentum change by less than a
+       twentieth of what they change without it, and the energy is conserved as well.  The
+       bytes are the same with 1 and 3 threads, and for a run started from the checkpoint.
+       With the direct sum, block steps and two ranks it is off, and ``log0.sph`` says so.
    * - ``gpu_sph``
      - ``ngpusph = 1`` (the smoothing lengths, densities and neighbour lists on the GPU) gives exactly the bits of
        ``ngpusph = 0``: the energies of every row and the bytes of every dump, on

@@ -751,6 +751,7 @@ c      end
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
      $     ngravtree,ngravtreeauto,treeacc,nleafgrav,ngravoverlap,ngravrebuild,
      $     internal_energy_fraction,
+     $     ngravbal,
      $     startfile3,binaryfile,triplefile,bpbhfile,
      $     imagefile,advectedfile,
      $     stellarevolutioncodetype,
@@ -855,6 +856,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       ngravtree=0 ! gravity solver.  0: direct sum, on the gpus if there are any.  1: tree on the cpus, O(N log N), using the threads of every rank and no gpu.  2: the same tree walked on the gpus (CUDA build, nleafgrav<=32).  -1: chosen once from the number of particles N and the gpus: see ngravtreeauto.  The tree needs nselfgravity=1 (set when it is used) and does not conserve momentum and angular momentum to machine precision
       ngravtreeauto=-1 ! ngravtree=-1 only: with a gpu, the direct sum (0) is used below this number of particles and the tree walked on the gpu (2) from it up; with no gpu, the tree on the cpus (1).  -1: 5000 if there is one rank and the gpu does the SPH too (ngpusph=3, 7 or -1, where it can), 299000 otherwise.  0 is used for ngr=0, no self-gravity or an invalid tree setting.  The choice is written in log0.sph.  On other hardware another value may be better
       treeacc=0.3d0 ! opening angle theta of the tree (ngravtree=1 or 2): a node is used as a whole if theta^2 r^2 > (size_A + size_B)^2 and the nodes are farther apart than their softening lengths.  Smaller is more accurate and slower; 0 gives the direct sum
+      ngravbal=0 ! 1: the net force and the net torque that the gravity of a tree gives to the whole system are removed at every step.  The momentum and the angular momentum are then conserved much better.  The correction of a particle is a very small part of its gravity, and hardly touches the gas far from the stars.  For ngravtree=1 or 2, one rank and shared steps; the cpus then advance the particles also where the gpu does the SPH.  0, the default: off (gravbal.f90)
       nleafgrav=24 ! most particles in a leaf of the gravity tree (ngravtree=1 or 2; at most 32 for 2, a leaf being one warp of the gpu); the particles of a leaf share one Taylor series of the far field
       ngravoverlap=-1 ! 1 lets the gpus work while the cpus do something else, 0 does not; -1: 1, except for the direct sum on more than one gpu (ngravprocs>1 or ngpuperrank not 1), where it costs a little.  ngravtree=0: the far tiles start on the gpus before the smoothing lengths are solved; the result differs from 0 in the last bits of the force.  ngravtree=2: the visit of the tree is queued when the tree is made and collected after the pair loop; the same bits as 0.  Not used with nblock=1 for ngravtree=0, or with ngravtree=1
       ngravrebuild=1 ! ngravtree=1 or 2: how often the structure of the gravity tree (which particles share a node, and which node is the parent of which) is made, in steps.  1: every step, the default: the option is off unless it is written in sph.input, because it is faster only with few cpu threads for each gpu (see below) and changes the last digits.  k from 2 to 16: every k steps; in between the old structure is used with the positions, masses and smoothing lengths of the step (the sizes and moments of the nodes are made again each step, so the nodes only get less compact: more of them are opened, the accuracy of treeacc is kept).  The steps of a cycle use the structure made in its first one, at most k-1 steps old.  The structure is also made at the first step after the checkpoint restartrad.sph is written (every 1000 steps), so a run that goes on and one that starts from that file give the same bits; the result does not depend on how often out*.sph are written.  The result differs from k=1 in the last digits of the forces, and does not depend on the number of threads, the gpus or ngravoverlap.  It makes the step of the gpu shorter only where the cpus are what the gpu waits for, that is with few threads for each gpu: the whole collision of two Suns was 19% shorter with 8 threads on an H100 and on an L40S, and the same within 1% with 63 threads on an H100.  -1: automatic, 16 for the tree on the gpus (ngravtree=2) with at most 32 threads for each gpu and 1 otherwise, written in log0.sph; the result then depends on the number of threads only through that limit.  Not used with block steps (nblock=1) or the direct sum (ngravtree=0), which give 1
@@ -972,6 +974,7 @@ c     own range of particles
       if(ngravtreeauto.lt.-1) stop 'init: ngravtreeauto must be -1 or more'
       if(ngpuperrank.lt.0) stop 'init: ngpuperrank must not be negative'
       if(ngravhilo.ne.0 .and. ngravhilo.ne.1) stop 'init: ngravhilo must be 0 or 1'
+      if(ngravbal.ne.0 .and. ngravbal.ne.1) stop 'init: ngravbal must be 0 or 1'
       if(ngravoverlap.lt.-1 .or. ngravoverlap.gt.1) stop 'init: ngravoverlap must be -1, 0 or 1'
       if(ngravrebuild.eq.0 .or. ngravrebuild.lt.-1 .or. ngravrebuild.gt.16) stop 'init: ngravrebuild must be -1 or from 1 to 16'
 c     ngravtree=-1 (automatic): which of 0, 1 and 2 is used is decided in gravtree_auto, called by the first gravquant, when the number of
@@ -1164,9 +1167,9 @@ c     (from 5000 to 200000 particles in every case measured, with 1, 4 and 8 thr
          write(msg,'(a,i0,a)') 'gravity: ngravtree=-1 (auto): '//trim(why)//' -> ngravtree=',choice,' ('//trim(desc)//')'
          write(69,'(a)') trim(msg)
          write(6,'(a)') trim(msg)
-         if(choice.gt.0) then
+         if(choice.gt.0 .and. ngravbal.eq.0) then
             write(msg,'(a,f5.2,a)') 'gravity: note: the tree (treeacc=',treeacc,
-     $           ') does not conserve the angular momentum as the direct sum does; a smaller treeacc is better'
+     $           ') does not conserve the angular momentum as the direct sum does; a smaller treeacc is better, or ngravbal=1'
             write(69,'(a)') trim(msg)
             write(6,'(a)') trim(msg)
          endif

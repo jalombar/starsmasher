@@ -239,6 +239,20 @@ c     ngpusph=-1: chosen here too, from the gravity just chosen, the threads and
          stop
       endif
 
+c     ngravbal=1: no net force and no net torque from the gravity of the tree (gravbal.f90).  The sums are over all the particles, in one rank.  The direct sum has nothing
+c     to take away, and the core of a star that is relaxed (nrelax=1) is held where it is, so that the force on the gas is not zero (ntot is n+1 then)
+      if(ngravbal.eq.1 .and. (nblock.eq.1 .or. nprocs.gt.1 .or. ngr.eq.0 .or. ngravtree.eq.0 .or. ntot.ne.n)) then
+         ngravbal=0
+         if(myrank.eq.0) then
+            write(69,'(2a)') 'gravity: ngravbal=1 is not used with several ranks, block steps, ',
+     $           'the direct sum, no gravity or a core that is held: ngravbal=0'
+            write(6,'(2a)') 'gravity: ngravbal=1 is not used with several ranks, block steps, ',
+     $           'the direct sum, no gravity or a core that is held: ngravbal=0'
+         endif
+      endif
+      if(ngravbal.eq.1 .and. myrank.eq.0) write(69,'(a)')
+     $     'gravity: ngravbal=1: the net force and the net torque of the tree are removed at every step'
+
 c     ngravrebuild=-1 (automatic): 16 for the tree on the gpus (ngravtree=2) with at most rebuildthr threads of the gravity process for each gpu, 1 otherwise.  With 8 and 16 threads on
 c     an H100 and 8 on an L40S the step was shorter by 14% to 25% in every window of the collision (the intervals of the repetitions apart), with 32 at the pericentre by 7.5%; with 63
 c     threads the change was between -9% and +1% and the intervals touched in one of the two jobs (see the user guide).  The choice is a function of the threads, the gpus and the
