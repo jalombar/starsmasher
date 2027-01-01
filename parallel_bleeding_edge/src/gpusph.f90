@@ -578,6 +578,8 @@
       call gpusph_usable(w1,1)
       call gpusph_usable(w2,2)
       if(w1.ne.0 .or. w2.ne.0) return
+!     (the CPUs correct the gravity: gravbal.f90)
+      if(ngravbal.eq.1) return
       gi_allowed=.true.
       end function gi_allowed
 
