@@ -1198,9 +1198,8 @@ c     used to go on: the search of the neighbors at the next step crashed
 c     or never ended, and the checkpoint and the snapshots written in
 c     between held the bad values.
       include 'starsmasher.h'
-      include 'mpif.h'
       character(len=*) what
-      integer i,k,iu,nbad,nshown,ierr,nnotfinite
+      integer i,k,iu,nbad,nshown,nnotfinite
       nbad=nnotfinite()
       do k=1,2
          iu=0
@@ -1221,6 +1220,20 @@ c     between held the bad values.
      $        'copied over it, with shorter steps (cn1...cn7 in sph.input)'
          call flush(iu)
       enddo
+      call stopall
+      end
+********************************************************************
+      subroutine stopall
+c     stops all the ranks with the error code 3.  Rank 0 writes the
+c     message: the others, which have less to write, wait up to 5 s for
+c     it to stop them.
+      include 'starsmasher.h'
+      include 'mpif.h'
+      integer ierr
+      real*8 t0
+      t0=mpi_wtime()
+      do while(myrank.ne.0 .and. mpi_wtime()-t0.lt.5.d0)
+      enddo
       call mpi_abort(mpi_comm_world,3,ierr)
       end
 ********************************************************************
@@ -1230,8 +1243,7 @@ c     The run used to go on without moving, for ever.  A particle whose
 c     internal energy has become negative does it when its neighbors move
 c     away from it: it has no pressure and no signal speed.
       include 'starsmasher.h'
-      include 'mpif.h'
-      integer i,k,iu,nneg,nshown,ierr
+      integer i,k,iu,nneg,nshown
       nneg=0
       do i=1,ntot
          if(u(i).lt.0.d0) nneg=nneg+1
@@ -1254,5 +1266,5 @@ c     away from it: it has no pressure and no signal speed.
      $        '(cn1 and cn3 in sph.input)'
          call flush(iu)
       enddo
-      call mpi_abort(mpi_comm_world,3,ierr)
+      call stopall
       end
