@@ -411,6 +411,72 @@ def t_block_cpu_gpu(ctx):
     return ('t=%g: cpu and gpu agree on W, U and Etot to %.0e '
             '(as few as %.0f%% of particles active per substep)' % (rows[-1][0], tol, 100 * frac))
 
+def t_block_eat(ctx):
+    """Block timesteps and a black hole that swallows gas (reat>0) agree with shared steps.
+
+    A relaxed star passes a point mass close enough that part of it comes inside
+    reat.  Swallowing renumbers the particles, and block steps keep a bin, a step
+    and a half-step velocity for each of them.  The number of particles swallowed,
+    the position and velocity of the black hole and the total energy, counting
+    what was swallowed, must come out as with shared steps.
+    """
+    import glob
+    d = ctx.dir('block_eat_star')
+    s = dict(POLY, n=2000, tf=2, dtout=1)
+    p, _ = run(ctx.exe, d, np=ctx.np, **s)
+    snaps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+    if not snaps:
+        raise Fail('the relaxation produced no snapshot to use as a start file\n'
+                   + p.stdout[-800:])
+    n0 = len(read_dump(snaps[-1])[1])
+    res = {}
+    for tag, nblock in (('shared', 0), ('block', 1)):
+        d = ctx.dir('block_eat_' + tag)
+        shutil.copy(snaps[-1], os.path.join(d, 'star.sph'))
+        try:
+            # a few seconds; particles with each other's steps and velocities can
+            # bring the timestep so low that the run never ends
+            p, e = run(ctx.exe, d, np=ctx.np, timeout=300, init="'hyp'",
+                       startfile1="'star.sph'", mbh='1d0', e0='1d0', rp='0.2d0',
+                       sep0='0.6d0', reat='0.1d0', nrelax=0, nblock=nblock, tf=0.5,
+                       dtout=0.1, ngravprocs=1)
+        except subprocess.TimeoutExpired:
+            raise Fail('the %s run did not reach tf=0.5 in 300 s' % tag)
+        dumps = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        if not dumps:
+            raise Fail('the %s run wrote no dump\n' % tag + p.stdout[-800:])
+        time_, parts = read_dump(os.path.join(d, dumps[-1]))
+        if time_ < 0.49:
+            raise Fail('the %s run stopped at t=%g\n' % (tag, time_) + p.stdout[-800:])
+        bh = parts[-1]
+        if bh[8] != 0.0:
+            raise Fail('the last particle of the %s run is not the black hole' % tag)
+        # potential + kinetic + internal energy, plus the three of the swallowed gas
+        etot = [float(f[4]) + sum(float(v) for v in f[7:10])
+                for f in (line.split() for line in open(e)) if len(f) == 10]
+        if len(etot) < 2:
+            raise Fail('the %s run wrote no energy rows with the eaten energies' % tag)
+        vel = bh[5:8]
+        # the two runs do not write at exactly the same time
+        pos = [bh[c] - vel[c] * (time_ - 0.5) for c in range(3)]
+        res[tag] = dict(n=len(parts),
+                        pos=pos, vel=vel,
+                        drift=max(abs(v - etot[0]) for v in etot) / abs(etot[0]))
+    a, b = res['shared'], res['block']
+    nsw = n0 + 1 - a['n']
+    nswb = n0 + 1 - b['n']
+    dx = math.sqrt(sum((a['pos'][c] - b['pos'][c]) ** 2 for c in range(3)))
+    dv = math.sqrt(sum((a['vel'][c] - b['vel'][c]) ** 2 for c in range(3)))
+    v = math.sqrt(sum(c * c for c in a['vel']))
+    what = ('swallowed %d (shared) and %d (block) of %d; black hole: |dx|=%.2e, |dv|/|v|=%.2e; '
+            'energy drift %.2e (shared), %.2e (block)'
+            % (nsw, nswb, n0, dx, dv / v, a['drift'], b['drift']))
+    if nsw < 20:
+        raise Fail('too few particles were swallowed for the test to say anything: ' + what)
+    if abs(nsw - nswb) > 0.02 * nsw or dx > 5e-4 or dv > 1e-2 * v or b['drift'] > 2e-3:
+        raise Fail('block and shared steps disagree: ' + what)
+    return what
+
 def read_log(d):
     path = os.path.join(d, 'log0.sph')
     return open(path).read() if os.path.exists(path) else ''
@@ -1903,6 +1969,7 @@ TESTS = {
     'relax_ranks':      t_relax_ranks,
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
+    'block_eat':        t_block_eat,
     'restart_relax':    t_restart_relax,
     'restart_binary':   t_restart_binary,
     'gpu_hilo':         t_gpu_hilo,
