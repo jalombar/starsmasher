@@ -47,6 +47,11 @@ something changed.  These tell you whether the answer is right.
    * - ``block_cpu_gpu``
      - With block timesteps, where gravity is computed on the active particles
        only, the CPU and GPU builds agree.
+   * - ``block_eat``
+     - With block timesteps and a black hole that swallows gas (``reat>0``), a star
+       passing close to it loses the same number of particles as with shared steps,
+       and the black hole's position and velocity and the total energy, with what
+       was swallowed, agree.
    * - ``restart_relax``
      - A relaxation with ``trelax=0`` and ``treloff=0`` restarted before
        ``treloff`` goes on with the same drag timescale and switches the drag
