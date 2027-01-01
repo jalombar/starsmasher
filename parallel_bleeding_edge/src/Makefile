@@ -247,6 +247,8 @@ FOBJS += hgroup.o hgcpu.o gpusph.o
 hgroup.o: FFLAGS += -ffp-contract=off $(HGFLAGS)
 # gravrate.f90 (ngravevery>1): the gpu makes the same prediction with separate multiplications and additions, and the two must have the same bits
 gravrate.o: FFLAGS += -ffp-contract=off
+# gravbal.f90 (ngravbal=1) for the same reason
+gravbal.o: FFLAGS += -ffp-contract=off
 # velpred.f90 (nvpred=2 or 3) for the same reasons: the weights of the prediction are made here and on the gpu
 velpred.o: FFLAGS += -ffp-contract=off
 hgcpu.o: FFLAGS += -cpp $(HGDEFS)

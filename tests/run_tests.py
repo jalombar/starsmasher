@@ -1685,8 +1685,10 @@ def t_gravity_balance(ctx):
     """ngravbal=1 takes away the net force and the net torque that the gravity of a tree leaves: the center of mass and the angular momentum stay where they are.
 
     An unrelaxed polytrope that turns and moves is followed with the tree at a wide angle, on the GPU (if there is one) and on the CPUs.  The momentum and the angular momentum of the last dump must have
-    changed by less than a twentieth of what they change without the option, and the energy must be conserved as well as without it.  The bytes must not depend on the number of threads, and a run that
-    starts from the checkpoint must give the last dump of the one that went on.  ngravbal=0 is the default; the direct sum, block steps and two ranks turn the option off and log0.sph says so, and 2 is refused.
+    changed by less than a twentieth of what they change without the option, and the energy must be conserved as well as without it.  The correction is made by the CPUs (gravbal.f90) or by the GPU
+    (k_gbal), with the same bits: the bytes must not depend on the number of threads nor on who advances the particles (SPHGPU_NOINT, _NODIRECT, _NOSTATE, _NOKEEP, _GRAVFIRST, _INTCHECK), with the tree
+    of the CPUs and with that of the GPU, in double and in single precision, with a predicted gravity (ngravevery), a structure that is kept (ngravrebuild), in a relaxation, with particles left to the
+    CPUs and with a point particle.  A run that starts from the checkpoint must give the last dump of the one that went on.  ngravbal=0 is the default; the direct sum, block steps and two ranks turn the option off and log0.sph says so, and 2 is refused.
     """
     exe = ctx.exe or ctx.cpu_exe
     if not exe:
@@ -1694,12 +1696,24 @@ def t_gravity_balance(ctx):
     gpu = not exe.endswith('_cpu_sph')
     trees = (2, 1) if gpu else (1,)
     base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=trees[0], treeacc=0.8, nleafgrav=16, ngpusph=7 if gpu else 0)
-    out = []
-    def go(tag, start=None, np=1, threads=None, **kw):
+    out, star = [], []
+    def go(tag, start=None, np=1, threads=None, env={}, init=None, **kw):
         d = ctx.dir('gb_%s' % tag)
         if start:
             open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
-        p, e = run(exe, d, np=np, threads=threads, **dict(base, **kw))
+        if init:
+            open(os.path.join(d, 'star.sph'), 'wb').write(star[0])
+            kw['init'] = init
+        saved = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            p, e = run(exe, d, np=np, threads=threads, **dict(base, **kw))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    del os.environ[k]
+                else:
+                    os.environ[k] = v
         f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
         if p.returncode != 0 or not f:
             raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
@@ -1718,6 +1732,7 @@ def t_gravity_balance(ctx):
     a, b = go('default'), go('0', ngravbal=0)
     if a[:2] != b[:2]:
         raise Fail('ngravbal=0 changes the energies or a dump of the default')
+    star.append(a[1][-1][1])
     # the star of the first dump, turning about the z axis and moving
     snap = bytearray(a[1][0][1])
     pos = struct.unpack_from('<i', snap, 0)[0] + 8
@@ -1739,7 +1754,31 @@ def t_gravity_balance(ctx):
         if b[:2] != c[:2]:
             raise Fail('ngravtree=%d: the energies or a dump are not the same with 1 and 3 threads' % nt)
         out.append('ngravtree=%d: the momentum changes by %.1e (%.1e without) and the angular momentum by %.1e (%.1e), the energy moves by %.1e (%.1e), the same bytes with 1 and 3 threads' % (nt, p1, p0, j1, j0, d1, d0))
-    long = dict(n=1000, tf=14, dtout='1.d30', ngravbal=1)
+    fast = dict(ngravdevtree=1, ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
+    if gpu:
+        hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
+        no = lambda k: {'SPHGPU_' + k: '1'}
+        ways = [('1 thread', {}, 1), ('3 threads', {}, 3)]
+        host = [(k, no(k), None) for k in ('NOINT', 'NODIRECT', 'NOSTATE')]
+        keep, first = ('NOKEEP', no('NOKEEP'), None), ('GRAVFIRST', no('GRAVFIRST'), None)
+        left = {'SPHGPU_FLAGMOD': '7'}
+        # (name, environment, settings, the runs that must have its bytes)
+        for name, env, kw, others in (('double precision', {}, {}, ways + host + [('INTCHECK', no('INTCHECK'), None), first]),
+                                      ('the tree of the GPU', {}, dict(ngravdevtree=1), ways + host),
+                                      ('fast', {}, fast, ways + host + [keep, first]),
+                                      ('predicted gravity', {}, dict(ngravevery=4), host),
+                                      ('fast, predicted gravity', {}, dict(fast, ngravevery=4, ngravrebuild=3), host + [keep]),
+                                      ('relaxation', {}, dict(nrelax=1, trelax=1.0), host[:1]),
+                                      ('particles left to the CPUs', left, fast, [('NOINT', dict(no('NOINT'), **left), None)]),
+                                      ('point particle', {}, hole, host[:1]), ('fast, point particle', {}, dict(fast, **hole), host[:1])):
+            tag = name.replace(' ', '_').replace(',', '')
+            a = go(tag, env=env, ngravbal=1, **kw)
+            for how, env2, th in others:
+                b = go('%s_%s' % (tag, how.replace(' ', '_')), env=env2, threads=th, ngravbal=1, **kw)
+                if a[:2] != b[:2]:
+                    raise Fail('%s, %s: the energies or a dump are not those of the run without' % (name, how))
+            out.append('%s: the same bytes with %s' % (name, ', '.join(o[0] for o in others)))
+    long = dict(fast if gpu else {}, n=1000, tf=14, dtout='1.d30', ngravbal=1)
     a = go('long', **long)
     ck = os.path.join(a[2], 'restartrad.sph')
     if not os.path.exists(ck):
@@ -1962,7 +2001,7 @@ def t_gpu_many(ctx):
                                % (name, room, b[3], 'the same' if a[1] == b[1] else 'others', b[2], a[2]))
         # (1.4 nnopt neighbours, and room for SPHCAP of them at the start)
         crowd = dict(ngpusph=7, ngpusphprec=2, ngravtree=2, nnopt=int(0.8 * sphcap(ctx)), nkernel=2, n=4000, tf='0.3d0', dtout='0.05d0')
-        for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1))):
+        for name, kw in (('crowd', {}), ('crowd fast', dict(ngravdevtree=1, ngravorder=4, treeacc='0.6d0', nvpred=3, cn3='0.3d0', hnewton='3d-4', ngravrebuild=-1, ngravbal=1))):
             tag, a = name.replace(' ', '_'), None
             for sub, threads, env, more in (('', 4, {}, 0), ('one thread', 1, {}, 0), ('small room', 4, {'SPHGPU_MANYROOM': '40'}, 0), ('no room in the 9th solve', 4, {'SPHGPU_NOROOM': '9'}, 1), ('copied', 4, {'SPHGPU_NOKEEP': '1'}, 0)):
                 b = go('%s_%s' % (tag, sub.replace(' ', '_')), None, env, threads, **dict(crowd, **kw))

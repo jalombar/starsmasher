@@ -461,7 +461,7 @@ Parallelism and GPUs
    * - ``ngravbal``
      - ``0``
      - every run
-     - 1: the net force and the net torque that the gravity of a tree gives to the whole system are removed at every step.  The momentum and the angular momentum are then conserved much better.  The correction of a particle is a very small part of its gravity, and hardly touches the gas far from the stars.  For ngravtree=1 or 2, one rank and shared steps; the cpus then advance the particles also where the gpu does the SPH.  0, the default: off (gravbal.f90)
+     - 1: the net force and the net torque that the gravity of a tree gives to the whole system are removed at every step.  The momentum and the angular momentum are then conserved much better.  The correction of a particle is a very small part of its gravity, and hardly touches the gas far from the stars.  For ngravtree=1 or 2, one rank and shared steps.  0, the default: off (gravbal.f90)
    * - ``ngravorder``
      - ``3``
      - every run
