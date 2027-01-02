@@ -214,6 +214,12 @@ something changed.  These tell you whether the answer is right.
        number of threads or on which of the CPUs and the GPU advances the particles; a
        run started from a checkpoint gives the last dump of the one that went on; block
        steps turn it off.
+   * - ``gravity_order``
+     - The accelerations and potentials of the gravity tree against the direct sum, for
+       a star with some particles far from it: the errors with ``ngravorder = 4`` are at
+       most half of those with 3 for ``treeacc = 0.45`` and a quarter for 0.25; the tree
+       on the GPU agrees with the one on the CPUs; ``ngravorder = 3`` gives the bytes of
+       the default.
    * - ``hnewton``
      - With ``hnewton = 3.d-4`` the smoothing lengths differ from those of the default
        by less than the tolerance of the default, with the same bytes for any number
