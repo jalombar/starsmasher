@@ -1,5 +1,18 @@
 !***********************************************************************
+!     What the block stepper keeps for each particle from one substep to the
+!     next, by particle number: eatem, which renumbers the particles when the
+!     black hole swallows some (reat>0), has to move it along with them (the
+!     blkeat routines at the end of this file)
+      module blockstate
+      implicit none
+      include 'starsmasher_limits.generated.h'
+      integer kbin(nmax)
+      integer(kind=8) tstart(nmax),slen(nmax),tick
+      real*8 vhx(nmax),vhy(nmax),vhz(nmax),uh(nmax),t0b,dtick
+      end module blockstate
+!***********************************************************************
       subroutine advance_block
+      use blockstate, only: kbin,tstart,slen,tick,vhx,vhy,vhz,uh,t0b,dtick
 !     Block (hierarchical, power-of-2) timesteps: McMillan (1986), Makino
 !     (1991), Springel (2005, Sec. 5).  Selected with nblock=1 in sph.input.
 !
@@ -20,13 +33,11 @@
       include 'starsmasher.h'
       real*8 reach,sep2
       include 'mpif.h'
-      integer kbin(nmax)
-      integer(kind=8) tstart(nmax),slen(nmax),tick,nticks,tnext,span,tend,snew
-      real*8 vhx(nmax),vhy(nmax),vhz(nmax),uh(nmax),t0b,dtick
+      integer(kind=8) nticks,tnext,span,tend,snew
       logical started
       double precision divv(nmax)
       common/commdivv/divv
-      save kbin,tstart,slen,tick,nticks,vhx,vhy,vhz,uh,t0b,dtick,started
+      save nticks,started
       data started/.false./
       real*8 axs(nmax),ays(nmax),azs(nmax),uds(nmax)
       real*8 dxp(nmax),dyp(nmax),dzp(nmax),pfac
@@ -768,5 +779,106 @@
       dz=z(i)-z(j)
       if(periodic) call pbcwrap(dx,dy,dz)
       sep2=dx*dx+dy*dy+dz*dz
+      return
+      end
+!***********************************************************************
+      subroutine blkeat_begin(inside)
+!     For eatem with block steps, called after a substep.  inside says whether
+!     a particle is nearer than reat to the black hole (the last one).  If one
+!     is, the particles are left where the forces see them, on the parabola of
+!     their step (see advance_block: all of them are then at the same time),
+!     and all of them are listed, so that rho_and_h and the gravity are done
+!     for all; blkeat_end undoes the shift.  If none is, nothing is changed.
+      use blockstate, only: tstart,slen,tick,dtick
+      include 'starsmasher.h'
+      logical inside
+      real*8 pfac,xc(nmax),yc(nmax),zc(nmax)
+      integer i
+      save xc,yc,zc
+      do i=1,ntot
+         xc(i)=x(i)
+         yc(i)=y(i)
+         zc(i)=z(i)
+         pfac=0.5d0*dble(tick-tstart(i))*dble(tick-tstart(i)-slen(i))*dtick**2
+         x(i)=x(i)+pfac*vxdot(i)
+         y(i)=y(i)+pfac*vydot(i)
+         z(i)=z(i)+pfac*vzdot(i)
+      enddo
+      inside=.false.
+      do i=1,ntot-1
+         if((x(i)-x(ntot))**2+(y(i)-y(ntot))**2+(z(i)-z(ntot))**2 .lt. reat**2) inside=.true.
+      enddo
+      if(inside) then
+         call blkeat_all
+      else
+         do i=1,ntot
+            x(i)=xc(i)
+            y(i)=yc(i)
+            z(i)=zc(i)
+         enddo
+      endif
+      return
+      end
+!***********************************************************************
+      subroutine blkeat_all
+!     every particle goes into this substep's lists, as at the start
+      include 'starsmasher.h'
+      integer i
+      do i=1,ntot
+         actblk(i)=.true.
+         refblk(i)=.false.
+      enddo
+      call build_worklists
+      return
+      end
+!***********************************************************************
+      subroutine blkeat_move(i,k)
+!     particle i becomes particle k<=i: take along its bin, its step, its
+!     half-step values, its natural step and its signal speed (tstep keeps
+!     using that of a particle that has not been solved since)
+      use blockstate, only: kbin,tstart,slen,vhx,vhy,vhz,uh
+      include 'starsmasher.h'
+      integer i,k
+      real*8 uijmax(nmax)
+      common/uijmax/ uijmax
+      kbin(k)=kbin(i)
+      tstart(k)=tstart(i)
+      slen(k)=slen(i)
+      vhx(k)=vhx(i)
+      vhy(k)=vhy(i)
+      vhz(k)=vhz(i)
+      uh(k)=uh(i)
+      dtpart(k)=dtpart(i)
+      uijmax(k)=uijmax(i)
+      return
+      end
+!***********************************************************************
+      subroutine blkeat_bh(i)
+!     The black hole, now particle i, has a new velocity and acceleration (the
+!     swallowed momentum and force), at the time v and u are given at between
+!     substeps: the half-step velocity of its step follows from them
+      use blockstate, only: tstart,slen,vhx,vhy,vhz,t0b,dtick
+      include 'starsmasher.h'
+      integer i
+      real*8 tmid
+      tmid=t0b+(dble(tstart(i))+0.5d0*dble(slen(i)))*dtick
+      vhx(i)=vx(i)-(t-tmid)*vxdot(i)
+      vhy(i)=vy(i)-(t-tmid)*vydot(i)
+      vhz(i)=vz(i)-(t-tmid)*vzdot(i)
+      return
+      end
+!***********************************************************************
+      subroutine blkeat_end
+!     back to the chord positions that the leapfrog carries (blkeat_begin)
+      use blockstate, only: tstart,slen,tick,dtick
+      include 'starsmasher.h'
+      integer i
+      real*8 pfac
+      do i=1,ntot
+         pfac=0.5d0*dble(tick-tstart(i))*dble(tick-tstart(i)-slen(i))*dtick**2
+         x(i)=x(i)-pfac*vxdot(i)
+         y(i)=y(i)-pfac*vydot(i)
+         z(i)=z(i)-pfac*vzdot(i)
+      enddo
       return
       end
