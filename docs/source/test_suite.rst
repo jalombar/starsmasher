@@ -214,6 +214,11 @@ something changed.  These tell you whether the answer is right.
        number of threads or on which of the CPUs and the GPU advances the particles; a
        run started from a checkpoint gives the last dump of the one that went on; block
        steps turn it off.
+   * - ``hnewton``
+     - With ``hnewton = 3.d-4`` the smoothing lengths differ from those of the default
+       by less than the tolerance of the default, with the same bytes for any number
+       of threads, on the CPUs and on the GPU; ``hnewton = 0`` gives the bytes of the
+       default.
    * - ``point_mass``
      - With the tree (``ngravtree`` 1 and 2) the potential and the acceleration of a
        black hole near a star are the exact sums over the particles, and inside the star

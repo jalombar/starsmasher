@@ -91,6 +91,7 @@ constexpr int BR = 4;         // nodes of a level under a node
 constexpr int MAXLEV = 24;
 constexpr int NTHR = 128;     // threads of a block of the solve kernel
 constexpr int NBLK = 4;
+static double g_hnr = 1.0, g_hdrift = 2.0e-5;   // (gpu_sph_hnewton)
 constexpr double GROW = 1.04;      // the first search reaches this factor past the radius asked for (the next ones too)
 #ifndef SPH_RESCUEK
 #define SPH_RESCUEK 3
@@ -190,7 +191,7 @@ struct View
   const double *am;               // masses (index of the particle)
   const double2 *gd;              // the kernel tables: g and dg/dh
   const D4 *wdp;             // w, dw/dh and dphi/dh
-  double ctab, c4, dt, dxfrac, hfloor, nnopt;   // c4 is 4*ctab
+  double ctab, c4, dt, dxfrac, hnr, hfloor, nnopt;   // c4 is 4*ctab
   const double *dtp;                            // if not 0, where dt is on the device (it was not known when the kernel was queued, see int_early_launch)
   int nselfg;
   int tbase, cn;                  // the chunk: its first particle (of the slice of this device), how many
@@ -766,27 +767,29 @@ __device__ __forceinline__ void solve_init(const View &V, double hin, double div
 }
 
 // the start of an iteration of label 12 (the bisection when the Newton step leaves the bracket, the end of the solve when the step is small)
-__device__ __forceinline__ void solve_l12(SolveSt &S)
+__device__ __forceinline__ void solve_l12(SolveSt &S, double hnr)
 {
+  double xtol = hnr * S.xacc;
   if ((S.ezr - S.xh) * (S.ezr - S.xl) >= 0.0)
   {
     S.dx = 0.5 * (S.xh - S.xl);
     S.ezr = S.xl + S.dx;
+    xtol = S.xacc;
   }
-  if (fabs(S.dx) < S.xacc) { S.hsol = S.ezr; S.phase = 3; return; }
+  if (fabs(S.dx) < xtol) { S.hsol = S.ezr; S.phase = 3; return; }
   S.h = S.ezr;
   S.phase = 2;
 }
 
 // what is done with the value f of the function and its derivative df at S.h; sets S.h to the next point, or the phase to 3 or 4
-__device__ __forceinline__ void solve_post(SolveSt &S, double f, double df)
+__device__ __forceinline__ void solve_post(SolveSt &S, double f, double df, double hnr)
 {
   if (S.phase == 0)
   {
     S.neval++;
     S.fl = f;
     S.dx = f / df;
-    if (fabs(S.dx) < S.xacc) { S.hsol = S.xl - S.dx; S.phase = 3; return; }
+    if (fabs(S.dx) < hnr * S.xacc) { S.hsol = S.xl - S.dx; S.phase = 3; return; }
     if (S.fl == 0.0) { S.hsol = S.xl; S.phase = 3; return; }
     {
       const double c1 = fabs(S.dx) < S.dxmax ? fabs(S.dx) : S.dxmax;
@@ -804,7 +807,7 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df)
   {
     if (++S.neval > MAXEVAL) { S.phase = 4; return; }
     S.dx = f / df;
-    if (fabs(S.dx) < S.xacc) { S.hsol = S.xh - S.dx; S.phase = 3; return; }
+    if (fabs(S.dx) < hnr * S.xacc) { S.hsol = S.xh - S.dx; S.phase = 3; return; }
     if (f == 0.0) { S.hsol = S.xh; S.phase = 3; return; }
     S.dx = copysign(fabs(S.dx) < S.dxmax ? fabs(S.dx) : S.dxmax, S.dx);
     S.ezr = S.xh - S.dx;
@@ -821,7 +824,7 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df)
     // the root is bracketed: xl must give a negative value
     if (S.fl > 0.0) { const double xtmp = S.xh; S.xh = S.xl; S.xl = xtmp; }
     S.j = 1;
-    solve_l12(S);
+    solve_l12(S, hnr);
     return;
   }
   // label 12
@@ -836,7 +839,7 @@ __device__ __forceinline__ void solve_post(SolveSt &S, double f, double df)
     S.ezr = S.xl + S.dx;
     S.j = 1;
   }
-  solve_l12(S);
+  solve_l12(S, hnr);
 }
 
 // one evaluation and what follows it; false if the candidates could not be made
@@ -845,7 +848,7 @@ __device__ __forceinline__ bool solve_step(const View &V, double xi, double yi, 
   double f, df;
   const double r2 = 4.0 * (S.h * S.h);
   if (!bfun(V, xi, yi, zi, C, r2, S.h, f, df)) { S.phase = 4; return false; }
-  solve_post(S, f, df);
+  solve_post(S, f, df, V.hnr);
   return true;
 }
 
@@ -1100,7 +1103,7 @@ __device__ __forceinline__ bool coop_run(const View &V, int lane, int s, const D
       }
     }
     om0 = om0 / h;
-    solve_post(T, wn - V.nnopt, om0);
+    solve_post(T, wn - V.nnopt, om0, V.hnr);
   }
   return T.phase == 3;
 }
@@ -1542,7 +1545,7 @@ View makeview(const Dev &d, int ndev, int idev, int n, int nlow, int nup, const 
   V.nlev = d.nlev;
   for (int l = 0; l < d.nlev; l++) { V.loff[l] = d.loff[l]; V.lcnt[l] = d.lcnt[l]; }
   V.hp = d.hp; V.divv = d.divv; V.am = d.am; V.gd = d.gd; V.wdp = d.wdp;
-  V.ctab = d.ctab; V.c4 = 4.0 * d.ctab; V.dt = ph.dt; V.dtp = ph.dtp; V.dxfrac = ph.dt > 0.0 ? 2.0e-5 : 0.5; V.hfloor = ph.hfloor; V.nnopt = ph.nnopt; V.nselfg = ph.nselfg;
+  V.ctab = d.ctab; V.c4 = 4.0 * d.ctab; V.dt = ph.dt; V.dtp = ph.dtp; V.dxfrac = ph.dt > 0.0 ? g_hdrift : 0.5; V.hnr = g_hnr; V.hfloor = ph.hfloor; V.nnopt = ph.nnopt; V.nselfg = ph.nselfg;
   V.tgt = d.tgt; V.ntgt = d.cnt; V.bb = d.bb;
   V.flagmod = getenv("SPHGPU_FLAGMOD") ? atoi(getenv("SPHGPU_FLAGMOD")) : 0;
   V.dev = idev; V.ndev = ndev;
@@ -5244,6 +5247,13 @@ extern "C"
     g_it.drag = *on != 0;
     g_it.ospin = *ospin;
     g_it.tdrag = *tdrag;
+  }
+
+  // the smoothing-length solve (rho_and_h): how much longer than the tolerance the Newton step that ends it may be, and the longest step before the root is bracketed
+  void gpu_sph_hnewton_(double *hnr, double *hdrift)
+  {
+    g_hnr = *hnr;
+    g_hdrift = *hdrift;
   }
 
   // nvpred=2 or 3 (velpred.f90): nvpred, how many accelerations of the steps before there are, the length of the step before this one, and the CPU's arrays of them (nothing writes them until

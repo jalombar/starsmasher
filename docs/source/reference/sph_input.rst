@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **119** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **120** settings.
 
 
 .. _sph-input-time-and-output:
@@ -388,6 +388,10 @@ Timestep control
      - ``1``
      - every run
      - from how many of the last accelerations (1, 2 or 3) the velocities in the middle of the step, where the forces are calculated, are predicted.  With 2 and 3 the weights are such that the error of first order (with 3 that of second order too) in the work of the predicted velocities cancels, so the energy is conserved better, or as well with a longer step.  1, the default: as before.  Not used with block steps (velpred.f90)
+   * - ``hnewton``
+     - ``0.d0``
+     - every run
+     - the smoothing length of a particle is found with Newton's method, which ends with a step shorter than 2.d-6 times the smoothing length.  With hnewton>0 (3.d-4 is a good value, 1.d-3 the largest) it ends with the first step shorter than hnewton times the smoothing length: the error after a step is about the square of the step, so the smoothing lengths are as accurate with fewer sums over the neighbors, and differ in the last digits.  0, the default: off
    * - ``nblock``
      - ``0``
      - every run

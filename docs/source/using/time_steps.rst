@@ -23,3 +23,14 @@ the energy of many runs.  The weights of ``nvpred = 2`` cancel the first order, 
 * The viscous forces depend on the velocities and are predicted as well.  The product of
   ``cn1`` and ``alpha`` should therefore not exceed 0.36.
 * The parameter has no effect with block time steps.
+
+Solving for the smoothing lengths
+---------------------------------
+
+The smoothing length of each particle is the root of an equation that is solved with
+Newton's method.  By default the iteration ends with a step shorter than ``2.d-6`` times the
+smoothing length.  Since the error after a Newton step is about the square of the relative
+size of that step, this is more than is needed.  With ``hnewton = 3.d-4`` the iteration ends
+with the first step shorter than that.  The smoothing lengths keep the same accuracy with
+fewer sums over the neighbors, and differ only in the last digits.  Values up to ``1.d-3``
+are accepted.
