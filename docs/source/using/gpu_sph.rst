@@ -242,5 +242,11 @@ The following environment variables are for timing and testing the code.
 * ``SPHGPU_TREESPLIT=0`` keeps the CPUs from interrupting the construction of the gravity tree
   to send the pair forces to the GPU, and ``SPHGPU_TREESPLIT=1`` makes them do so at every
   step.
+* ``SPHGPU_NOAHEAD=1`` keeps the GPU from starting the pair forces as soon as it has the
+  smoothing lengths.  ``SPHGPU_NODTDEV=1`` makes it wait for the time step of the CPUs before
+  it advances the particles, and ``SPHGPU_DTWRONG=K`` makes every Kth time step of the GPU
+  wrong in the last bit, to test that it is then discarded.
+* ``SPHGPU_FASTDP=0`` and ``1`` select the method that is used on GPUs with slow or fast
+  double precision, whatever the GPU is.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.

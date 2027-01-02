@@ -289,7 +289,7 @@ advance.o balAV3.o blockstep.o kdtree2.o main.o output.o pressure.o relax.o resp
 balAV3.o: pairbuf.o riemann_data.o gpusph.o gravbal.o
 kdtree2.o: treebuild.o
 advance.o blockstep.o: kdtree2.o
-gravtree.o: treebuild.o gravpair.o
+gravtree.o: treebuild.o gravpair.o gpusph.o
 cpu_grav.o blockstep.o: cpu_grav_tiles.o
 
 # the flags of the C file change with MARCH too, so it follows the same file as the Fortran objects

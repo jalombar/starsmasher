@@ -1060,6 +1060,8 @@ struct TreeDev
 // heavy leaves: the threshold above which a leaf is divided in chunks.  The environment variable STARSMASHER_TREE_HEAVY replaces it, so
 // that a test can make the ordinary models take the path of the heavy leaves
 int t_hv = TREE_HEAVY;
+// STARSMASHER_TREE_POOL=k (for a test): every call starts with a pool of k chunks, so that the calls that need more are done again
+size_t t_pool = 0;
 bool t_env_read = false;
 
 void read_env()
@@ -1069,6 +1071,8 @@ void read_env()
   t_env_read = true;
   const char *e = getenv("STARSMASHER_TREE_HEAVY");
   if (e && atoi(e) > 0) t_hv = atoi(e);
+  e = getenv("STARSMASHER_TREE_POOL");
+  if (e && atoi(e) > 0) t_pool = (size_t)atoi(e);
 }
 
 std::vector<TreeDev> tdev;
@@ -1155,8 +1159,8 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.hdone, nwork * sizeof(int)));
     d.cwork = nwork;
   }
-  const size_t pool = std::max((size_t)8192, n / 16);
-  if (pool > d.poolcap)
+  const size_t pool = t_pool ? t_pool : std::max((size_t)8192, n / 16);
+  if (pool > d.poolcap || (t_pool && pool != d.poolcap))
     set_pool(d, pool);
 }
 
@@ -1428,7 +1432,8 @@ extern "C"
     return 1;
   }
 
-  // Wait for the call in flight.  ierr: 0, 1 if the stack had no room, 2 if the pool of the chunks had none.
+  // Wait for the call in flight.  ierr: 0, 1 if the stack had no room, 2 if the pool of the chunks had none, -1 if the results are right but the call had to be done again (who has
+  // read them on the device before, with early=1 above, had others).
   void gpu_tree_wait_(int *ierr)
   {
     int cur = 0;
@@ -1437,6 +1442,7 @@ extern "C"
     if (!t_pending)
       return;
     std::vector<double> k1ms(t_nd, 0.0);
+    bool redone = false;
     for (int k = 0; k < t_nd; k++)
     {
       TreeDev &d = tdev[k];
@@ -1451,6 +1457,7 @@ extern "C"
                 TREE_STKLONG);
         d.longstk = true;
         redo_call(d, k);
+        redone = true;
       }
       // the pool of the chunks was full: the call is done again on this device with a pool that has room for all (the result is the same)
       int tries = 0;
@@ -1467,12 +1474,14 @@ extern "C"
         d.a2.part = d.part;
         d.a2.pdesc = d.pdesc;
         redo_call(d, k);
+        redone = true;
         tries++;
       }
       k1ms[k] = b1;
       if (d.cnt > 0 && t_host_st[k].err)
         *ierr = (t_host_st[k].err & 1) ? 1 : 2;
     }
+    if (redone && *ierr == 0) *ierr = -1;
     // the speed of the next call: leaves per ms of the first pass, relative to the fastest, half old and half new.  The second pass (the chunks of the heavy leaves) is not counted: its work is
     // not proportional to the leaves, and a device that held heavy leaves looked slow, was given fewer leaves, and its second pass ran on fewer warps (the step of the collision of two stars of
     // 500k particles with eight GPUs was 16% longer)
