@@ -11,14 +11,17 @@
 !     It is dg = |g|**2 (c + w x r), with the same c and w for all of the particles.  Without the factor |g|**2 it
 !     would be the acceleration of a rigid body, which grows with the distance, and gas that has been thrown
 !     far away would get a push that is not small next to its own gravity.
+!
+!     k_gbal, gbal_end and int_bal in SPHgrav_lib2/sph_gpu.cu make the same operations in the same order, for the steps that the GPU
+!     advances, and find the same bits (Makefile: this file is compiled without fused multiplications and additions).
 !***********************************************************************
       module gravbal_mod
       implicit none
       private
       public :: gb_apply
-!     The sums over the particles are made in blocks of lb of them, and those of the blocks are added in
-!     order, so that the bits do not depend on the number of threads
-      integer, parameter :: lb=1024
+!     The sums over the particles are made in blocks of lb of them: nw times nl sums side by side over nrow rows, as the GPU makes
+!     them.  Those of the blocks are added in nv parts.  The order is always the same, so the bits do not depend on the number of threads
+      integer, parameter :: nl=32,nrow=8,nw=4,lb=nl*nrow*nw,nv=16
       contains
 
 !     the n particles with the masses am at x, y, z have the gravity gx, gy, gz: takes the net force and the net torque away from it
@@ -27,45 +30,62 @@
       real*8, intent(in) :: am(n),x(n),y(n),z(n)
       real*8, intent(inout) :: gx(n),gy(n),gz(n)
       real*8, allocatable :: part(:,:)
-      real*8 s(16),m,mx,my,mz,q,qx,qy,qz,r(3),a(3),t(3),c(3),w(3),xx,yy,zz,xy,yz,zx,i1,i2,i3,c11,c22,c33,c12,c23,c31,det
-      integer i,b,nb
+      real*8 p(nl,16),s(16),m,mx,my,mz,q,qx,qy,qz,r(3),a(3),t(3),c(3),w(3),xx,yy,zz,xy,yz,zx,i1,i2,i3,c11,c22,c33,c12,c23,c31,det,tr
+      integer i,j,k,l,o,b,nb
       nb=(n+lb-1)/lb
       allocate(part(16,nb))
 !     with q=m*|g|**2: q, q*r, m*g, m*(r x g) and q*(xx,yy,zz,xy,yz,zx)
-!$omp parallel do schedule(static) private(i,s,m,mx,my,mz,q,qx,qy,qz)
+!$omp parallel do schedule(static) private(i,j,k,l,o,p,s,m,mx,my,mz,q,qx,qy,qz)
       do b=1,nb
          s=0.d0
-         do i=(b-1)*lb+1,min(b*lb,n)
-            m=am(i)
-            mx=m*x(i)
-            my=m*y(i)
-            mz=m*z(i)
-            q=m*(gx(i)**2+gy(i)**2+gz(i)**2)
-            qx=q*x(i)
-            qy=q*y(i)
-            qz=q*z(i)
-            s(1)=s(1)+q
-            s(2)=s(2)+qx
-            s(3)=s(3)+qy
-            s(4)=s(4)+qz
-            s(5)=s(5)+m*gx(i)
-            s(6)=s(6)+m*gy(i)
-            s(7)=s(7)+m*gz(i)
-            s(8)=s(8)+(my*gz(i)-mz*gy(i))
-            s(9)=s(9)+(mz*gx(i)-mx*gz(i))
-            s(10)=s(10)+(mx*gy(i)-my*gx(i))
-            s(11)=s(11)+qx*x(i)
-            s(12)=s(12)+qy*y(i)
-            s(13)=s(13)+qz*z(i)
-            s(14)=s(14)+qx*y(i)
-            s(15)=s(15)+qy*z(i)
-            s(16)=s(16)+qz*x(i)
+         do k=0,nw-1
+            p=0.d0
+            do j=0,nrow-1
+               i=(b-1)*lb+k*nl*nrow+j*nl
+!$omp simd private(m,mx,my,mz,q,qx,qy,qz)
+               do l=1,min(nl,n-i)
+                  m=am(i+l)
+                  mx=m*x(i+l)
+                  my=m*y(i+l)
+                  mz=m*z(i+l)
+                  q=m*((gx(i+l)*gx(i+l)+gy(i+l)*gy(i+l))+gz(i+l)*gz(i+l))
+                  qx=q*x(i+l)
+                  qy=q*y(i+l)
+                  qz=q*z(i+l)
+                  p(l,1)=p(l,1)+q
+                  p(l,2)=p(l,2)+qx
+                  p(l,3)=p(l,3)+qy
+                  p(l,4)=p(l,4)+qz
+                  p(l,5)=p(l,5)+m*gx(i+l)
+                  p(l,6)=p(l,6)+m*gy(i+l)
+                  p(l,7)=p(l,7)+m*gz(i+l)
+                  p(l,8)=p(l,8)+(my*gz(i+l)-mz*gy(i+l))
+                  p(l,9)=p(l,9)+(mz*gx(i+l)-mx*gz(i+l))
+                  p(l,10)=p(l,10)+(mx*gy(i+l)-my*gx(i+l))
+                  p(l,11)=p(l,11)+qx*x(i+l)
+                  p(l,12)=p(l,12)+qy*y(i+l)
+                  p(l,13)=p(l,13)+qz*z(i+l)
+                  p(l,14)=p(l,14)+qx*y(i+l)
+                  p(l,15)=p(l,15)+qy*z(i+l)
+                  p(l,16)=p(l,16)+qz*x(i+l)
+               enddo
+            enddo
+            o=nl/2
+            do while(o.ge.1)
+               p(1:o,:)=p(1:o,:)+p(o+1:2*o,:)
+               o=o/2
+            enddo
+            s=s+p(1,:)
          enddo
          part(:,b)=s
       enddo
       s=0.d0
-      do b=1,nb
-         s=s+part(:,b)
+      do k=0,nv-1
+         p(1,:)=0.d0
+         do b=int(int(nb,8)*k/nv)+1,int(int(nb,8)*(k+1)/nv)
+            p(1,:)=p(1,:)+part(:,b)
+         enddo
+         s=s+p(1,:)
       enddo
       deallocate(part)
       if(.not.s(1).gt.0.d0) return
@@ -92,19 +112,20 @@
       c12=yz*zx+xy*i3
       c23=zx*xy+yz*i1
       c31=xy*yz+zx*i2
-      det=i1*c11-xy*c12-zx*c31
+      det=(i1*c11-xy*c12)-zx*c31
+      tr=((i1+i2)+i3)/3.d0
       w=0.d0
-      if(det.gt.1.d-12*((i1+i2+i3)/3.d0)**3) then
-         w(1)=-(c11*t(1)+c12*t(2)+c31*t(3))/det
-         w(2)=-(c12*t(1)+c22*t(2)+c23*t(3))/det
-         w(3)=-(c31*t(1)+c23*t(2)+c33*t(3))/det
+      if(det.gt.((1.d-12*tr)*tr)*tr) then
+         w(1)=-((c11*t(1)+c12*t(2))+c31*t(3))/det
+         w(2)=-((c12*t(1)+c22*t(2))+c23*t(3))/det
+         w(3)=-((c31*t(1)+c23*t(2))+c33*t(3))/det
       endif
       c(1)=-a(1)-(w(2)*r(3)-w(3)*r(2))
       c(2)=-a(2)-(w(3)*r(1)-w(1)*r(3))
       c(3)=-a(3)-(w(1)*r(2)-w(2)*r(1))
-!$omp parallel do schedule(static) private(q)
+!$omp parallel do simd schedule(static) private(q)
       do i=1,n
-         q=gx(i)**2+gy(i)**2+gz(i)**2
+         q=(gx(i)*gx(i)+gy(i)*gy(i))+gz(i)*gz(i)
          gx(i)=gx(i)+q*(c(1)+(w(2)*z(i)-w(3)*y(i)))
          gy(i)=gy(i)+q*(c(2)+(w(3)*x(i)-w(1)*z(i)))
          gz(i)=gz(i)+q*(c(3)+(w(1)*y(i)-w(2)*x(i)))

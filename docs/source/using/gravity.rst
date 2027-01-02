@@ -296,7 +296,5 @@ angular momentum becomes much smaller, and the energy is conserved as well as be
 
 * It is used with ``ngravtree`` of 1 or 2, one rank and shared time steps.
 * It is not used in the relaxation of a star whose core particle is held in place.
-* The CPUs make the correction, so they also advance the particles, even when the SPH is done
-  on the GPU (see :doc:`gpu_sph`).
 
 In the cases where it is not used the code turns it off, and ``log0.sph`` says so.

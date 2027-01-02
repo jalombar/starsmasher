@@ -5851,6 +5851,11 @@ struct IntState
   unsigned *dfmin = 0;
   float *dfm = 0;                      // the minima of the blocks of k_end
   bool one = false;                    // the end of this step is made by k_end and k_end_last
+  bool balon = false;                  // ngravbal=1: no net force and no net torque from the gravity (k_gbal); its sums by blocks, the correction, and the places of the particles in the tree of the CPU
+  double *bpart = 0, *bfield = 0;
+  int *binv = 0, *bdone = 0;
+  size_t bcap = 0, bicap = 0;
+  cudaEvent_t evL = 0;                 // (they are there)
   double *ddt = 0;                     // on the device: the step it made of the candidates (also in hcand[12*NCAND])
   bool dtdev = true;                   // not SPHGPU_NODTDEV: the device goes on with it before the CPU has seen the candidates
   bool dt_trust = false;               // the last step made so was the CPU's: the next call may be queued without waiting
@@ -5965,6 +5970,7 @@ struct IntK
   D4 *pos, *vel;                                     // the particles of the next step packed as k_fpack does, or 0
   double *box;                                       // the smallest and the largest x y z of each block of 256 of them (6 numbers), or 0
   unsigned long long *hash;
+  const double *bal;                                 // ngravbal=1: the correction that takes away the net force and the net torque of the gravity (see gbal_end), or 0
 };
 
 // div v, du/dt and uijmax of each particle from the results of the targets of the forces, and a poison if a place has no particle
@@ -5994,7 +6000,7 @@ __device__ __forceinline__ void int_drag(const IntK &K, double x, double y, doub
   a[1] = __dadd_rn(a[1], -__ddiv_rn(__dadd_rn(vy, -__dmul_rn(K.ospin, x)), K.tdrag));
   a[2] = __dadd_rn(a[2], -__ddiv_rn(vz, K.tdrag));
 }
-// the gravity of the particle i (grav=1: at the place o of the tree), kept where it is wanted: g[0..2], and the potential in g[3]
+// the gravity of the particle i (grav=1: at the place o of the tree), kept if it is wanted for the predictions: g[0..2], and the potential in g[3]
 __device__ __forceinline__ void int_grav(const IntK &K, int i, int o, double *g)
 {
   if (K.grav == 2)
@@ -6010,8 +6016,135 @@ __device__ __forceinline__ void int_grav(const IntK &K, int i, int o, double *g)
 #pragma unroll
     for (int k = 0; k < 4; k++) if (K.gs) K.gs[i + k * K.gn] = g[k];
   }
+}
+// ngravbal=1 (gravbal.f90, where the reasons are; the same operations in the same order, and the same bits): the gravity g of a particle with its correction |g|**2 (c + w x r)
+__device__ __forceinline__ void int_bal(const double *c, double x, double y, double z, double *g)
+{
+  const double q = (g[0] * g[0] + g[1] * g[1]) + g[2] * g[2];
+  g[0] = g[0] + q * (c[0] + (c[4] * z - c[5] * y));
+  g[1] = g[1] + q * (c[1] + (c[5] * x - c[3] * z));
+  g[2] = g[2] + q * (c[2] + (c[3] * y - c[4] * x));
+}
+// (Direct) the gravity as the CPU wants it
+__device__ __forceinline__ void int_gd(const IntK &K, int i, const double *g)
+{
 #pragma unroll
   for (int k = 0; k < 4; k++) if (K.gd) K.gd[i + k * K.gdn] = g[k];
+}
+// the sums over the particles, by blocks, with q = m |g|**2: q, q r (3), m g (3), m (r x g) (3), q (xx yy zz xy yz zx).  A warp makes 32 sums side by side over 8 rows of particles; inv: the place of a
+// particle in the tree.  The block that ends last (ndone counts them, and is 0 again at the end) makes the correction out from the sums of all the blocks
+enum { GBS = 16, GBR = 8, GBW = 4, GBV = 16 };
+__device__ void gbal_end(int nb, const volatile double *part, double *out);
+__global__ void k_gbal(IntK K, const int *inv, const double *am, double *part, int *ndone, double *out)
+{
+  __shared__ double S[GBW][GBS];
+  const int w = threadIdx.x >> 5, l = threadIdx.x & 31, i0 = (blockIdx.x * GBW + w) * (32 * GBR) + l;
+  double m[GBR], r[GBR][3], g[GBR][3], s[GBS];
+#pragma unroll
+  for (int j = 0; j < GBR; j++)
+  {
+    const int i = min(i0 + 32 * j, K.n - 1);      // (past the end: a particle without mass)
+    double a[3];
+    if (K.grav == 2)
+#pragma unroll
+      for (int k = 0; k < 3; k++) a[k] = __dadd_rn(__dmul_rn(K.ga1, K.g1[i + k * K.gn]), __dmul_rn(K.ga2, K.g2[i + k * K.gn]));
+    else
+    {
+      const double2 p = ((const double2 *)K.gout)[2 * (size_t)inv[i]];
+      a[0] = p.x; a[1] = p.y; a[2] = K.gout[4 * (size_t)inv[i] + 2];
+    }
+    m[j] = i0 + 32 * j < K.n ? am[i] : 0.0;
+    r[j][0] = K.x[i]; r[j][1] = K.y[i]; r[j][2] = K.z[i];
+#pragma unroll
+    for (int k = 0; k < 3; k++) g[j][k] = a[k];
+  }
+#pragma unroll
+  for (int q = 0; q < GBS; q++) s[q] = 0.0;
+#pragma unroll
+  for (int j = 0; j < GBR; j++)
+  {
+    const double x = r[j][0], y = r[j][1], z = r[j][2], ax = g[j][0], ay = g[j][1], az = g[j][2], mx = m[j] * x, my = m[j] * y, mz = m[j] * z;
+    const double q = m[j] * ((ax * ax + ay * ay) + az * az), qx = q * x, qy = q * y, qz = q * z;
+    s[0] += q; s[1] += qx; s[2] += qy; s[3] += qz;
+    s[4] += m[j] * ax; s[5] += m[j] * ay; s[6] += m[j] * az;
+    s[7] += my * az - mz * ay; s[8] += mz * ax - mx * az; s[9] += mx * ay - my * ax;
+    s[10] += qx * x; s[11] += qy * y; s[12] += qz * z; s[13] += qx * y; s[14] += qy * z; s[15] += qz * x;
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+    for (int q = 0; q < GBS; q++) s[q] += __shfl_down_sync(0xffffffffu, s[q], o);
+  if (l == 0)
+#pragma unroll
+    for (int q = 0; q < GBS; q++) S[w][q] = s[q];
+  __syncthreads();
+  if (threadIdx.x < GBS)
+  {
+    const int q = threadIdx.x;
+    double p = 0.0;
+    for (int v = 0; v < GBW; v++) p += S[v][q];
+    part[(size_t)blockIdx.x * GBS + q] = p;
+    __threadfence();
+  }
+  __syncthreads();
+  __shared__ int last;
+  if (threadIdx.x == 0)
+  {
+    last = atomicAdd(ndone, 1) == (int)gridDim.x - 1;
+    if (last) *ndone = 0;
+  }
+  __syncthreads();
+  if (last) gbal_end(gridDim.x, part, out);
+}
+// (all the threads of a block) from the sums of the nb blocks to the correction: c (3), w (3).  Those of a sixteenth of the blocks are added by one thread, two of them for each
+__device__ void gbal_end(int nb, const volatile double *part, double *out)
+{
+  __shared__ double S[GBV][GBS], F[GBS];
+  const int t = threadIdx.x, q = t % GBS;
+  for (int v = t / GBS; v < GBV; v += 32 * GBW / GBS)
+  {
+    double a = 0.0;
+    for (int b = (int)((long long)nb * v / GBV); b < (int)((long long)nb * (v + 1) / GBV); b++) a += part[(size_t)b * GBS + q];
+    S[v][q] = a;
+  }
+  __syncthreads();
+  if (t < GBS)
+  {
+    double a = 0.0;
+    for (int u = 0; u < GBV; u++) a += S[u][q];
+    F[q] = a;
+  }
+  __syncthreads();
+  if (t) return;
+  double c[3] = {0.0, 0.0, 0.0}, w[3] = {0.0, 0.0, 0.0};
+  if (F[0] > 0.0)
+  {
+    double r[3], A[3], T[3];
+    for (int k = 0; k < 3; k++) { r[k] = F[1 + k] / F[0]; A[k] = F[4 + k] / F[0]; }
+    T[0] = F[7] - (r[1] * F[6] - r[2] * F[5]);
+    T[1] = F[8] - (r[2] * F[4] - r[0] * F[6]);
+    T[2] = F[9] - (r[0] * F[5] - r[1] * F[4]);
+    const double xx = F[10] - F[1] * r[0], yy = F[11] - F[2] * r[1], zz = F[12] - F[3] * r[2], xy = F[13] - F[1] * r[1], yz = F[14] - F[2] * r[2], zx = F[15] - F[3] * r[0];
+    const double i1 = yy + zz, i2 = zz + xx, i3 = xx + yy;
+    const double c11 = i2 * i3 - yz * yz, c22 = i3 * i1 - zx * zx, c33 = i1 * i2 - xy * xy, c12 = yz * zx + xy * i3, c23 = zx * xy + yz * i1, c31 = xy * yz + zx * i2;
+    const double det = (i1 * c11 - xy * c12) - zx * c31, tr = ((i1 + i2) + i3) / 3.0;
+    if (det > ((1.0e-12 * tr) * tr) * tr)
+    {
+      w[0] = -((c11 * T[0] + c12 * T[1]) + c31 * T[2]) / det;
+      w[1] = -((c12 * T[0] + c22 * T[1]) + c23 * T[2]) / det;
+      w[2] = -((c31 * T[0] + c23 * T[1]) + c33 * T[2]) / det;
+    }
+    c[0] = -A[0] - (w[1] * r[2] - w[2] * r[1]);
+    c[1] = -A[1] - (w[2] * r[0] - w[0] * r[2]);
+    c[2] = -A[2] - (w[0] * r[1] - w[1] * r[0]);
+  }
+  for (int k = 0; k < 3; k++) { out[k] = c[k]; out[3 + k] = w[k]; }
+}
+// the place of each particle in the tree, from the particle (from 1) at each place
+__global__ void k_binv(int n, const int *ginv, int *inv)
+{
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t < n) inv[ginv[t] - 1] = t;
 }
 __device__ __forceinline__ void int_sum(const IntK &K, int i, const double *g, double *a)
 {
@@ -6031,6 +6164,8 @@ __global__ void k_int_acc(IntK K)
   if (K.grav)
   {
     int_grav(K, i, t, g);
+    if (K.bal) int_bal(K.bal, K.x[i], K.y[i], K.z[i], g);
+    int_gd(K, i, g);
     int_sum(K, i, g, a);
   }
   else
@@ -6630,6 +6765,8 @@ __global__ void k_end(EndK K, EnPart *part)
     const double x = K.E.x[i], y = K.E.y[i], z = K.E.z[i], vx = K.E.vx[i], vy = K.E.vy[i], vz = K.E.vz[i], u = K.E.u[i], h = K.E.hp[i];
     double a[3], g[4];
     int_grav(K.I, i, K.I.grav == 1 ? K.inv[i] : 0, g);
+    if (K.I.bal) int_bal(K.I.bal, x, y, z, g);
+    int_gd(K.I, i, g);
     int_sum(K.I, i, g, a);
     if (K.I.drag) int_drag(K.I, x, y, vx, vy, vz, a);
     K.hp[i] = h; K.divv[i] = f1.x; K.udot[i] = ud; K.uij[i] = uj;
@@ -6820,6 +6957,44 @@ bool rate_enabled()
   return e;
 }
 
+// ngravbal=1: the correction of the gravity of the step K, which is there.  inv: the place of each particle in the tree, if it is known
+cudaError_t bal_queue(IntK &K, const int *inv, const Dev &d, cudaStream_t st)
+{
+  const int nb = nblocks(K.n, 32 * GBR * GBW);
+  if ((size_t)nb > g_it.bcap)
+  {
+    cudaStreamSynchronize(d.st);
+    if (g_it.sx) cudaStreamSynchronize(g_it.sx);
+    g_it.bcap = 0;
+    dfree(g_it.bpart);
+    dmalloc(g_it.bpart, (size_t)(nb + nb / 8 + 16) * GBS);
+    if (!g_it.bfield) dmalloc(g_it.bfield, 6);
+    if (!g_it.bdone)
+    {
+      dmalloc(g_it.bdone, 1);
+      CK(cudaMemsetAsync(g_it.bdone, 0, sizeof(int), st));
+    }
+    if (!g_it.evL) CK(cudaEventCreateWithFlags(&g_it.evL, cudaEventDisableTiming));
+    g_it.bcap = nb + nb / 8 + 16;
+  }
+  if (K.grav == 1 && !inv)
+  {
+    if ((size_t)K.n > g_it.bicap)
+    {
+      cudaStreamSynchronize(st);
+      g_it.bicap = 0;
+      dfree(g_it.binv);
+      dmalloc(g_it.binv, g_it.cap);
+      g_it.bicap = g_it.cap;
+    }
+    k_binv<<<nblocks(K.n, 256), 256, 0, st>>>(K.n, K.ginv, g_it.binv);
+    inv = g_it.binv;
+  }
+  k_gbal<<<nb, 32 * GBW, 0, st>>>(K, inv, d.am, g_it.bpart, g_it.bdone, g_it.bfield);
+  K.bal = g_it.bfield;
+  return cudaGetLastError();
+}
+
 // ngravevery>1: does the device hold the last two calculations of the gravity?
 bool int_grav_held(int n)
 {
@@ -6900,6 +7075,48 @@ int int_prepare(bool early)
     }
     g_it.vseed = false;
   }
+  IntK K;
+  memset(&K, 0, sizeof K);
+  K.n = n; K.grav = A.ngrav;
+  if (A.ngrav && g_it.gevery > 1)
+  {
+    if ((size_t)n > g_it.ghcap)
+    {
+      cudaStreamSynchronize(st);
+      if (g_dir.st) cudaStreamSynchronize(g_dir.st);
+      for (int k = 0; k < 3; k++) { g_it.ghid[k] = -1; g_it.ghok[k] = false; }
+      g_it.ghcap = 0;
+      for (int k = 0; k < 3; k++) { dfree(g_it.gh[k]); dmalloc(g_it.gh[k], 4 * g_it.cap); }
+      g_it.ghcap = g_it.cap;
+    }
+    K.gn = g_it.ghcap;
+    K.ga1 = g_it.ga1; K.ga2 = g_it.ga2;
+    if (A.ngrav == 2)
+    {
+      K.g1 = g_it.gh[g_it.gslot(g_it.gnev)]; K.g2 = g_it.gh[g_it.gslot(g_it.gnev - 1)];
+    }
+    else
+    {
+      // (the oldest of the three gives way; a call that is made again for the same calculation, like the one at the end of the step, writes the same numbers in the same place)
+      int s = g_it.gslot(g_it.gnev);
+      if (s < 0)
+      {
+        s = g_it.ghid[0] <= g_it.ghid[1] && g_it.ghid[0] <= g_it.ghid[2] ? 0 : g_it.ghid[1] <= g_it.ghid[2] ? 1 : 2;
+        g_it.ghok[s] = false;
+      }
+      K.gs = g_it.gh[s];
+      g_it.ghid[s] = g_it.gnev;
+    }
+  }
+  K.x = d.x; K.y = d.y; K.z = d.z;
+  // (ngravbal=1: with a gravity that is predicted all that the correction is made from is there since the step has begun, and it is made beside the forces)
+  const bool beside = g_it.balon && A.ngrav == 2 && early;
+  if (beside)
+  {
+    CK(cudaStreamWaitEvent(g_it.sx, d.evB, 0));
+    CK(bal_queue(K, 0, d, g_it.sx));
+    CK(cudaEventRecord(g_it.evL, g_it.sx));
+  }
   CK(cudaMemsetAsync(g_it.dhash, 0, sizeof(unsigned long long), st));
   const bool direct = early && g_dir.now;
   // (k_end does all of it at once when nothing of it is copied to the CPU.  The gravity: the place in the tree that the device made is the one on the curve)
@@ -6943,46 +7160,15 @@ int int_prepare(bool early)
     }
     if (early) CK(cudaStreamWaitEvent(st, (cudaEvent_t)gev, 0));
   }
-  IntK K;
-  memset(&K, 0, sizeof K);
-  K.n = n; K.grav = A.ngrav;
-  if (A.ngrav && g_it.gevery > 1)
-  {
-    if ((size_t)n > g_it.ghcap)
-    {
-      cudaStreamSynchronize(st);
-      if (g_dir.st) cudaStreamSynchronize(g_dir.st);
-      for (int k = 0; k < 3; k++) { g_it.ghid[k] = -1; g_it.ghok[k] = false; }
-      g_it.ghcap = 0;
-      for (int k = 0; k < 3; k++) { dfree(g_it.gh[k]); dmalloc(g_it.gh[k], 4 * g_it.cap); }
-      g_it.ghcap = g_it.cap;
-    }
-    K.gn = g_it.ghcap;
-    K.ga1 = g_it.ga1; K.ga2 = g_it.ga2;
-    if (A.ngrav == 2)
-    {
-      K.g1 = g_it.gh[g_it.gslot(g_it.gnev)]; K.g2 = g_it.gh[g_it.gslot(g_it.gnev - 1)];
-    }
-    else
-    {
-      // (the oldest of the three gives way; a call that is made again for the same calculation, like the one at the end of the step, writes the same numbers in the same place)
-      int s = g_it.gslot(g_it.gnev);
-      if (s < 0)
-      {
-        s = g_it.ghid[0] <= g_it.ghid[1] && g_it.ghid[0] <= g_it.ghid[2] ? 0 : g_it.ghid[1] <= g_it.ghid[2] ? 1 : 2;
-        g_it.ghok[s] = false;
-      }
-      K.gs = g_it.gh[s];
-      g_it.ghid[s] = g_it.gnev;
-    }
-  }
   K.mvx = f.acc; K.mvy = f.acc + (size_t)n; K.mvz = f.acc + 2 * (size_t)n; K.mgx = f.acc + 3 * (size_t)n; K.mgy = f.acc + 4 * (size_t)n; K.mgz = f.acc + 5 * (size_t)n;
   if (acc_iszero(f, n)) K.mgx = 0;
   K.gout = g_it.gout; K.ginv = tgind ? tgind : g_it.ginv;
   K.ax = g_it.dax; K.ay = g_it.day; K.az = g_it.daz;
   K.drag = g_it.drag; K.ospin = g_it.ospin; K.tdrag = g_it.tdrag;
-  K.x = d.x; K.y = d.y; K.vx = f.vx; K.vy = f.vy; K.vz = f.vz;      // (read by the drag only: the values of this step, which the forces were made from)
+  K.vx = f.vx; K.vy = f.vy; K.vz = f.vz;      // (these and x, y are read by the drag: the values of this step, which the forces were made from)
   if (direct) { K.gd = g_dir.gd; K.gdn = g_dir.gcap; }
+  if (beside) CK(cudaStreamWaitEvent(st, g_it.evL, 0));
+  else if (g_it.balon && A.ngrav) CK(bal_queue(K, one ? f.inv : 0, d, st));
   if (one)
   {
     const int np = nblocks(n, ENB * ENK);
@@ -9367,6 +9553,9 @@ extern "C"
     g_it.ga1 = *a1;
     g_it.ga2 = *a2;
   }
+
+  // ngravbal=1 (on): the net force and the net torque of the gravity are taken away from it
+  void gpu_sph_int_bal_(int *on) { g_it.balon = *on != 0; }
 
   // The CPU has not taken the gravity of the calculation nev, which is final: the device keeps it (IntState::ghok)
   void gpu_sph_int_gok_(int *nev)
