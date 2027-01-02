@@ -605,6 +605,7 @@
 
 !     the end of a step (after tstep): the device is told dt and goes on
       subroutine gi_go
+      use gravrate_mod, only: gr_pred,gr_nev,gr_a1,gr_a2
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -622,7 +623,9 @@
       if(iand(ngpusph,4).ne.0) skinarg=ngpusphskin
       skiplist=gpusph_skiplist()
       ngrav=0
-      if(ngr.ne.0) then
+      if(ngr.ne.0 .and. gr_pred) then
+         ngrav=2
+      else if(ngr.ne.0) then
          call gt_int_ok(n,gok)
          if(gok.eq.0) then
             gi_nrefused=gi_nrefused+1
@@ -631,6 +634,7 @@
          ngrav=1
       endif
       dthnew=0.5d0*dt
+      call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_go(n,n_lower,n_upper,dt,dth,dthnew,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,status)
@@ -655,6 +659,7 @@
 !     accelerations and the gravity are on the device as soon as the forces and the visit are done: much before they are on the CPU).  That is not so when tstep would smooth the
 !     accelerations over the lists (vdotsm: cn2 or cn4 finite), ramp the step up at the start (nstartramp=1; a restart has it negative and never ramps), or when the visit of the gravity has not been queued yet.
       subroutine gi_arm
+      use gravrate_mod, only: gr_pred,gr_instep,gr_nev,gr_a1,gr_a2
       include 'starsmasher.h'
       real*8 uo(nmax),vxo(nmax),vyo(nmax),vzo(nmax)
       common/oldarrays/uo,vxo,vyo,vzo
@@ -685,7 +690,9 @@
             armed=1
          endif
       endif
-      if(armed.eq.1 .and. ngr.ne.0) then
+      if(armed.eq.1 .and. ngr.ne.0 .and. gr_pred .and. gr_instep) then
+         ngrav=2
+      else if(armed.eq.1 .and. ngr.ne.0) then
          call gt_int_early_ok(n,gok)
 !        (gw_gravl: the visit is about to be queued; gpusph_fgrav looks at it then)
          if(gw_gravl) gok=1
@@ -705,6 +712,12 @@
          cn(3)=cn3
          cn(4)=cn4
          cbf=c_funloc(gi_dtcand_cb)
+      endif
+!     (ngravevery>1: the number that the gravity of this step will have when it is kept, or that of the last one kept if this step takes the predicted gravity)
+      if(gr_pred .and. gr_instep) then
+         call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
+      else
+         call gpu_sph_int_grav(ngravevery,gr_nev+1,gr_a1,gr_a2)
       endif
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
       call gpu_sph_int_arm(armed,n,n_lower,n_upper,dth,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,cn,dtforce,vxo,vyo,vzo,uo,&

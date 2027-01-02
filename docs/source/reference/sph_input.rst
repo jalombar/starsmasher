@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **116** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **118** settings.
 
 
 .. _sph-input-time-and-output:
@@ -450,6 +450,14 @@ Parallelism and GPUs
      - ``0``
      - every run
      - 1: the net force and the net torque that the gravity of a tree gives to the whole system are removed at every step.  The momentum and the angular momentum are then conserved much better.  The correction of a particle is a very small part of its gravity, and hardly touches the gas far from the stars.  For ngravtree=1 or 2, one rank and shared steps; the cpus then advance the particles also where the gpu does the SPH.  0, the default: off (gravbal.f90)
+   * - ``ngravevery``
+     - ``1``
+     - every run
+     - the gravity is calculated at most once every ngravevery steps, from 1 (the default: at every step) to 16, and in between it is predicted by extrapolating its last two values linearly in time.  ngravevery\*cn1 is at most 0.6, because a star at rest gains energy when the same prediction is used for longer: a larger value is reduced, and log0.sph says so.  Not used with block steps, with nrelax>=2 or without gravity (gravrate.f90)
+   * - ``gravevtol``
+     - ``1.d-3``
+     - every run
+     - ngravevery>1 only: the gravity is calculated again as soon as the relative error of the prediction (root mean square) is expected to be larger than this.  0: no such limit
    * - ``ngravtree``
      - ``0``
      - every run

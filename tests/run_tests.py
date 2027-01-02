@@ -2680,6 +2680,121 @@ def t_gpu_rebuild(ctx):
     out.append('0 and 17 are refused')
     return 'the structure of the gravity tree made every k steps: ' + '; '.join(out)
 
+def t_gravity_every(ctx):
+    """ngravevery=k finds the gravity in one step of every k at most and predicts it in the others, with an error that gravevtol bounds.
+
+    An unrelaxed polytrope (nrelax=0) is run with the tree on the GPU and ngpusph=7.  ngravevery=1 (the default, and written) must give the bytes of the code without the option.  With k=4
+    the energy stays close to that of k=1, log0.sph counts the steps with a predicted gravity and gives the largest error measured, and the bytes are the same with 1 and 4 threads, with the step
+    as the CPU makes it (SPHGPU_NOINT), with the check of the device against the CPU (SPHGPU_INTCHECK) and with the gravity started before the forces (SPHGPU_GRAVFIRST).  A smaller gravevtol finds
+    the gravity more often.  A star at rest with little viscosity (alpha=0.1) keeps its energy to 5e-4 for 260 dynamical times: ngravevery=16 is made 2 with cn1=0.3, which log0.sph says, because with lines
+    followed for longer it gains energy all the time.  A run that starts from the checkpoint of step 1000 gives the last dump of the run that went on, a black hole that swallows gas (reat) keeps its energy and velocity,
+    block steps turn the option off and say so, and values outside 1..16 and a
+    negative gravevtol are refused.
+    """
+    out = []
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf=1.5, dtout=0.5, n=2000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7, cn1='0.15d0')      # (cn1: ngravevery*cn1 is at most 0.6)
+    names_env = ('SPHGPU_NOINT', 'SPHGPU_INTCHECK', 'SPHGPU_GRAVFIRST')
+    saved = {k: os.environ.get(k) for k in names_env}
+    def dumps(d):
+        return [(f, open(os.path.join(d, f), 'rb').read()) for f in sorted(os.listdir(d)) if f.startswith('out') and f.endswith('.sph')]
+    def same(x, y):      # (without tjumpahead in the header, see t_gpu_rebuild)
+        return len(x) == len(y) and x[:88] == y[:88] and x[96:] == y[96:]
+    def go(tag, env={}, threads=None, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('ge_%s' % tag)
+        p, e = run(ctx.exe, d, np=1, threads=threads, **dict(base, **kw))
+        if not dumps(d):
+            raise Fail('%s: no dump was written\n%s' % (tag, (p.stdout + p.stderr)[-800:]))
+        return d, energies(e), dumps(d)
+    def counts(d):
+        log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+        m = re.search(r'gravity: found in (\d+) steps and predicted in (\d+) \(ngravevery=(\d+)\); largest relative error of a prediction:\s+(\S+)', log)
+        if not m:
+            raise Fail('log0.sph does not count the steps with a predicted gravity')
+        return int(m.group(1)), int(m.group(2)), float(m.group(4))
+    try:
+        d1, e1, f1 = go('default')
+        d, e, f = go('k1', ngravevery=1)
+        if e != e1 or f != f1:
+            raise Fail('ngravevery=1 changes the energies or a dump of the default')
+        out.append('k=1: %d rows, %d dumps, the bytes of the default' % (len(e1), len(f1)))
+        d4, e4, f4 = go('k4', ngravevery=4)
+        if f4 == f1:
+            raise Fail('ngravevery=4 gave the bytes of k=1: nothing was predicted')
+        nc, npr, err = counts(d4)
+        drift = max(abs(x[4] - e1[0][4]) for x in e4) / abs(e1[0][4])
+        if npr == 0 or drift > 1e-3:
+            raise Fail('k=4: %d steps predicted, the energy moves by %.2e of the total (limit 1e-3)' % (npr, drift))
+        out.append('k=4: gravity found in %d steps and predicted in %d (largest error %.1e), energy kept to %.1e' % (nc, npr, err, drift))
+        for tag, kw in (('t4', dict(threads=4)), ('noint', dict(env={'SPHGPU_NOINT': '1'})), ('check', dict(env={'SPHGPU_INTCHECK': '1'})), ('gravfirst', dict(env={'SPHGPU_GRAVFIRST': '1'}))):
+            d, e, f = go('k4' + tag, ngravevery=4, **kw)
+            if e != e4 or f != f4:
+                raise Fail('k=4 with %s does not give the bytes of k=4 with the defaults' % tag)
+        out.append('the same bytes with 4 threads, without the integration on the device, with its check and with the gravity before the forces')
+        n = [counts(go('tol%d' % i, ngravevery=16, gravevtol=t)[0]) for i, t in enumerate(('1.d-2', '1.d-3', '1.d-5'))]
+        if not n[0][0] <= n[1][0] < n[2][0]:
+            raise Fail('a smaller gravevtol does not find the gravity more often: %s' % n)
+        out.append('k=16 (made 4 with cn1=0.15): gravity found in %d, %d and %d steps with gravevtol 1e-2, 1e-3 and 1e-5' % tuple(x[0] for x in n))
+        # a star at rest
+        d, e, f = go('rest', n=1000, nrelax=1, trelax='0.2d0', treloff='4.d0', tf=60, dtout='1.d30', alpha='0.1d0', beta='0.2d0', cn1='0.3d0', ngravevery=16)
+        r = [x for x in e if x[0] > 8]
+        gain = max(abs(x[4] / r[0][4] - 1) for x in r)
+        if 'ngravevery*cn1 is at most 0.6 (a star gains energy with more): ngravevery=2' not in open(os.path.join(d, 'log0.sph'), errors='replace').read():
+            raise Fail('ngravevery=16 with cn1=0.3 is not made 2, or log0.sph does not say so')
+        if gain > 5e-4:
+            raise Fail('a star at rest, k=2: its energy moves by %.1e of the total in %d steps (limit 5e-4)' % (gain, len(r)))
+        out.append('a star at rest keeps its energy to %.1e for %d steps (k=16, made 2)' % (gain, len(r)))
+        long = dict(tf=12, dtout='1.d30', ngravevery=3)
+        d, e, f = go('long', **long)
+        ck = os.path.join(d, 'restartrad.sph')
+        if not os.path.exists(ck):
+            raise Fail('the run of %d rows wrote no checkpoint (it needs more than 1000 steps)' % len(e))
+        shutil.copy(ck, os.path.join(ctx.dir('ge_restart'), 'restartrad.sph'))
+        d, e, g = go('restart', **long)
+        if not same(f[-1][1], g[-1][1]):
+            raise Fail('the last dump of the run that starts from the checkpoint of step 1000 differs from the one of the run that went on')
+        out.append('k=3: the run started from the checkpoint of step 1000 gives the last dump of the run that went on')
+        # a black hole that swallows gas (reat): the forces made again after it are not the predicted ones, which are of the particles as they were
+        def eat(k):
+            d = ctx.dir('ge_eat%d' % k)
+            open(os.path.join(d, 'star.sph'), 'wb').write(f1[-1][1])
+            p, e = run(ctx.exe, d, np=1, **dict(base, init="'hyp'", startfile1="'star.sph'", mbh='1d0', e0='1d0', rp='0.2d0', sep0='0.6d0', reat='0.1d0', tf=0.5, dtout=0.1, ngravevery=k))
+            f = dumps(d)
+            if p.returncode != 0 or not f:
+                raise Fail('the run with a black hole stopped (k=%d)\n%s' % (k, (p.stdout + p.stderr)[-800:]))
+            etot = [float(x[4]) + sum(float(v) for v in x[7:10]) for x in (l.split() for l in open(e)) if len(x) == 10]      # (with what was swallowed)
+            tm, part = read_dump(os.path.join(d, f[-1][0]))
+            return len(part), part[-1][5:8], max(abs(v - etot[0]) for v in etot) / abs(etot[0]), d
+        n1, v1, r1, d = eat(1)
+        n4, v4, r4, d = eat(4)
+        npr = counts(d)[1]
+        dv = math.sqrt(sum((a - b) ** 2 for a, b in zip(v1, v4)) / sum(a * a for a in v1))
+        if npr == 0 or r4 > 1e-2 or dv > 1e-2:
+            raise Fail('a black hole that swallows gas, k=4: %d steps predicted, the energy moves by %.2e (%.2e with k=1), its velocity differs by %.2e' % (npr, r4, r1, dv))
+        out.append('with a black hole that swallows gas (%d particles left) the energy is kept to %.1e (%.1e with k=1) and its velocity agrees to %.1e' % (n4, r4, r1, dv))
+        db, eb, fb = go('block1', nblock=1)
+        dk, ek, fk = go('block4', nblock=1, ngravevery=4)
+        if ek != eb or fk != fb or 'ngravevery>1 is not used' not in open(os.path.join(dk, 'log0.sph'), errors='replace').read():
+            raise Fail('with block steps ngravevery=4 changes a bit, or log0.sph does not say that it is not used')
+        out.append('block steps turn it off')
+        for tag, kw, text in (('0', dict(ngravevery=0), 'ngravevery must be from 1 to 16'), ('17', dict(ngravevery=17), 'ngravevery must be from 1 to 16'),
+                              ('neg', dict(ngravevery=4, gravevtol='-1.d0'), 'gravevtol must not be negative')):
+            p, e = run(ctx.exe, ctx.dir('ge_bad%s' % tag), np=1, **dict(base, **kw))
+            if (os.path.exists(e) and os.path.getsize(e) > 0) or text not in p.stdout + p.stderr:
+                raise Fail('%s was not refused with its message\n%s' % (kw, (p.stdout + p.stderr)[-500:]))
+        out.append('0, 17 and a negative gravevtol are refused')
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the gravity found every k steps: ' + '; '.join(out)
+
 TESTS = {
     'virial':           t_virial,
     'energy':           t_energy,
@@ -2718,6 +2833,7 @@ TESTS = {
     'gpu_hostpath':     t_gpu_hostpath,
     'gpu_integ':        t_gpu_integ,
     'gpu_rebuild':      t_gpu_rebuild,
+    'gravity_every':    t_gravity_every,
     'guard_ngravprocs': t_guard_ngravprocs,
     'guard_room':       t_guard_room,
     'startfiles':       t_startfiles,

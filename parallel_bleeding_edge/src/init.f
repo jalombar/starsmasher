@@ -750,6 +750,7 @@ c      end
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
      $     ngravtree,ngravtreeauto,treeacc,nleafgrav,ngravoverlap,ngravrebuild,
+     $     ngravevery,gravevtol,
      $     internal_energy_fraction,
      $     ngravbal,
      $     startfile3,binaryfile,triplefile,bpbhfile,
@@ -860,6 +861,8 @@ c     set some default values, so that they don't necessarily have to be set in 
       nleafgrav=24 ! most particles in a leaf of the gravity tree (ngravtree=1 or 2; at most 32 for 2, a leaf being one warp of the gpu); the particles of a leaf share one Taylor series of the far field
       ngravoverlap=-1 ! 1 lets the gpus work while the cpus do something else, 0 does not; -1: 1, except for the direct sum on more than one gpu (ngravprocs>1 or ngpuperrank not 1), where it costs a little.  ngravtree=0: the far tiles start on the gpus before the smoothing lengths are solved; the result differs from 0 in the last bits of the force.  ngravtree=2: the visit of the tree is queued when the tree is made and collected after the pair loop; the same bits as 0.  Not used with nblock=1 for ngravtree=0, or with ngravtree=1
       ngravrebuild=1 ! ngravtree=1 or 2: how often the structure of the gravity tree (which particles share a node, and which node is the parent of which) is made, in steps.  1: every step, the default: the option is off unless it is written in sph.input, because it is faster only with few cpu threads for each gpu (see below) and changes the last digits.  k from 2 to 16: every k steps; in between the old structure is used with the positions, masses and smoothing lengths of the step (the sizes and moments of the nodes are made again each step, so the nodes only get less compact: more of them are opened, the accuracy of treeacc is kept).  The steps of a cycle use the structure made in its first one, at most k-1 steps old.  The structure is also made at the first step after the checkpoint restartrad.sph is written (every 1000 steps), so a run that goes on and one that starts from that file give the same bits; the result does not depend on how often out*.sph are written.  The result differs from k=1 in the last digits of the forces, and does not depend on the number of threads, the gpus or ngravoverlap.  It makes the step of the gpu shorter only where the cpus are what the gpu waits for, that is with few threads for each gpu: the whole collision of two Suns was 19% shorter with 8 threads on an H100 and on an L40S, and the same within 1% with 63 threads on an H100.  -1: automatic, 16 for the tree on the gpus (ngravtree=2) with at most 32 threads for each gpu and 1 otherwise, written in log0.sph; the result then depends on the number of threads only through that limit.  Not used with block steps (nblock=1) or the direct sum (ngravtree=0), which give 1
+      gravevtol=1.d-3 ! ngravevery>1 only: the gravity is calculated again as soon as the relative error of the prediction (root mean square) is expected to be larger than this.  0: no such limit
+      ngravevery=1 ! the gravity is calculated at most once every ngravevery steps, from 1 (the default: at every step) to 16, and in between it is predicted by extrapolating its last two values linearly in time.  ngravevery*cn1 is at most 0.6, because a star at rest gains energy when the same prediction is used for longer: a larger value is reduced, and log0.sph says so.  Not used with block steps, with nrelax>=2 or without gravity (gravrate.f90)
       teq=100d0 ! background temperature the cooling relaxes towards, in K.  Only used when ncooling>0
       tjumpahead=1d30 ! time after which a wide orbit is skipped rather than integrated, by advancing it analytically around the Kepler two-body solution.  The default never fires; any other value is honoured
       ndtoutafter=100 ! once a jump-ahead run (automatic jumping on) has lost its star, leaving a point mass as the only body, run on for this many dtout and stop, unless tf comes first
@@ -977,6 +980,8 @@ c     own range of particles
       if(ngravbal.ne.0 .and. ngravbal.ne.1) stop 'init: ngravbal must be 0 or 1'
       if(ngravoverlap.lt.-1 .or. ngravoverlap.gt.1) stop 'init: ngravoverlap must be -1, 0 or 1'
       if(ngravrebuild.eq.0 .or. ngravrebuild.lt.-1 .or. ngravrebuild.gt.16) stop 'init: ngravrebuild must be -1 or from 1 to 16'
+      if(ngravevery.lt.1 .or. ngravevery.gt.16) stop 'init: ngravevery must be from 1 to 16'
+      if(gravevtol.lt.0.d0) stop 'init: gravevtol must not be negative'
 c     ngravtree=-1 (automatic): which of 0, 1 and 2 is used is decided in gravtree_auto, called by the first gravquant, when the number of
 c     particles is known; here only whether there is a gpu that can walk the tree is found (ngravgpuok, in the block below)
       ngravgpuok=0
@@ -1487,6 +1492,7 @@ c     (these make the particles themselves)
 ************************************************************************
       subroutine lfstart
 c     prepare for first leap-frog iteration
+      use gravrate_mod, only: gr_forget
       include 'starsmasher.h'                                          
       integer i,nnotfinite!,status(mpi_status_size)
 
@@ -1515,6 +1521,7 @@ c     it finds no h for a particle, or reads outside its arrays)
       if(nnotfinite().gt.0) call notfinite('the state that the integration starts from')
 
       call gravquant   ! must call for inital set up
+      call gr_forget
       call rho_and_h
       if(ngr.ne.0) call gravforce
       call uvdots                ! evaluate udot and accelerations at half-timestep
