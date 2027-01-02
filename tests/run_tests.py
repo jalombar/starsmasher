@@ -3492,12 +3492,13 @@ def t_gpu_error(ctx):
     ngpusph=7, with the tree of the gravity made by the device too (ngravdevtree=1), with single precision and the particles that stay on the device (ngpusphprec=2), without them (SPHGPU_NOKEEP=1), with a
     gravity that is predicted in most steps (ngravevery=4), and with a room for the lists that had to grow (SPHGPU_MANYROOM).  log0.sph must say that the CPUs have taken over, and the steps, the
     energies and the last positions must be those of the run without the error, but for the rounding: the gravity too is that of the particles of each step.
+    SPHGPU_LATEERROR=40 makes the error come when the GPU has already gone on with the next step.  The neighbour lists of this one are lost then, and the run must stop and say so.
     """
     if not ctx.exe:
         raise Fail('no GPU executable')
     base = dict(POLY, nrelax=0, tf=1, dtout=1, n=4000, ngravtree=2, nleafgrav=24, ngpusph=7)
     fast = dict(ngravdevtree=1, ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
-    names_env = ('SPHGPU_ERROR', 'SPHGPU_NOKEEP', 'SPHGPU_MANYROOM')
+    names_env = ('SPHGPU_ERROR', 'SPHGPU_LATEERROR', 'SPHGPU_NOKEEP', 'SPHGPU_MANYROOM')
     saved = {k: os.environ.get(k) for k in names_env}
     def go(tag, env, **kw):
         for k in names_env:
@@ -3505,6 +3506,8 @@ def t_gpu_error(ctx):
         os.environ.update(env)
         d = ctx.dir('ger_' + tag)
         p, e = run(ctx.exe, d, np=1, **dict(base, **kw))
+        if 'SPHGPU_LATEERROR' in env:
+            return p
         f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
         if p.returncode != 0 or not f:
             raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
@@ -3523,6 +3526,11 @@ def t_gpu_error(ctx):
                 if abs(len(a[0]) - len(b[0])) > 1 or de > 3e-4 or dx > 1e-2:
                     raise Fail('%s, an error in the %s: %d steps instead of %d, energies within %.1e (limit 3e-4), positions within %.1e (limit 1e-2)' % (tag, name, len(b[0]), len(a[0]), de, dx))
                 out.append('%s, %s: energies within %.1e, positions within %.1e' % (tag, name, de, dx))
+        for tag, kw in (('double', {}), ('fast', fast)):
+            p = go(tag + '_late', {'SPHGPU_LATEERROR': '40'}, **kw)
+            if p.returncode == 0 or 'the neighbour lists are not on the GPU either' not in p.stdout + p.stderr:
+                raise Fail('%s, an error after the GPU has gone on: return code %d instead of a stop with a message\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        out.append('with an error after the next step has begun the run stops')
     finally:
         for k, v in saved.items():
             if v is None:
@@ -3530,6 +3538,77 @@ def t_gpu_error(ctx):
             else:
                 os.environ[k] = v
     return 'the CPUs go on after an error of the GPU: ' + '; '.join(out)
+
+def t_gpu_late(ctx):
+    """The results do not depend on which stream of the GPU is the faster.
+
+    late_streams.cpp is compiled and loaded before the program (LD_PRELOAD): it makes a stream of the GPU late, with a function that sleeps before some of its kernels and copies.  Where a wait for
+    another stream is missing the results then have other bits, or the GPU stops with an error or never; without this it may happen once in very many runs.  An unrelaxed polytrope is run with the SPH in double
+    precision, so again as on a GPU with fast double precision (SPHGPU_FASTDP=1) and in single precision, both with particles left to the CPU (SPHGPU_FLAGMOD), and with all the options for one GPU,
+    with the gravity in every step and in one of four, with particles left to the CPU and solves made again (SPHGPU_NOROOM), and with a first tree of the gravity that does not fit and is made again
+    (STARSMASHER_TREE_NODES): that gravity is the CPU's, which gives it back to the GPU for the steps that predict it, and the copy must be over before it is read.  Each of these is run with each of its
+    streams late, and with all: the dumps and the energies must be the bytes of the run without delays.
+    With particles left to the CPU the sort of the terms of the forces is queued before their keys are known, and is not used: it must end before the keys change, or it writes out of its arrays.
+    This is seen when they would change between its count and its passes, so in these runs the passes are also made late (LATE_KERNEL); and with 8190 particles, 254 more than a multiple of 256: the
+    entries without a key are then nearly the last ones of the first pass, which takes 8 bits, and those in excess reach beyond the end.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    cxx = shutil.which(os.environ.get('CXX', 'g++'))
+    if not cxx:
+        raise Skip('no C++ compiler')
+    lib = os.path.join(ctx.dir('glt_lib'), 'late_streams.so')
+    q = sh([cxx, '-std=c++11', '-shared', '-fPIC', '-O1', '-o', lib, os.path.join(ROOT, 'tests', 'late_streams.cpp'), '-ldl'], check=False)
+    if q.returncode != 0:
+        raise Skip('late_streams.cpp does not compile here: ' + (q.stderr or q.stdout)[-300:])
+    slow_exe = os.path.join(ctx.dir('glt_exe'), 'late_gpu_sph')
+    open(slow_exe, 'w').write('#!/bin/sh\nLD_PRELOAD="%s" exec "%s"\n' % (lib, os.path.abspath(ctx.exe)))
+    os.chmod(slow_exe, 0o755)
+    base = dict(POLY, nrelax=0, tf=0.3, dtout=0.15, n=4000, ngravtree=2, nleafgrav=24, ngpusph=7)
+    fast = dict(ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2, ngravdevtree=1, ngravrebuild=-1)
+    cases = [('double', {}, {}), ('double_fastdp', {'SPHGPU_FASTDP': '1', 'SPHGPU_FLAGMOD': '50'}, dict(n=8200)),
+             ('single_pairs', {'SPHGPU_FLAGMOD': '50'}, dict(n=8200, ngpusphprec=1)),
+             ('fast', {}, fast), ('fast_every4', {}, dict(fast, ngravevery=4)), ('fast_left', {'SPHGPU_FLAGMOD': '1000', 'SPHGPU_NOROOM': '9'}, dict(fast, ngravevery=4)),
+             ('fast_again', {'STARSMASHER_TREE_NODES': '200'}, dict(fast, ngravevery=4, ngravbal=1))]
+    names_env = ('SPHGPU_FASTDP', 'SPHGPU_FLAGMOD', 'SPHGPU_NOROOM', 'STARSMASHER_TREE_NODES', 'LATE_STREAMS', 'LATE_SEED', 'LATE_KERNEL')
+    saved = {k: os.environ.get(k) for k in names_env}
+    def go(tag, exe, env, kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('glt_' + tag)
+        try:
+            p, e = run(exe, d, np=1, timeout=300, **dict(base, **kw))
+        except subprocess.TimeoutExpired:      # (a kernel can wait for ever for another that got the wrong work)
+            raise Fail('%s: the run did not end in 300 s' % tag)
+        f = sorted(f for f in os.listdir(d) if (f.startswith('out') or f in ('restartrad.sph', 'energy0.sph')) and f.endswith('.sph'))
+        if p.returncode != 0 or len(f) < 3:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        m = re.search(r'^late_streams: (\d+) kernels;(.*)$', p.stderr, re.M)
+        return [(x, open(os.path.join(d, x), 'rb').read()) for x in f], [int(c.split(':')[0]) for c in m.group(2).split() if not c.endswith(':0')] if m and int(m.group(1)) > 0 else []
+    out = []
+    try:
+        for tag, env, kw in cases:
+            a, _ = go(tag, ctx.exe, env, kw)
+            b, streams = go(tag + '_all', slow_exe, dict(env, LATE_STREAMS='all'), kw)
+            if not streams:
+                raise Skip('the kernels of this executable cannot be made late (is the CUDA library linked in it, or a new version of it?)')
+            for s in ['all'] + streams + (['sort'] if 'n' in kw else []):
+                if s == 'sort':
+                    b, _ = go(tag + '_sort', slow_exe, dict(env, LATE_KERNEL='RadixSortOnesweep'), kw)
+                elif s != 'all':
+                    b, _ = go('%s_%d' % (tag, s), slow_exe, dict(env, LATE_STREAMS=str(s), LATE_SEED=str(s)), kw)
+                other = [x[0] for x, y in zip(a, b) if x != y] if len(a) == len(b) else ['the number of dumps']
+                if other:
+                    raise Fail('%s: with %s late other bytes in %s' % (tag, {'all': 'all the streams', 'sort': 'the sorts'}.get(s, 'the stream %s' % s), ', '.join(other)))
+            out.append('%s: %d' % (tag, len(streams)))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the same bytes with each stream late, and with all of them (the streams of each case: %s)' % ', '.join(out)
 
 def t_point_mass(ctx):
     """With the tree the gravity of a point particle (a black hole) is a direct sum over all the particles, on the CPUs and on the GPU.
@@ -4072,6 +4151,7 @@ TESTS = {
     'gpu_devtree':      t_gpu_devtree,
     'gpu_keep':         t_gpu_keep,
     'gpu_error':        t_gpu_error,
+    'gpu_late':         t_gpu_late,
     'gravity_every':    t_gravity_every,
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,

@@ -252,6 +252,10 @@ something changed.  These tell you whether the answer is right.
      - After an error of the GPU in the middle of a run (``SPHGPU_ERROR``) the CPUs go
        on, ``log0.sph`` says so, and the results are those of the run without the error
        except for roundoff.
+   * - ``gpu_late``
+     - The bytes do not change when one of the streams of the GPU, or all of them, are
+       late: a library that is loaded before the program (``late_streams.cpp``) delays
+       them.
    * - ``gravity_every``
      - ``ngravevery = k`` calculates the gravity at most once every ``k`` steps and
        predicts it in between: ``k = 1`` gives the bytes of the default; with a larger
