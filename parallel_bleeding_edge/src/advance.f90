@@ -127,7 +127,7 @@
       use gpusph_mod, only: gw_tree,gv_ok,gv_done,gw_enout,gw_vkept,gw_dlate,gi_pending,gi_hash,gi_fresh,gi_go,gi_drop,gi_allowed,&
            gi_sdev,gi_vold,gi_vsync,gi_shere,gi_wanted
       use enout_early_mod, only: eo_ready
-      use gravrate_mod, only: gr_pred
+      use gravrate_mod, only: gr_pred,gr_row
       use velpred_mod, only: vp_begin,vp_on,vp_n,vp_b,vp_c,vpax,vpay,vpaz,vqax,vqay,vqaz
       include 'starsmasher.h'
       include 'mpif.h'
@@ -402,7 +402,9 @@
 
 !     output stuff to standard output (for log file) each iteration:
 !	  if(myrank.eq.0)
+      gr_row=ngravevery.gt.1 .and. ngr.ne.0
       call enout(.true.)
+      gr_row=.false.
 !     (the temperatures that the GPU made for the pressure are those of the u and rho of this moment)
       if(tmemo_all) then
          tmemo_all=.false.

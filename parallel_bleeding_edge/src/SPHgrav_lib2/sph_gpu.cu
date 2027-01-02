@@ -53,6 +53,7 @@
 // grav_tree_gpu.cu: the device and the results of the last visit of the tree of the gravity (for the integration on the device, see IntState)
 extern "C" void *gpu_tree_gind_();
 extern "C" int gpu_tree_dev_(void **out, int *n, int *early, void **ev);
+extern "C" int gpu_tree_again_();
 extern "C" void gpu_tree_leave_(int on);
 extern "C" void gpu_tree_bring_();
 extern "C" void gpu_tree_ahead_(const long long id);
@@ -2237,7 +2238,7 @@ __global__ void __launch_bounds__(SGTHR, SG_BLK) k_solve_sg(View V)
 // one thread for each sum adds its terms in the order of the index.  So the results are the bits that the CPU gives.  The blocks take the particles that k_solve put in manyq until there are no more.
 // What a block cannot do (more than MCAP candidates, no room left for the list, a solve that does not end) stays as k_solve left it, with flag=1 for the CPU.
 // PL: the forces are made here from the places on the curve (View::lplace, in single precision), so no bits of the CPU are asked for.  The candidates come in the order of the curve and need not be put
-// in that of the index, each thread adds its own terms, and there is room for twice as many.  The step waited for the longest of these particles, which now takes a third of the time.
+// in that of the index, each thread adds its own terms, and there is room for twice as many.  The step waited for the longest of these particles.
 constexpr int MTERM = 256;      // the terms of this many candidates are made, and then added
 constexpr int MBLK = 256;       // the blocks for each chunk of particles
 template <bool PL> struct ManySh
@@ -5870,17 +5871,21 @@ struct IntState
   bool early_queued = false;           // gpu_sph_forces_ has queued work after the forces: it must not wait for the whole stream
   long n_early = 0, n_dtmis = 0, n_eref = 0;
   // ngravevery>1 (gravrate.f90): in the steps between two calculations of the gravity the CPU predicts it from the last two, and so does the device, from its own copy of them: gh[] (the acceleration
-  // and the potential, 4 arrays of ghcap doubles, by particle), each with the number of the calculation it holds (-1: none).  There are three of them, so that the last two are still there when a
-  // calculation has been written that turns out not to be the final one.  gnev is the number of the last calculation (of this step's, if it makes one); ga1, ga2: the weights of the last two, for the
-  // prediction, or in a step that makes a calculation for the comparison with it (both 0: there is nothing to compare with).
-  // ghok: the CPU has said that the calculation is final, and has not taken it (gr_note): it stays when a call made in advance is dropped.
+  // and the potential of each particle), each with the number of the calculation it holds (-1: none).  There are three of them, so that the last two are still there when a
+  // calculation has been written that turns out not to be the final one.  gnev is the number of the last calculation (of this step's, if it makes one).  gline: there are two calculations (before
+  // this step's), and ga1, ga2 are their weights at the time of the step in the line through them, for the prediction, or in a step that makes a calculation for the comparison with it; gw: how many
+  // times the difference from the line is added to the acceleration of such a step.
+  // ghok: the CPU has said that the calculation is final (gr_note, gr_give): it stays when a call made in advance is dropped.
   int gevery = 1, gnev = 0;
-  double ga1 = 1.0, ga2 = 0.0;
-  double *gh[3] = {0, 0, 0};
+  bool gline = false;
+  double ga1 = 1.0, ga2 = 0.0, gw = 0.0;
+  float4 *gh[3] = {0, 0, 0};
   int ghid[3] = {-1, -1, -1};
   bool ghok[3] = {false, false, false};
   size_t ghcap = 0;
   int gslot(int id) const { return id < 0 ? -1 : ghid[0] == id ? 0 : ghid[1] == id ? 1 : ghid[2] == id ? 2 : -1; }
+  // (the oldest gives way)
+  int gfree() const { return ghid[0] <= ghid[1] && ghid[0] <= ghid[2] ? 0 : ghid[1] <= ghid[2] ? 1 : 2; }
   // the sums of that comparison (k_int_gerr), two for each block of GEB particles, written by the device to memory of the host
   double *ge = 0, *ged = 0;
   size_t gecap = 0;
@@ -5949,12 +5954,11 @@ struct IntK
   const double *mvx, *mvy, *mvz, *mgx, *mgy, *mgz;   // the sums of the forces (6 arrays of n)
   const double *gout;                                // the gravity in the order of the tree, 4 doubles for each
   const int *ginv;                                   // the particle (from 1) at every place of that order (gind of the CPU)
-  const double *g1, *g2;                             // grav=2: the gravity is ga1 * g1 + ga2 * g2 (4 arrays of gn doubles each, by particle)
-  double *gs;                                        // grav=1: where the gravity of this step is kept (the same layout), or 0
-  size_t gn;
+  const float4 *g1, *g2;                             // ngravevery>1: the last two calculations before this step (by particle), and the line through them, ga1 * g1 + ga2 * g2; or 0
+  float4 *gs;                                        // grav=1: where the gravity of this step is kept, or 0
   double *gd;                                        // the gravity and the potential by particle for the CPU (Direct), 4 arrays of gdn, or 0
   size_t gdn;
-  double ga1, ga2;
+  double ga1, ga2, gw;                               // (gw, grav=1: how many times the difference from the line is added to the acceleration)
   int drag;                                          // nrelax=1: the drag of relax.f
   double ospin, tdrag;
   const double *udot, *am, *hp, *divv;
@@ -6000,21 +6004,37 @@ __device__ __forceinline__ void int_drag(const IntK &K, double x, double y, doub
   a[1] = __dadd_rn(a[1], -__ddiv_rn(__dadd_rn(vy, -__dmul_rn(K.ospin, x)), K.tdrag));
   a[2] = __dadd_rn(a[2], -__ddiv_rn(vz, K.tdrag));
 }
+// ngravevery>1: the line through the last two calculations of the gravity at the time of this step, each operation as in gravrate.f90
+__device__ __forceinline__ void int_line(const IntK &K, int i, double *g)
+{
+  const float4 a = K.g1[i], b = K.g2[i];
+  const float p[4] = {a.x, a.y, a.z, a.w}, q[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+  for (int k = 0; k < 4; k++) g[k] = __dadd_rn(__dmul_rn(K.ga1, dbl_of(p[k])), __dmul_rn(K.ga2, dbl_of(q[k])));
+}
+// what the predicted steps before this one have lost, given back (gr_w in gravrate.f90).  f: the gravity as it is kept
+__device__ __forceinline__ void int_back(const IntK &K, int i, const float *f, double *g)
+{
+  double c[4];
+  int_line(K, i, c);
+#pragma unroll
+  for (int k = 0; k < 3; k++) g[k] = __dadd_rn(g[k], __dmul_rn(K.gw, __dadd_rn(dbl_of(f[k]), -c[k])));
+}
 // the gravity of the particle i (grav=1: at the place o of the tree), kept if it is wanted for the predictions: g[0..2], and the potential in g[3]
 __device__ __forceinline__ void int_grav(const IntK &K, int i, int o, double *g)
 {
-  if (K.grav == 2)
-  {
-    // (the prediction of the CPU, gr_predict in gravrate.f90)
-#pragma unroll
-    for (int k = 0; k < 4; k++) g[k] = __dadd_rn(__dmul_rn(K.ga1, K.g1[i + k * K.gn]), __dmul_rn(K.ga2, K.g2[i + k * K.gn]));
-  }
+  if (K.grav == 2) int_line(K, i, g);      // (gr_predict)
   else
   {
     const double2 a = ((const double2 *)K.gout)[2 * (size_t)o], b = ((const double2 *)K.gout)[2 * (size_t)o + 1];
     g[0] = a.x; g[1] = a.y; g[2] = b.x; g[3] = b.y;
-#pragma unroll
-    for (int k = 0; k < 4; k++) if (K.gs) K.gs[i + k * K.gn] = g[k];
+    if (K.gs)
+    {
+      // (gr_keep)
+      const float f[4] = {flt_rn(g[0]), flt_rn(g[1]), flt_rn(g[2]), flt_rn(g[3])};
+      K.gs[i] = make_float4(f[0], f[1], f[2], f[3]);
+      if (K.gw != 0.0) int_back(K, i, f, g);
+    }
   }
 }
 // ngravbal=1 (gravbal.f90, where the reasons are; the same operations in the same order, and the same bits): the gravity g of a particle with its correction |g|**2 (c + w x r)
@@ -6044,14 +6064,17 @@ __global__ void k_gbal(IntK K, const int *inv, const double *am, double *part, i
   for (int j = 0; j < GBR; j++)
   {
     const int i = min(i0 + 32 * j, K.n - 1);      // (past the end: a particle without mass)
-    double a[3];
-    if (K.grav == 2)
-#pragma unroll
-      for (int k = 0; k < 3; k++) a[k] = __dadd_rn(__dmul_rn(K.ga1, K.g1[i + k * K.gn]), __dmul_rn(K.ga2, K.g2[i + k * K.gn]));
+    double a[4];
+    if (K.grav == 2) int_line(K, i, a);
     else
     {
       const double2 p = ((const double2 *)K.gout)[2 * (size_t)inv[i]];
       a[0] = p.x; a[1] = p.y; a[2] = K.gout[4 * (size_t)inv[i] + 2];
+      if (K.gw != 0.0)
+      {
+        const float f[3] = {flt_rn(a[0]), flt_rn(a[1]), flt_rn(a[2])};
+        int_back(K, i, f, a);
+      }
     }
     m[j] = i0 + 32 * j < K.n ? am[i] : 0.0;
     r[j][0] = K.x[i]; r[j][1] = K.y[i]; r[j][2] = K.z[i];
@@ -6178,20 +6201,21 @@ __global__ void k_int_acc(IntK K)
   K.ax[i] = a[0]; K.ay[i] = a[1]; K.az[i] = a[2];
 }
 
-// ngravevery>1: a calculation of the gravity (gs) against the line through the two before it (g1, g2 with the weights a1, a2): the sums over the particles of the squared differences and of the squared
+// ngravevery>1: a calculation of the gravity (gs) against the line through the two before it (int_line): the sums over the particles of the squared differences and of the squared
 // accelerations.  A warp takes GEB particles and adds them as gr_keep does (gravrate.f90): 32 sums side by side, then two by two.  The CPU adds the blocks in order: the bits are its own
 enum { GEB = 1024 };
-__global__ void k_int_gerr(int n, size_t gn, const double *g1, const double *g2, const double *gs, double a1, double a2, double *out)
+__global__ void k_int_gerr(IntK K, double *out)
 {
   const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, l = threadIdx.x & 31;
-  if ((long long)b * GEB >= n) return;
+  if ((long long)b * GEB >= K.n) return;
   double e = 0.0, g = 0.0;
-  for (int i = b * GEB + l; i < n && i < (b + 1) * GEB; i += 32)
+  for (int i = b * GEB + l; i < K.n && i < (b + 1) * GEB; i += 32)
   {
-    const double x = gs[i], y = gs[i + gn], z = gs[i + 2 * gn];
-    const double dx = __dadd_rn(__dadd_rn(__dmul_rn(a1, g1[i]), __dmul_rn(a2, g2[i])), -x);
-    const double dy = __dadd_rn(__dadd_rn(__dmul_rn(a1, g1[i + gn]), __dmul_rn(a2, g2[i + gn])), -y);
-    const double dz = __dadd_rn(__dadd_rn(__dmul_rn(a1, g1[i + 2 * gn]), __dmul_rn(a2, g2[i + 2 * gn])), -z);
+    const float4 f = K.gs[i];
+    const double x = dbl_of(f.x), y = dbl_of(f.y), z = dbl_of(f.z);
+    double c[4];
+    int_line(K, i, c);
+    const double dx = __dadd_rn(x, -c[0]), dy = __dadd_rn(y, -c[1]), dz = __dadd_rn(z, -c[2]);
     e = __dadd_rn(e, __dadd_rn(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy)), __dmul_rn(dz, dz)));
     g = __dadd_rn(g, __dadd_rn(__dadd_rn(__dmul_rn(x, x), __dmul_rn(y, y)), __dmul_rn(z, z)));
   }
@@ -6995,10 +7019,10 @@ cudaError_t bal_queue(IntK &K, const int *inv, const Dev &d, cudaStream_t st)
   return cudaGetLastError();
 }
 
-// ngravevery>1: does the device hold the last two calculations of the gravity?
-bool int_grav_held(int n)
+// ngravevery>1: does the device hold the two calculations that the line of this step comes from?  (made: 1 if the step makes a calculation, which is then gnev, and the line comes from the two before it)
+bool int_grav_held(int n, int made)
 {
-  return g_it.gnev >= 2 && g_it.gslot(g_it.gnev) >= 0 && g_it.gslot(g_it.gnev - 1) >= 0 && (size_t)n <= g_it.ghcap;
+  return g_it.gline && g_it.gslot(g_it.gnev - made) >= 0 && g_it.gslot(g_it.gnev - made - 1) >= 0 && (size_t)n <= g_it.ghcap;
 }
 
 // SPHGPU_NOENDONE=1: the end of a step that stays on the device is made by the kernels one by one (the same bits)
@@ -7025,7 +7049,7 @@ int int_prepare(bool early)
   if (!why && A.ngrav == 2)
   {
     // the prediction: the device must hold the last two calculations
-    if (!int_grav_held(n)) why = 5;
+    if (!int_grav_held(n, 0)) why = 5;
   }
   else if (!why && A.ngrav)
   {
@@ -7034,6 +7058,8 @@ int int_prepare(bool early)
     tgind = (const int *)gpu_tree_gind_();
     if (!gpu_tree_dev_(&go, &nn, &e, &gev) || (!tgind && (!g_it.ginv_valid || g_it.ginv_n != n))) why = 5;
     g_it.gout = (const double *)go;
+    // (what the predicted steps have lost cannot be given back without the line)
+    if (g_it.gevery > 1 && g_it.gw != 0.0 && !int_grav_held(n, 1)) why = 5;
   }
   if (why) return why;
   Dev &d = g_dev[0];
@@ -7086,22 +7112,23 @@ int int_prepare(bool early)
       if (g_dir.st) cudaStreamSynchronize(g_dir.st);
       for (int k = 0; k < 3; k++) { g_it.ghid[k] = -1; g_it.ghok[k] = false; }
       g_it.ghcap = 0;
-      for (int k = 0; k < 3; k++) { dfree(g_it.gh[k]); dmalloc(g_it.gh[k], 4 * g_it.cap); }
+      for (int k = 0; k < 3; k++) { dfree(g_it.gh[k]); dmalloc(g_it.gh[k], g_it.cap); }
       g_it.ghcap = g_it.cap;
     }
-    K.gn = g_it.ghcap;
-    K.ga1 = g_it.ga1; K.ga2 = g_it.ga2;
-    if (A.ngrav == 2)
+    const int made = A.ngrav == 1;
+    if (int_grav_held(n, made))
     {
-      K.g1 = g_it.gh[g_it.gslot(g_it.gnev)]; K.g2 = g_it.gh[g_it.gslot(g_it.gnev - 1)];
+      K.g1 = g_it.gh[g_it.gslot(g_it.gnev - made)]; K.g2 = g_it.gh[g_it.gslot(g_it.gnev - made - 1)];
+      K.ga1 = g_it.ga1; K.ga2 = g_it.ga2;
+      if (made) K.gw = g_it.gw;
     }
-    else
+    if (made)
     {
       // (the oldest of the three gives way; a call that is made again for the same calculation, like the one at the end of the step, writes the same numbers in the same place)
       int s = g_it.gslot(g_it.gnev);
       if (s < 0)
       {
-        s = g_it.ghid[0] <= g_it.ghid[1] && g_it.ghid[0] <= g_it.ghid[2] ? 0 : g_it.ghid[1] <= g_it.ghid[2] ? 1 : 2;
+        s = g_it.gfree();
         g_it.ghok[s] = false;
       }
       K.gs = g_it.gh[s];
@@ -7190,9 +7217,9 @@ int int_prepare(bool early)
     CK(cudaEventRecord(g_dir.evA, st));
     CK(cudaStreamWaitEvent(g_dir.st, g_dir.evA, 0));
     g_it.gen = 0;
-    if (K.gs && (g_it.ga1 != 0.0 || g_it.ga2 != 0.0) && g_it.gslot(g_it.gnev - 1) >= 0 && g_it.gslot(g_it.gnev - 2) >= 0)
+    if (K.gs && K.g1)
     {
-      // (what it reads is not written before two more calculations)
+      // (what it reads is not written before the next calculation)
       const int nb = nblocks(n, GEB);
       if ((size_t)nb > g_it.gecap)
       {
@@ -7206,7 +7233,7 @@ int int_prepare(bool early)
         if (!g_it.evE) CK(cudaEventCreateWithFlags(&g_it.evE, cudaEventDisableTiming));
         g_it.gecap = c;
       }
-      k_int_gerr<<<nblocks(nb, 4), 128, 0, g_dir.st>>>(n, K.gn, g_it.gh[g_it.gslot(g_it.gnev - 1)], g_it.gh[g_it.gslot(g_it.gnev - 2)], K.gs, g_it.ga1, g_it.ga2, g_it.ged);
+      k_int_gerr<<<nblocks(nb, 4), 128, 0, g_dir.st>>>(K, g_it.ged);
       CK(cudaGetLastError());
       CK(cudaEventRecord(g_it.evE, g_dir.st));
       g_it.gen = nb;
@@ -8802,7 +8829,7 @@ extern "C"
       // the rest of the results straight to the arrays of the CPU too, if everything goes as it should: the copies that only the other way needs are left out, and made below when it does not
       // (g_eos.late: the gravity is queued behind the forces, below; a predicted one needs nothing)
       g_dir.now = g_dir.on && g_dir.ask && eos && (g_eos.late || g_it.arm.ngrav == 2) && useb && ndev == 1 && contig && !blocks && p0 == 1 && used[0] && nts[0] == nt && nt == n && g_fdev[0].acc2 && g_it.arm.armed &&
-                  g_it.arm.n == n && (g_it.arm.ngrav == 1 || (g_it.arm.ngrav == 2 && int_grav_held(n))) && (g_it.gevery == 1 || rate_enabled());
+                  g_it.arm.n == n && (g_it.arm.ngrav == 1 ? g_it.gevery == 1 || g_it.gw == 0.0 || int_grav_held(n, 1) : g_it.arm.ngrav == 2 && int_grav_held(n, 0)) && (g_it.gevery == 1 || rate_enabled());
       if (!g_dir.now) keep_bring();
       g_en.valid = false;
       g_en.can = g_kp.want && keep_enabled() && g_dir.now && ahead && g_bs.nflag == 0 && g_eos.hlist[0] == 0 && g_eos.hlist[1] == 0;
@@ -9545,13 +9572,16 @@ extern "C"
     g_it.ginv_valid = true;
   }
 
-  // ngravevery>1: every how many steps the gravity is calculated, the number of the last calculation (that of this step, if it makes one) and the two weights of the prediction (gravrate.f90)
-  void gpu_sph_int_grav_(int *every, int *nev, double *a1, double *a2)
+  // ngravevery>1: every how many steps the gravity is calculated, the number of the last calculation (that of this step, if it makes one), and the line of the step (gr_line, gr_a1, gr_a2 and gr_w in
+  // gravrate.f90)
+  void gpu_sph_int_grav_(int *every, int *nev, int *line, double *a1, double *a2, double *w)
   {
     g_it.gevery = *every;
     g_it.gnev = *nev;
+    g_it.gline = *line != 0;
     g_it.ga1 = *a1;
     g_it.ga2 = *a2;
+    g_it.gw = *w;
   }
 
   // ngravbal=1 (on): the net force and the net torque of the gravity are taken away from it
@@ -9584,15 +9614,30 @@ extern "C"
     g_it.gen = 0;
   }
 
-  // the gravity of the calculation nev (x y z of the acceleration, the potential), to the four columns of g (ld: their length)
-  void gpu_sph_int_gget_(int *n_, int *ld, int *nev, double *g)
+  // the gravity of the calculation nev (x y z of the acceleration and the potential of each particle), to g
+  void gpu_sph_int_gget_(int *n_, int *nev, float *g)
   {
     gpu_sph_int_gok_(nev);
-    const int s = g_it.gslot(*nev);
     cudaError_t e = cudaSetDevice(g_dev[0].id);
     if (e == cudaSuccess) e = cudaStreamSynchronize(g_dev[0].st);
-    for (int k = 0; k < 4 && e == cudaSuccess; k++) e = cudaMemcpy(g + (size_t)k * *ld, g_it.gh[s] + k * g_it.ghcap, (size_t)*n_ * 8, cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemcpy(g, g_it.gh[g_it.gslot(*nev)], (size_t)*n_ * sizeof(float4), cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) direct_stop("the last gravity", e);
+  }
+
+  // the same from g, if the device does not hold that calculation: the CPU made it, or made it again (gr_give).  (Without the room for it there is nothing to do: int_prepare makes that)
+  void gpu_sph_int_gput_(int *n_, int *nev, const float *g)
+  {
+    if (!g_it.enabled || g_dev.empty() || (size_t)*n_ > g_it.ghcap || g_it.gslot(*nev) >= 0) return;
+    const int s = g_it.gfree();
+    cudaError_t e = cudaSetDevice(g_dev[0].id);
+    // (what still reads that place)
+    if (e == cudaSuccess) e = cudaStreamSynchronize(g_dev[0].st);
+    if (e == cudaSuccess && g_dir.st) e = cudaStreamSynchronize(g_dir.st);
+    if (e == cudaSuccess) e = cudaMemcpy(g_it.gh[s], g, (size_t)*n_ * sizeof(float4), cudaMemcpyHostToDevice);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(0);      // (see copy_in)
+    if (e != cudaSuccess) direct_stop("the last gravity", e);
+    g_it.ghid[s] = *nev;
+    g_it.ghok[s] = true;
   }
 
   // on=1: the next forces make the pressure on the device if they can (see EosState); 2: they also have to start the gravity.  mu: the mean molecular weights; c: the constants in the order of EosPar; need, few, get, grav, after: see EosState
@@ -9760,7 +9805,8 @@ extern "C"
       }
       const bool same = n == g_it.n && nlow == g_it.nlow && nup == g_it.nup && memcmp(dt, &g_it.dt, 8) == 0 && memcmp(skin, &g_it.skin, 8) == 0 && *skiplist == g_it.skiplist &&
                         memcmp(hfloor, &g_it.hfloor, 8) == 0 && *nnopt == g_it.nnopt && *nselfg == g_it.nselfg && std::max(g_order.step, 0) == g_it.hold;
-      if (g_it.check)
+      // (a visit of the gravity that had to be made again: the device went on from results that were not the final ones, the sums say so and the call is dropped)
+      if (g_it.check && !gpu_tree_again_())
       {
         CK(cudaStreamSynchronize(d.st));
         if (!same) { fprintf(stderr, "StarSmasher (SPHGPU_INTCHECK): the call made in advance assumed other arguments than the call that collects it\n"); fflush(stderr); abort(); }

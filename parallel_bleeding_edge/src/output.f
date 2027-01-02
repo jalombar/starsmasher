@@ -725,6 +725,7 @@ c     particle to reach a minimum or maximum, as the plain loop gave)
       use omp_utils
       use enout_early_mod
       use gpusph_mod, only: gi_sdev
+      use gravrate_mod, only: gr_row,gr_epot
       include 'starsmasher.h'
       include 'mpif.h'
       real*8 xcm1,ycm1,zcm1,xcm2,ycm2,zcm2,am1,am2
@@ -919,6 +920,8 @@ c     old way, so it runs only when there is something to report
 
       if(myrank.eq.0) then
 
+c     (ngravevery>1: the potential energy of a step whose gravity was predicted)
+         if(gr_row) call gr_epot(t,epot)
          etot=epot+ekin+eint
 c     (the comparison is false for a NaN too)
          if(.not.(abs(etot).le.huge(etot))) call notfinite('the energies')
