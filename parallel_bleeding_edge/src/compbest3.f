@@ -212,21 +212,29 @@ c     iterate over component determination
          nchng=0
 c         if(t.gt.122) write(69,*)ncit,t
 
-         x1=x(irhomax1)
-         y1=y(irhomax1)
-         z1=z(irhomax1)
+c     (An empty component has no densest particle: its index is 0, and its
+c     centre is not used below because its mass is 0.)
+         if(irhomax1.gt.0) then
+            x1=x(irhomax1)
+            y1=y(irhomax1)
+            z1=z(irhomax1)
+         endif
 c         vx1=vx(irhomax1)
 c         vy1=vy(irhomax1)
 c         vz1=vz(irhomax1)
-         x2=x(irhomax2)
-         y2=y(irhomax2)
-         z2=z(irhomax2)
+         if(irhomax2.gt.0) then
+            x2=x(irhomax2)
+            y2=y(irhomax2)
+            z2=z(irhomax2)
+         endif
 c         vx2=vx(irhomax2)
 c         vy2=vy(irhomax2)
 c         vz2=vz(irhomax2)
-         x3=x(irhomax3)
-         y3=y(irhomax3)
-         z3=z(irhomax3)
+         if(irhomax3.gt.0) then
+            x3=x(irhomax3)
+            y3=y(irhomax3)
+            z3=z(irhomax3)
+         endif
 c         vx3=vx(irhomax3)
 c         vy3=vy(irhomax3)
 c         vz3=vz(irhomax3)
