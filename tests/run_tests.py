@@ -1795,6 +1795,56 @@ def t_gpu_sph(ctx):
             out.append('%s np=%d: %d rows, %d dumps' % (tag, np_, len(res['0'][0]), len(res['0'][1])))
     return 'ngpusph=0, 1 and 1 with the check give the same bits: ' + '; '.join(out)
 
+def t_gpu_search(ctx):
+    """The search of the neighbours on the GPU gives the bits of the CPU where the particles are far from even.
+
+    The 32 threads of a warp look for the neighbours of their particles together, so what one of them needs changes what the others visit.  Three snapshots are made from a polytrope: 'far', with
+    one particle in 200 moved to 2 to 4 radii of the star (their spheres reach a good part of it), 'clumps', with the 40, 150 and 400 particles nearest to three points drawn 5 times nearer to
+    them (some have more candidates than the GPU takes and are left to the CPU), and 'few', a star of 300 particles.  From each of them a few steps are made with the smoothing lengths and the lists of the CPUs (ngpusph=0), of the GPU (1) and of
+    the GPU with the check of every particle (ngpusphcheck=1), then with the forces on the GPU too, without and with the Verlet lists (3 and 7): the energies and the dumps of 1 must be those of 0,
+    and those of 7 the ones of 3.
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf='0.012d0', dtout='0.003d0')
+    def go(tag, start=None, **kw):
+        d = ctx.dir('gq_%s' % tag)
+        if start:
+            open(os.path.join(d, 'restartrad.sph'), 'wb').write(start)
+        p, e = run(ctx.exe, d, np=1, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], log
+    def moved(first, how):      # the snapshot with the positions that how(k, r) gives (r: the positions of all)
+        b = bytearray(first)
+        pos0, size = struct.unpack_from('<i', b, 0)[0] + 12, struct.calcsize(PART_FMT) + 8
+        x = [struct.unpack_from('<3d', b, pos0 + k * size) for k in range(struct.unpack_from('<i', b, 4)[0])]
+        for k, y in enumerate(how(x)):
+            struct.pack_into('<3d', b, pos0 + k * size, *y)
+        return bytes(b)
+    def far(x):
+        rng = random.Random(11)
+        return [[c * (rng.uniform(0.4, 0.8) / math.sqrt(sum(v * v for v in q)) if k % 200 == 0 else 1) for c in q] for k, q in enumerate(x)]
+    def clumps(x):
+        x = [list(q) for q in x]
+        for m, c in ((40, (0.1, 0.0, 0.0)), (150, (-0.05, 0.09, 0.0)), (400, (0.0, -0.05, 0.08))):
+            for k in sorted(range(len(x)), key=lambda k: sum((a - b) ** 2 for a, b in zip(x[k], c)))[:m]:
+                x[k] = [b + 0.2 * (a - b) for a, b in zip(x[k], c)]
+        return x
+    first = go('start')[1][0][1]
+    out = []
+    for name, start, kw in (('far', moved(first, far), {}), ('clumps', moved(first, clumps), {}), ('few', None, dict(n=300))):
+        res = {m: go('%s_%s' % (name, m), start, ngpusph=int(m[0]), ngpusphskin='0.05d0', **dict(kw, **({'ngpusphcheck': 1} if m == '1c' else {}))) for m in ('0', '1', '1c', '3', '7')}
+        if 'ngpusph: h, rho and neighbour lists on the GPU' not in res['1'][2]:
+            raise Fail('%s: log0.sph does not say that the smoothing lengths are solved on the GPU' % name)
+        for a, b in (('0', '1'), ('0', '1c'), ('3', '7')):
+            if res[a][0] != res[b][0] or res[a][1] != res[b][1]:
+                raise Fail('%s: ngpusph mode %s does not give the energies and the dumps of %s' % (name, b, a))
+        out.append('%s: %d dumps' % (name, len(res['0'][1])))
+    return 'the GPU gives the bits of the CPUs where the particles are far from even: ' + '; '.join(out)
+
 def t_gpu_forces(ctx):
     """ngpusph=3 (the pair sums of the forces on the GPU too) agrees with ngpusph=1, to the rounding of the sums.
 
@@ -3188,6 +3238,7 @@ TESTS = {
     'gravity_auto':     t_gravity_auto,
     'gravity_balance':  t_gravity_balance,
     'gpu_sph':          t_gpu_sph,
+    'gpu_search':       t_gpu_search,
     'gpu_forces':       t_gpu_forces,
     'gpu_ranks':        t_gpu_ranks,
     'gpu_resident':     t_gpu_resident,

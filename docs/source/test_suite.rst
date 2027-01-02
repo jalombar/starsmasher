@@ -120,6 +120,11 @@ something changed.  These tell you whether the answer is right.
        one rank and on several; a run with ``ngpusphcheck = 1`` finishes (the CPUs
        and the GPU agree particle by particle); the CPU build says in ``log0.sph``
        that it has no GPU code and gives the same bits.
+   * - ``gpu_search``
+     - The search for the neighbors on the GPU gives the bits of the CPUs where the
+       spacing of the particles is very uneven: a polytrope with some particles at 2 to
+       4 radii, one with three dense clumps, and a star of only 300 particles. With
+       ``ngpusph = 7`` the bits are those of ``ngpusph = 3``.
    * - ``gpu_forces``
      - ``ngpusph = 3`` (the pair sums of the forces on the GPU too) agrees with
        ``ngpusph = 1`` to the rounding of the sums, with shared and with block
