@@ -2388,6 +2388,14 @@ struct Direct
   int sfn = 0;
   bool zeta = false;                    // zeta has been cleared (nothing writes anything else in it)
   long n_step = 0, n_undo = 0;
+  // The state at the start of the next step's forces (gpu_sph_state_).  When the device has gone on with the right dt it has made the corrector of this step and the predictor of the next, which
+  // the CPU would make again; if nothing reads the particles between the two (no output, no checkpoint: gi_state in gpusph.f90 knows), the CPU makes neither and the arrays of the device come to
+  // it.  The accelerations, du/dt, uijmax and the gravity of this step are then not wanted either: held says that their copies wait to know (direct_rest queues them).
+  // SPHGPU_NOSTATE=1 turns it off (the same bits)
+  double *sv[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};      // x y z, vx vy vz u, vxo vyo vzo uo
+  bool st_on = false, held = false, st_got = false;      // st_got: the state is on its way, and the CPU has not waited for all of it
+  cudaEvent_t evPos = 0, evAll = 0;     // on the CPU: the positions / all of it
+  long n_state = 0;
 };
 Direct g_dir;
 
@@ -2405,14 +2413,42 @@ void direct_look(const double *hp, const double *rho, const int *nn)
   cudaEvent_t *e[] = {&g_dir.evP, &g_dir.evA, &g_dir.evV, &g_dir.evW, &g_dir.evG};
   for (size_t k = 0; k < sizeof e / sizeof e[0]; k++) CK(cudaEventCreateWithFlags(e[k], cudaEventDisableTiming));
   g_dir.on = true;
+  if (getenv("SPHGPU_NOSTATE")) return;
+  for (int k = 0; k < 11; k++)
+    if (!g_dir.sv[k] || !is_pinned(g_dir.sv[k], g_dir.nmax * 8)) return;
+  CK(cudaEventCreateWithFlags(&g_dir.evPos, cudaEventDisableTiming));
+  CK(cudaEventCreateWithFlags(&g_dir.evAll, cudaEventDisableTiming));
+  g_dir.st_on = true;
+}
+
+// an error in the copies of what only the device has: the run cannot go on
+void direct_stop(const char *what, cudaError_t e)
+{
+  fprintf(stderr, "StarSmasher (SPH on the GPU): error in the copies of %s to the CPU: %s\n", what, cudaGetErrorString(e));
+  fflush(stderr);
+  exit(EXIT_FAILURE);
+}
+
+// waits for the state of the next step, or for its positions only
+void state_here(bool all)
+{
+  if (!g_dir.st_got) return;
+  const cudaError_t e = cudaEventSynchronize(all ? g_dir.evAll : g_dir.evPos);
+  if (e != cudaSuccess) direct_stop("the state", e);
+  if (!all) return;
+  g_dir.st_got = false;
+  g_dir.got = false;
+  g_dir.now = false;
 }
 
 // nothing is on its way to the arrays of the CPU any more
 void direct_quiet()
 {
+  state_here(true);
   if (g_dir.st) cudaStreamSynchronize(g_dir.st);
   g_dir.got = false;
   g_dir.now = false;
+  g_dir.held = false;
 }
 
 bool fast_drain_enabled()
@@ -4054,7 +4090,10 @@ struct IntState
   // this one; hpa: the CPU's arrays (three of the last predictor, three of the one before); pa: the device's
   int vp = 1, vkept = 0;
   double vdt2 = 0.0;
-  double *hpa[6] = {0, 0, 0, 0, 0, 0}, *pa[6] = {0, 0, 0, 0, 0, 0};
+  double *hpa[6] = {0, 0, 0, 0, 0, 0}, *pa[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+  // (three sets of three arrays that take turns, so that the two that a predictor has read are still there after it: the CPU may want them, gpu_sph_vpget_.  ps: the set of the last predictor, of the one
+  // before, and the one to write; ptag: the step whose accelerations a set holds; vtag: the step that is being made)
+  int ps[3] = {0, 1, 2}, ptag[3] = {-9, -9, -9}, vtag = 0;
   size_t pacap = 0;
   double *hstp = 0;                    // pinned, as hst
   bool vseed = false;                  // pa is new
@@ -4120,6 +4159,7 @@ struct IntK
   double dth, dthnew, dt;
   const double *dtp;                                 // if not 0, where dt is on the device (dthnew is half of it)
   double *pa[6];                                     // nvpred=2 or 3: the accelerations of the last two predictors (0: nvpred=1)
+  double *pw[3];                                     // where those of this one go
   int vp, vkept;
   double vdt2;
   unsigned long long *hash;
@@ -4240,8 +4280,8 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
       {
         const double a2 = K.vkept ? K.pa[k][i] : 0.0, a3 = K.vkept ? K.pa[k + 3][i] : 0.0;
         g[k] = __dadd_rn(__dadd_rn(a1[k], __dmul_rn(b, __dadd_rn(a1[k], -a2))), __dmul_rn(c, __dadd_rn(a2, -a3)));
-        K.pa[k + 3][i] = a2;
-        K.pa[k][i] = a1[k];
+        K.pw[k][i] = a1[k];
+        if (!K.vkept) K.pa[k][i] = 0.0;
       }
       gx = g[0]; gy = g[1]; gz = g[2];
     }
@@ -4557,7 +4597,7 @@ int int_prepare(bool early)
     {
       cudaStreamSynchronize(st);
       g_it.pacap = 0;
-      for (int a = 0; a < 6; a++) { dfree(g_it.pa[a]); dmalloc(g_it.pa[a], g_it.cap); }
+      for (int a = 0; a < 9; a++) { dfree(g_it.pa[a]); dmalloc(g_it.pa[a], g_it.cap); }
       if (g_it.hstp) { cudaFreeHost(g_it.hstp); g_it.hstp = 0; }
       CK(cudaMallocHost((void **)&g_it.hstp, 6 * g_it.cap * sizeof(double)));
       g_it.pacap = g_it.cap;
@@ -4567,7 +4607,8 @@ int int_prepare(bool early)
     {
       cudaStreamSynchronize(st);
       for (int a = 0; a < 6; a++) memcpy(g_it.hstp + (size_t)a * n, g_it.hpa[a], (size_t)n * 8);
-      for (int a = 0; a < 6; a++) CK(cudaMemcpyAsync(g_it.pa[a], g_it.hstp + (size_t)a * n, (size_t)n * 8, cudaMemcpyHostToDevice, st));
+      for (int a = 0; a < 6; a++) CK(cudaMemcpyAsync(g_it.pa[3 * g_it.ps[a / 3] + a % 3], g_it.hstp + (size_t)a * n, (size_t)n * 8, cudaMemcpyHostToDevice, st));
+      for (int q = 0; q < 2; q++) g_it.ptag[g_it.ps[q]] = g_it.vtag - 1 - q;
     }
     g_it.vseed = false;
   }
@@ -4581,8 +4622,11 @@ int int_prepare(bool early)
     CK(cudaGetLastError());
     CK(cudaEventRecord(g_dir.evP, st));
     CK(cudaStreamWaitEvent(g_dir.st, g_dir.evP, 0));
-    CK(cudaMemcpyAsync(g_dir.udot, g_it.udot, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
-    CK(cudaMemcpyAsync(g_dir.uij, g_it.uij, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
+    if (!g_dir.st_on)
+    {
+      CK(cudaMemcpyAsync(g_dir.udot, g_it.udot, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
+      CK(cudaMemcpyAsync(g_dir.uij, g_it.uij, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
+    }
     CK(cudaMemcpyAsync(g_dir.divv, d.divv, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
     if ((size_t)n > g_dir.gcap)
     {
@@ -4641,17 +4685,40 @@ int int_prepare(bool early)
   {
     CK(cudaEventRecord(g_dir.evA, st));
     CK(cudaStreamWaitEvent(g_dir.st, g_dir.evA, 0));
+    g_dir.held = g_dir.st_on;
     const double *a[3] = {g_it.dax, g_it.day, g_it.daz};
-    for (int k = 0; k < 3; k++) CK(cudaMemcpyAsync(g_dir.vdot[k], a[k], (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
-    CK(cudaEventRecord(g_dir.evV, g_dir.st));
+    if (!g_dir.held)
+    {
+      for (int k = 0; k < 3; k++) CK(cudaMemcpyAsync(g_dir.vdot[k], a[k], (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
+      CK(cudaEventRecord(g_dir.evV, g_dir.st));
+    }
     CK(cudaMemcpyAsync(g_dir.g[3], g_dir.gd + 3 * g_dir.gcap, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
     CK(cudaEventRecord(g_dir.evW, g_dir.st));
-    for (int k = 0; k < 3; k++) CK(cudaMemcpyAsync(g_dir.g[k], g_dir.gd + (size_t)k * g_dir.gcap, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
-    CK(cudaEventRecord(g_dir.evG, g_dir.st));
+    if (!g_dir.held)
+    {
+      for (int k = 0; k < 3; k++) CK(cudaMemcpyAsync(g_dir.g[k], g_dir.gd + (size_t)k * g_dir.gcap, (size_t)n * 8, cudaMemcpyDeviceToHost, g_dir.st));
+      CK(cudaEventRecord(g_dir.evG, g_dir.st));
+    }
     g_dir.acc = f.acc;
     g_dir.got = true;
   }
   return 0;
+}
+
+// The copies that int_prepare left for later (Direct::held): somebody reads the particles at the end of this step
+cudaError_t direct_rest()
+{
+  if (!g_dir.held) return cudaSuccess;
+  g_dir.held = false;
+  const size_t bytes = (size_t)g_it.arm.n * 8;
+  double *o[5] = {g_dir.udot, g_dir.uij, g_dir.vdot[0], g_dir.vdot[1], g_dir.vdot[2]};
+  const double *a[5] = {g_it.udot, g_it.uij, g_it.dax, g_it.day, g_it.daz};
+  cudaError_t e = cudaSetDevice(g_dev[0].id);
+  for (int k = 0; k < 5 && e == cudaSuccess; k++) e = cudaMemcpyAsync(o[k], a[k], bytes, cudaMemcpyDeviceToHost, g_dir.st);
+  if (e == cudaSuccess) e = cudaEventRecord(g_dir.evV, g_dir.st);
+  for (int k = 0; k < 3 && e == cudaSuccess; k++) e = cudaMemcpyAsync(g_dir.g[k], g_dir.gd + (size_t)k * g_dir.gcap, bytes, cudaMemcpyDeviceToHost, g_dir.st);
+  if (e == cudaSuccess) e = cudaEventRecord(g_dir.evG, g_dir.st);
+  return e;
 }
 
 // The forces queued behind the smoothing lengths, before these are solved.  When the device goes on by itself (int_launch) it has all that the pair sums of the next step need as soon as its
@@ -4989,10 +5056,18 @@ void int_launch(double dt, double dthnew, const double *dtp)
   K.vxo = g_it.vxo; K.vyo = g_it.vyo; K.vzo = g_it.vzo; K.uo = g_it.uo;
   K.dth = A.dth; K.dthnew = dthnew; K.dt = dt; K.dtp = dtp;
   K.vp = g_it.vp; K.vkept = g_it.vkept; K.vdt2 = g_it.vdt2;
-  for (int a = 0; a < 6; a++) K.pa[a] = g_it.vp > 1 ? g_it.pa[a] : 0;
+  for (int a = 0; a < 6; a++) K.pa[a] = g_it.vp > 1 ? g_it.pa[3 * g_it.ps[a / 3] + a % 3] : 0;
+  for (int a = 0; a < 3; a++) K.pw[a] = g_it.vp > 1 ? g_it.pa[3 * g_it.ps[2] + a] : 0;
   K.hash = g_it.dhash;
   k_int_step<<<nblocks(n, 256), 256, 0, st>>>(K);
   CK(cudaGetLastError());
+  if (g_it.vp > 1)
+  {
+    const int w = g_it.ps[2];
+    if (!g_it.vkept) g_it.ptag[g_it.ps[0]] = g_it.vtag - 1;      // (zeros, as in the arrays of the CPU)
+    g_it.ptag[w] = g_it.vtag;
+    g_it.ps[2] = g_it.ps[1]; g_it.ps[1] = g_it.ps[0]; g_it.ps[0] = w;
+  }
   CK(cudaEventRecord(g_it.evK, st));
   CK(cudaStreamWaitEvent(g_it.sx, g_it.evK, 0));
   CK(cudaMemcpyAsync(g_it.hhash, g_it.dhash, sizeof(unsigned long long), cudaMemcpyDeviceToHost, g_it.sx));
@@ -5247,6 +5322,7 @@ extern "C"
       Dev &d = g_dev[0];
       FDev &f = g_fdev[0];
       CK(cudaSetDevice(d.id));
+      state_here(true);
       const size_t bytes = (size_t)n * 8;
       if (4 * bytes > g_estagecap || !g_estage)
       {
@@ -5362,9 +5438,10 @@ extern "C"
       {
         const double *da[] = {g_dir.vdot[0], g_dir.vdot[1], g_dir.vdot[2], g_dir.g[0], g_dir.g[1], g_dir.g[2], g_dir.g[3], g_dir.udot, g_dir.uij, g_dir.divv, g_dir.por2, g_dir.temp};
         for (size_t k = 0; k < sizeof da / sizeof da[0]; k++) arr.push_back(std::make_pair((const void *)da[k], g_dir.nmax * 8));
+        for (int k = 0; k < 11; k++) arr.push_back(std::make_pair((const void *)g_dir.sv[k], g_dir.nmax * 8));
       }
       pin_all(arr);
-      if (g_dir.got) direct_quiet();
+      if (g_dir.got && !(g_dir.st_got && adopt)) direct_quiet();      // (the state of this step may be on its way still: the call made in advance does not read it, and the work below waits for the positions)
       direct_look(hp, rho, nn);
       Phys ph;
       ph.dt = *dt; ph.hfloor = *hfloor; ph.nnopt = (double)*nnopt; ph.nselfg = *nselfg;
@@ -5415,6 +5492,7 @@ extern "C"
       // (the velocities and u for the forces are on the device already, packed, if the call made in advance did that: gpu_sph_fearly_ only says so)
       g_it.fe_ready = adopt && g_it.fe_pack && fastdrain;
       if (work && *work) (*work)();
+      state_here(true);
       g_rhoh_queued = false;
       if (fastdrain) drain_fast(g_dev[0], nown, nlow, ch, (nown + ch - 1) / ch, H, ltot, ierr, &nfl, &flagrec, g_fa.valid);
       else drain(nown, nlow, ch, H, ltot, ierr, &nfl, keepres ? &flagrec : 0);
@@ -5474,6 +5552,7 @@ extern "C"
       fprintf(stderr, "StarSmasher (SPH on the GPU): %s\n", e.what());
       *ierr = e.code;
       if (!g_dev.empty()) cudaSetDevice(g_dev[0].id);
+      state_here(true);
       if (g_dir.on) cudaStreamSynchronize(g_dev[0].st2);      // (the caller puts its guesses back in hp: nothing may land there after that)
       g_dir.leftok = false;
       g_it.state_valid = false;
@@ -6327,9 +6406,11 @@ extern "C"
 
   // The arrays of the CPU that the device may write (see Direct), each of nmax numbers: called before the first gpu_sph_rhoh_, which registers them
   void gpu_sph_direct_arrays_(int *nmax, double *vxdot, double *vydot, double *vzdot, double *gx, double *gy, double *gz, double *grpot, double *udot, double *uijmax, double *divv, double *por2,
-                              double *temp)
+                              double *temp, double *x, double *y, double *z, double *vx, double *vy, double *vz, double *u, double *vxo, double *vyo, double *vzo, double *uo)
   {
     if (g_dir.known) return;
+    double *sv[11] = {x, y, z, vx, vy, vz, u, vxo, vyo, vzo, uo};
+    for (int k = 0; k < 11; k++) g_dir.sv[k] = sv[k];
     g_dir.nmax = (size_t)*nmax;
     double *v[3] = {vxdot, vydot, vzdot}, *g[4] = {gx, gy, gz, grpot};
     for (int k = 0; k < 3; k++) g_dir.vdot[k] = v[k];
@@ -6348,30 +6429,74 @@ extern "C"
   void gpu_sph_direct_wait_(int *what)
   {
     if (!g_dir.got) return;
-    const cudaError_t e = cudaEventSynchronize(*what <= 1 ? g_dir.evV : *what == 2 ? g_dir.evW : g_dir.evG);
-    if (e != cudaSuccess)
-    {
-      fprintf(stderr, "StarSmasher (SPH on the GPU): error in the copies of the results to the CPU: %s\n", cudaGetErrorString(e));
-      fflush(stderr);
-      exit(EXIT_FAILURE);
-    }
+    cudaError_t e = *what == 2 ? cudaSuccess : direct_rest();
+    if (e == cudaSuccess) e = cudaEventSynchronize(*what <= 1 ? g_dir.evV : *what == 2 ? g_dir.evW : g_dir.evG);
+    if (e != cudaSuccess) direct_stop("the results", e);
     if (*what >= 3) direct_quiet();
+  }
+
+  // The state of the next step (Direct::sv), which the device has made with the step dt that the CPU found: ok=1 if it is on its way to the arrays of the CPU, which must not read or write them until
+  // gpu_sph_state_wait_ says that they are there.  With ok=0 nothing has been done
+  void gpu_sph_state_(int *n_, double *dt, int *ok)
+  {
+    *ok = 0;
+    if (!g_dir.st_on || !g_dir.got || !g_dir.held || !g_it.pending || !g_it.early_started || g_it.n != *n_ || memcmp(dt, &g_it.early_dt, 8) != 0) return;
+    const Dev &d = g_dev[0];
+    const FDev &f = g_fdev[0];
+    const double *a[11] = {d.x, d.y, d.z, f.vx, f.vy, f.vz, d.u, g_it.vxo, g_it.vyo, g_it.vzo, g_it.uo};
+    cudaError_t e = cudaSetDevice(d.id);
+    if (e == cudaSuccess) e = cudaStreamWaitEvent(g_dir.st, g_it.evK, 0);
+    for (int k = 0; k < 11 && e == cudaSuccess; k++)
+    {
+      e = cudaMemcpyAsync(g_dir.sv[k], a[k], (size_t)*n_ * 8, cudaMemcpyDeviceToHost, g_dir.st);
+      if (k == 2 && e == cudaSuccess) e = cudaEventRecord(g_dir.evPos, g_dir.st);
+    }
+    if (e == cudaSuccess) e = cudaEventRecord(g_dir.evAll, g_dir.st);
+    if (e != cudaSuccess) direct_stop("the state", e);
+    g_dir.held = false;
+    g_dir.st_got = true;
+    g_dir.n_state++;
+    *ok = 1;
+  }
+
+  // Waits for the state: what=1 the positions, 2 all of it
+  void gpu_sph_state_wait_(int *what)
+  {
+    state_here(*what >= 2);
+  }
+
+  // nvpred=2 or 3: the accelerations that the predictor of the step nit was made with, a(nit-1) and a(nit-2) (vpax.. and vqax.. in velpred.f90), which only the device has when it has made
+  // the predictor (gpu_sph_state_).  The kernel that makes the next one leaves these two alone
+  void gpu_sph_vpget_(int *n_, int *nit, double *ax, double *ay, double *az, double *bx, double *by, double *bz)
+  {
+    double *o[6] = {ax, ay, az, bx, by, bz};
+    cudaError_t e = cudaSetDevice(g_dev[0].id);
+    for (int q = 0; q < 2; q++)
+    {
+      int s = -1;
+      for (int r = 2; r >= 0; r--) if (g_it.ptag[g_it.ps[r]] == *nit - 1 - q) s = g_it.ps[r];
+      if (s < 0)
+      {
+        fprintf(stderr, "StarSmasher (SPH on the GPU): the accelerations of the step %d, for nvpred, are not on the device\n", *nit - 1 - q);
+        fflush(stderr);
+        exit(EXIT_FAILURE);
+      }
+      for (int a = 0; a < 3 && e == cudaSuccess; a++) e = cudaMemcpy(o[3 * q + a], g_it.pa[3 * s + a], (size_t)*n_ * 8, cudaMemcpyDeviceToHost);
+    }
+    if (e != cudaSuccess) direct_stop("the last accelerations", e);
   }
 
   // The gravity that the device used was not the final one: the sums of the pairs of this step, as gpu_sph_forces_ gives them, for the CPU to make the accelerations
   void gpu_sph_direct_undo_(int *n_, double *mvx, double *mvy, double *mvz, double *mgx, double *mgy, double *mgz)
   {
+    cudaError_t e = direct_rest();      // (du/dt and uijmax are right)
+    if (e != cudaSuccess) direct_stop("the results", e);
     direct_quiet();
     g_dir.n_undo++;
     double *o[6] = {mvx, mvy, mvz, mgx, mgy, mgz};
-    cudaError_t e = cudaSetDevice(g_dev[0].id);
+    e = cudaSetDevice(g_dev[0].id);
     for (int k = 0; k < 6 && e == cudaSuccess; k++) e = cudaMemcpy(o[k], g_dir.acc + (size_t)k * *n_, (size_t)*n_ * 8, cudaMemcpyDeviceToHost);
-    if (e != cudaSuccess)
-    {
-      fprintf(stderr, "StarSmasher (SPH on the GPU): error in the copy of the sums of the pairs: %s\n", cudaGetErrorString(e));
-      fflush(stderr);
-      exit(EXIT_FAILURE);
-    }
+    if (e != cudaSuccess) direct_stop("the sums of the pairs", e);
   }
 
   // the particles that the last call of gpu_sph_rhoh_ left to the CPU (from 1, in increasing order), if they are known without looking at the flags (m=-1: they are not)
@@ -6383,8 +6508,8 @@ extern "C"
     for (int j = 0; j < *m; j++) list[j] = g_dir.left[j] + 1;
   }
 
-  // the steps whose results went straight to the arrays of the CPU, and those among them of which the CPU made the accelerations
-  void gpu_sph_direct_stats_(long long *s) { s[0] = g_dir.n_step; s[1] = g_dir.n_undo; }
+  // the steps whose results went straight to the arrays of the CPU, those among them of which the CPU made the accelerations, and those at whose end it took the state of the next step
+  void gpu_sph_direct_stats_(long long *s) { s[0] = g_dir.n_step; s[1] = g_dir.n_undo; s[2] = g_dir.n_state; }
 
   // yes=1 if the results of the call of gpu_sph_rhoh_ that is running are in the memory of the host (asked by the construction of the tree of the gravity, which is the work of
   // that call: the CPUs leave the rest of it for later and give the device the forces first).  SPHGPU_TREESPLIT=0: never; =1: always (tests; the same bits)
@@ -6479,9 +6604,10 @@ extern "C"
   }
 
   // nvpred=2 or 3 (velpred.f90): nvpred, how many accelerations of the steps before there are, the length of the step before this one, and the CPU's arrays of them (nothing writes them until
-  // the next predictor)
-  void gpu_sph_int_vpred_(int *np, int *kept, double *dt2, double *ax, double *ay, double *az, double *bx, double *by, double *bz)
+  // the next predictor); nit: the step that is being made
+  void gpu_sph_int_vpred_(int *np, int *kept, double *dt2, double *ax, double *ay, double *az, double *bx, double *by, double *bz, int *nit)
   {
+    g_it.vtag = *nit;
     g_it.vp = *np;
     g_it.vkept = *kept;
     g_it.vdt2 = *dt2;
@@ -6564,10 +6690,11 @@ extern "C"
 
   // At the smoothing lengths of the next step: the sum of the CPU's data (made in its predictor loop) against the device's, and the arguments of the call that is about to be made
   // against what the call made in advance assumed.  adopt=1: the results already on their way are the ones the call is going to collect (gpu_sph_rhoh_ does it); else the call made in
-  // advance is dropped (the device has finished with it) and the next call is the plain one.  The arrays: the CPU's, for SPHGPU_INTCHECK.
+  // advance is dropped (the device has finished with it) and the next call is the plain one.  The arrays: the CPU's, for SPHGPU_INTCHECK.  trust=1: the CPU has taken its data from the device
+  // (gpu_sph_state_), and there is no sum of its own to compare
   void gpu_sph_int_check_(int *n_, int *nlow_, int *nup_, double *dt, double *skin, int *skiplist, double *hfloor, int *nnopt, int *nselfg, long long *hosthash, double *x,
                           double *y, double *z, double *vx, double *vy, double *vz, double *u, double *vxo, double *vyo, double *vzo, double *uo, double *hp, double *divv,
-                          double *am, int *adopt)
+                          double *am, int *trust, int *adopt)
   {
     *adopt = 0;
     g_it.adopt = false;
@@ -6578,9 +6705,12 @@ extern "C"
       Dev &d = g_dev[0];
       FDev &f = g_fdev[0];
       CK(cudaSetDevice(d.id));
-      unsigned long long hd = 0;
-      CK(cudaEventSynchronize(g_it.evX));
-      hd = *g_it.hhash;
+      unsigned long long hd = (unsigned long long)*hosthash;
+      if (!*trust)
+      {
+        CK(cudaEventSynchronize(g_it.evX));
+        hd = *g_it.hhash;
+      }
       const bool same = n == g_it.n && nlow == g_it.nlow && nup == g_it.nup && memcmp(dt, &g_it.dt, 8) == 0 && memcmp(skin, &g_it.skin, 8) == 0 && *skiplist == g_it.skiplist &&
                         memcmp(hfloor, &g_it.hfloor, 8) == 0 && *nnopt == g_it.nnopt && *nselfg == g_it.nselfg;
       if (g_it.check)

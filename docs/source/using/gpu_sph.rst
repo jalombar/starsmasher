@@ -174,7 +174,9 @@ normally wait for them.  When possible, the GPU instead makes its own copy of th
 and begins to solve for the smoothing lengths of the next step.  The CPU arrays remain the
 reference: the code compares a checksum of the two updates, and if they are not identical
 the GPU result is discarded and the step proceeds as usual.  The results are therefore the
-same with and without this option.
+same with and without this option.  If nothing needs the particles between two steps (no
+snapshot and no checkpoint, for example), the CPUs do not repeat the update, and take the
+positions, the velocities and the internal energies from the GPU.
 
 The GPU advances the particles only if all of the following hold:
 
@@ -257,5 +259,8 @@ The following environment variables are for timing and testing the code.
 * ``SPHGPU_NODIRECT=1`` keeps the GPU from writing its results directly into the arrays of the
   CPU code.  The CPU threads then copy them into place.  ``SPHGPU_NOSORTAHEAD=1`` makes the GPU
   wait for the CPUs before it sorts the pair terms.
+* ``SPHGPU_NOSTATE=1`` makes the CPUs advance the particles at every step.  Otherwise, if the
+  GPU has already advanced them and nothing else needs them, the CPUs take the result of the
+  GPU.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
