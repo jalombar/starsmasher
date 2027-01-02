@@ -1602,6 +1602,61 @@ def t_guard_periodic(ctx):
         raise Fail('expected the padding guard to stop the run\n' + text[-800:])
     return 'stopped with: search radius exceeds periodic padding'
 
+def t_snapshots(ctx):
+    """The snapshots written by a thread while the run goes on are, byte for byte, those the run writes itself.
+
+    A run with ten snapshots is made as it is by default and with STARSMASHER_DUMPWAIT=1, which has the run write each file and wait for it: every out*.sph and the energies
+    must be the same, and log0.sph must say that the thread wrote the files of the first run.  The same again with ncooling=1, whose records have two more numbers.  Then a
+    file that cannot be written (its name is a directory) must stop the run with a message, as it does when the run writes the files itself.
+    """
+    import gzip
+    says = 'from the next file on the snapshots are written while the run goes on'
+    s = dict(POLY, tf=2, dtout=0.2)
+    out = []
+    saved = os.environ.get('STARSMASHER_DUMPWAIT')
+    gz = os.path.join(ROOT, 'example_input', 'sph.opacity.gz')
+    cases = [('plain', {})] + ([('cooling', dict(ncooling=1))] if os.path.exists(gz) else [])
+    try:
+        for tag, extra in cases:
+            got = {}
+            for wait in ('0', '1'):
+                os.environ['STARSMASHER_DUMPWAIT'] = wait
+                d = ctx.dir('snapshots_%s_%s' % (tag, wait))
+                if tag == 'cooling':
+                    with gzip.open(gz, 'rb') as fi, open(os.path.join(d, 'sph.opacity'), 'wb') as fo:
+                        shutil.copyfileobj(fi, fo)
+                p, e = run(ctx.exe, d, np=ctx.np, **dict(s, **extra))
+                names = sorted(f for f in os.listdir(d) if re.match(r'out\d+\.sph$', f))
+                log = open(os.path.join(d, 'log0.sph'), errors='replace').read()
+                if len(names) < 5:
+                    raise Fail('%s: the run wrote %d snapshots, expected at least 5\n%s' % (tag, len(names), (p.stdout + p.stderr)[-800:]))
+                if (says in log) != (wait == '0'):
+                    raise Fail('%s, STARSMASHER_DUMPWAIT=%s: log0.sph %s that a thread writes the snapshots' % (tag, wait, 'says' if says in log else 'does not say'))
+                got[wait] = (names, open(e, 'rb').read(), [open(os.path.join(d, f), 'rb').read() for f in names])
+            if got['0'][0] != got['1'][0]:
+                raise Fail('%s: other files: %s and %s' % (tag, got['0'][0], got['1'][0]))
+            if got['0'][1] != got['1'][1]:
+                raise Fail('%s: the energies differ' % tag)
+            for f, a, b in zip(got['0'][0], got['0'][2], got['1'][2]):
+                if a != b:
+                    raise Fail('%s: %s differs (%d and %d bytes)' % (tag, f, len(a), len(b)))
+            out.append('%s: %d files equal' % (tag, len(got['0'][0])))
+        os.environ['STARSMASHER_DUMPWAIT'] = '0'
+        d = ctx.dir('snapshots_error')
+        os.makedirs(os.path.join(d, got['0'][0][3]))
+        p, _ = run(ctx.exe, d, np=ctx.np, **s)
+        text = p.stdout + p.stderr
+        if p.returncode == 0 or 'dumpfile: error while' not in text:
+            raise Fail('a snapshot that cannot be written did not stop the run with a message (exit code %d)\n%s' % (p.returncode, text[-800:]))
+        if os.path.exists(os.path.join(d, got['0'][0][6])):
+            raise Fail('the run went on after a snapshot that could not be written')
+    finally:
+        if saved is None:
+            os.environ.pop('STARSMASHER_DUMPWAIT', None)
+        else:
+            os.environ['STARSMASHER_DUMPWAIT'] = saved
+    return 'written by a thread or by the run: ' + ', '.join(out) + '; a file that cannot be written stops the run'
+
 def metal_build(exe):
     """True for the Metal (Apple GPU) build, which links Metal.framework.  Its gravity library cannot
     walk the tree (gpu_tree_available says no), so ngravtree=-1 keeps the direct sum on the GPU."""
@@ -2727,6 +2782,7 @@ TESTS = {
     'notfinite':        t_notfinite,
     'checkpoint':       t_checkpoint,
     'hdf5_dump':        t_hdf5_dump,
+    'snapshots':        t_snapshots,
     'restart_dtout':    t_restart_dtout,
     'run_numbers':      t_run_numbers,
     'eat_file':         t_eat_file,

@@ -6,6 +6,7 @@ c primary developer: jamie lombardi (jamie.lombardi@allegheny.edu)
 c 
 c *****************************************
 
+      use bgwrite_mod, only: bg_wait
       use omp_utils
       use gpusph_mod, only: gi_report
       include 'starsmasher.h'
@@ -59,6 +60,7 @@ c     main program loop:
                      close(22)
                      close(69)
                      if(reat.gt.0) close(43)
+                     call bg_wait
                   endif
                   call mpi_finalize(ierr)
                   stop
@@ -128,6 +130,8 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
                close(22)
                close(69)
                if(reat.gt.0) close(43)
+c     the last files of the run may still be on their way to the disk (dumpfile.f90)
+               call bg_wait
             endif
             call mpi_finalize(ierr)
          endif

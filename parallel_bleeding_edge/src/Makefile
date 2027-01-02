@@ -134,7 +134,8 @@ CFLAGS    = $(OLEVEL) $(MARCHFLAG)
 CXXFLAGS  = $(OLEVEL) $(MARCHFLAG)
 LDFLAGS  += $(OMPLINK)
 
-LIBS = -lm
+# (the thread that writes the snapshots, dumpfile.f90, is in the C library from glibc 2.34 on; -lpthread finds it in the older ones)
+LIBS = -lm -lpthread
 
 ifneq ($(MARCH),)
   TREEFLAGS ?= -march=$(MARCH) -fno-trapping-math
@@ -221,7 +222,7 @@ FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o eos_table_data.o
         blockstep.o                                              \
         getderivs.o getTemperature.o gravbal.o                   \
         initialize_hyperbolic.o init.o kernels.o                 \
-        main.o output.o pressure.o                               \
+        main.o output.o dumpfile.o pressure.o                    \
         ran1.o spline.o splint.o initialize_polyes.o             \
         initialize_polymces.o initialize_corotating.o            \
         relax.o zeroin.o resplintmu.o grav.o initialize_triple.o \
@@ -278,6 +279,7 @@ $(LIMITS_FILE): Makefile FORCE
 %.o :: %.f90 starsmasher.h $(LIMITS_FILE)
 	$(FC) -c $(FFLAGS) $<
 
+main.o output.o: dumpfile.o
 initialize_parent.o initialize_polyes.o useeostable.o: eos_table_data.o
 advance.o balAV3.o pressure.o riemann.o: riemann_data.o
 advance.o balAV3.o blockstep.o kdtree2.o main.o output.o pressure.o relax.o resplintmu.o tstep.o grav.o pairbuf.o: omp_utils.o

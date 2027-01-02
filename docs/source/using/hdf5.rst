@@ -81,6 +81,11 @@ wall time of the write::
    duout: wall time writing out0001.sph (native):   <seconds> s
    duout: wall time writing out0001.h5 (hdf5):   <seconds> s
 
+It is the time the run waited.  For the native format, which a thread writes while
+the run goes on (see :doc:`output`), that is the time to prepare the file, except
+for the first file of a run; the run waits for the whole of an HDF5 file.  To compare
+the two formats set ``STARSMASHER_DUMPWAIT=1`` in the environment.
+
 The file has two groups.  This is version 1 of the layout.
 
 ``/header``

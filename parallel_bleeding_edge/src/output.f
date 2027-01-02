@@ -52,7 +52,7 @@ c     myrank=0 needs the rho, divv values to make the output file
          call wall_time(time1)
          write (69,*) 'checkpt: writing local checkpt file at nit=',
      $        nit
-         call wholedump('restartrad.sph')
+         call dumpfile('restartrad.sph')
 c     a run starts from this file: the structure of the gravity tree is made again at the next step (ngravrebuild>1, gravtree.f90), as a run that starts from the
 c     file makes it at its first
          call gt_dumped
@@ -119,7 +119,10 @@ c     ierr is not 0 if it could not be done.
       subroutine dump(iu)
 c     writes binary dump file to unit iu.
 c     this routine contains the standard format for all
-c     binary dump files.
+c     binary dump files.  dumpfile (dumpfile.f90) makes the same bytes
+c     and has them written while the run goes on: a change here needs
+c     the same change there (without it dumpfile finds the difference at
+c     the first file, and all the files are written here).
       include 'starsmasher.h'
       integer iu,i
       real*8 divv(nmax)
@@ -1102,7 +1105,7 @@ c     cost of the two formats is what one wants to compare.
          if(nhdf5.ne.2) then
             write (69,*) 'duout: writing file ',outfn,'at t=',t
             twall=mpi_wtime()
-            call wholedump(outfn)
+            call dumpfile(outfn)
             twall=mpi_wtime()-twall
             write (69,'(a,a,a,f10.6,a)') ' duout: wall time writing ',
      $           trim(outfn),' (native): ',twall,' s'
@@ -1323,11 +1326,14 @@ c     between held the bad values.
       subroutine stopall
 c     stops all the ranks with the error code 3.  Rank 0 writes the
 c     message: the others, which have less to write, wait up to 5 s for
-c     it to stop them.
+c     it to stop them.  The snapshot of an earlier step may still be on its
+c     way to the disk (dumpfile.f90): it is completed before.
+      use bgwrite_mod, only: bg_wait
       include 'starsmasher.h'
       include 'mpif.h'
       integer ierr
       real*8 t0
+      call bg_wait
       t0=mpi_wtime()
       do while(myrank.ne.0 .and. mpi_wtime()-t0.lt.5.d0)
       enddo

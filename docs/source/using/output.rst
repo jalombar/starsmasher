@@ -331,6 +331,16 @@ They are Fortran ``unformatted`` files, which is to say binary records rather
 than text, so they are read with the tools in :doc:`visualisation` rather than a
 text editor.
 
+The run does not wait for the disk.  A thread writes the file while the next steps
+are made, and the same for ``restartrad.sph``, so a file is complete a moment after
+the step it belongs to.  The run waits for it before it makes the next one and before
+it ends, and a file that cannot be written stops the run.  The bytes are those of an
+ordinary Fortran ``write``: the first file of every run is written that way and
+compared, and if the compiler writes its records differently the run writes all of
+them that way.  ``log0.sph`` says which of the two it is after the first file.
+``STARSMASHER_DUMPWAIT=1`` in the environment makes the run write every file itself
+and wait for it.
+
 With ``nhdf5=1`` in ``sph.input`` (and a code built with ``make HDF5=1``) each
 snapshot is also written as ``out*.h5``, in HDF5, which Python reads directly;
 see :doc:`hdf5`.
