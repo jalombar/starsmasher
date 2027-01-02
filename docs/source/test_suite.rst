@@ -289,6 +289,13 @@ something changed.  These tell you whether the answer is right.
        hotter than its neighbors, which without it is not conserved, with the three
        kernels, on the CPUs and on the GPU; a star without such a particle keeps its
        bytes.
+   * - ``heat_balance``
+     - With ``nheatbal = 1`` and no gravity, the sum of the kinetic and internal
+       energies is constant to 1e-12 (1e-6 on the GPU in single precision), with the
+       three kernels, on one rank and on two; with a light hot particle the energy is
+       conserved at least three times better than without it; the internal energy stays
+       positive in a hot bubble that expands; block steps and ``nintvar = 1`` turn it
+       off.
    * - ``point_mass``
      - With the tree (``ngravtree`` 1 and 2) the potential and the acceleration of a
        black hole near a star are the exact sums over the particles, and inside the star

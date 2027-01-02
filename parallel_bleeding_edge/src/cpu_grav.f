@@ -486,6 +486,13 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       subroutine gpu_sph_int_bal(on)
       integer on
       end
+      subroutine gpu_sph_int_heat(on)
+      integer on
+      end
+      subroutine gpu_sph_direct_hyd(n,hx,hy,hz)
+      integer n
+      real*8 hx(*),hy(*),hz(*)
+      end
       subroutine gpu_sph_int_vpred(np,kept,dt2,vpax,vpay,vpaz,
      $     vqax,vqay,vqaz,nit)
       integer np,kept,nit
