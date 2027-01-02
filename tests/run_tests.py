@@ -3985,8 +3985,9 @@ def t_gravity_order(ctx):
     out.append('2 and 5 are refused')
     return '; '.join(out)
 
-def hot_particle(src, dst, r0, light, hot, ball=0.0):
-    """Copies the dump src to dst with one particle, the one whose distance from the centre is nearest to r0, made light times lighter and hot times hotter; and so those within the distance ball of it."""
+def hot_particle(src, dst, r0, light, hot, ball=0.0, speed=0.0):
+    """Copies the dump src to dst with one particle, the one whose distance from the centre is nearest to r0, made light times lighter and hot times hotter; and so those within the
+    distance ball of it.  With speed they are thrown along x."""
     data = bytearray(open(src, 'rb').read())
     n, first, size = struct.unpack_from('<i', data, 4)[0], struct.unpack_from('<i', data, 0)[0] + 8, struct.calcsize(PART_FMT) + 8
     at = min((first + i * size + 4 for i in range(n)), key=lambda q: abs(math.sqrt(math.fsum(v * v for v in struct.unpack_from('<3d', data, q))) - r0))
@@ -3994,6 +3995,8 @@ def hot_particle(src, dst, r0, light, hot, ball=0.0):
     for q in [at] if ball <= 0.0 else [q for q in range(first + 4, first + n * size + 4, size) if math.dist(struct.unpack_from('<3d', data, q), x) < ball]:
         struct.pack_into('<d', data, q + 24, struct.unpack_from('<d', data, q + 24)[0] / light)
         struct.pack_into('<d', data, q + 96, struct.unpack_from('<d', data, q + 96)[0] * hot)
+        if speed:
+            struct.pack_into('<d', data, q + 48, struct.unpack_from('<d', data, q + 48)[0] + speed)
     open(dst, 'wb').write(data)
 
 def stirred(src, dst, seed=3):
@@ -4213,6 +4216,218 @@ def t_heat_balance(ctx):
     out.append('block steps and nintvar=1 turn it off')
     return 'nheatbal: ' + '; '.join(out)
 
+def t_tied_particles(ctx):
+    """ntie>0: the light particles that ask for the shortest steps go with the flow of their neighbours, and the momentum and the energy stay what they were.
+
+    A polytrope settles for six time units; then one of its particles, or all those of a small ball, are made much lighter and hotter, and the run goes on with nvpred=3, nheatbal=1, cnsteep=0.6, cn1=0.4 and
+    cn3=0.6.  With ntie=256 it must need less than two thirds of the steps of ntie=0, with the three kernels, and the energy must hold within 1.d-2.  Two such stars that fall on each other must
+    keep it within 5.d-3, in at most 1.1 times the steps of ntie=0 (a tied particle that keeps its place in the flow, and does not go where the pressure leaves it at rest, lets energy in there and needs
+    twice the steps).  A light particle without heat must not hold the run for ever (one that pays in every step for the difference between its own acceleration and that of its neighbours stays as
+    cold as it is, and its limit as short), and with one that has much more heat than its neighbours, and would blow them away, the energy must not move by more than twice what it does with ntie=0.
+    One that flies through its neighbours is stopped, and they get the energy of its motion: the printed energy must not move by more than twice what it does with ntie=0 (if the next prediction
+    holds that energy once more it moves three times as much).  In a star whose particles are thrown about at random such a particle must end as hot as the one that is free, within 15% (it ends 30%
+    hotter if it gets that energy itself, and in a violent collision that goes on without end).  Without gravity the momentum of the files must stay the same to
+    1.d-13 of the sum of the absolute values, and the kinetic and the internal energy together to 1.d-12 (in single precision to 1.d-7 and 1.d-6).  The bytes must not depend on the threads nor on a stop (a run that starts from the checkpoint of another
+    one ends as that one, and so one that starts from an ordinary file with nvpred=1).  Two and three processes do the same.  In the star with no such particle, and with ntie=0, they must be those of a run without the option.  On a GPU a step that the
+    device ends must have the bytes of one that the CPU ends, on every path and in each precision.  Where it cannot be used (block steps, nheatbal=0, a relaxation) the run must be that with ntie=0, with
+    a line in log0.sph that says so; values out of the range are refused.
+    """
+    if not ctx.exe:
+        raise Fail('no executable')
+    cpu = ctx.exe.endswith('_cpu_sph')
+    star = dict(POLY, n=1300, nrelax=0, starmass='1.d0', starradius='1.d0', nnopt=23, nvpred=3, ngpusph=0, ngravtree=1, treeacc=0.45, nleafgrav=24, cn3='0.3d0')
+    def go(tag, start=None, env={}, copy=None, two=None, first=None, change=None, **kw):
+        d = ctx.dir('tied_%s' % tag)
+        for s in start if isinstance(start, list) else [start] if start else []:      # (a list: one particle after the other, all but the first one in the file that is already there)
+            hot_particle(s[0] or os.path.join(d, 'restartrad.sph'), os.path.join(d, 'restartrad.sph'), *s[1:])
+        if first:      # (the length of the first step, which a run that starts from a file takes from its header)
+            with open(os.path.join(d, 'restartrad.sph'), 'r+b') as f:
+                f.seek(112)
+                f.write(struct.pack('<d', first))
+        if change:
+            change(os.path.join(d, 'restartrad.sph'))
+        if copy:
+            shutil.copy(copy, os.path.join(d, 'restartrad.sph'))
+        if two:
+            hot_particle(*two[:1] + (os.path.join(d, 'star.sph'),) + two[1:])
+        old = {a: os.environ.get(a) for a in env}
+        os.environ.update(env)
+        try:
+            p, e = run(ctx.exe, d, **dict(star, **dict({'threads': 4, 'np': 1}, **kw)))
+        finally:
+            for a, v in old.items():
+                os.environ.pop(a) if v is None else os.environ.__setitem__(a, v)
+        E = [float(l.split()[4]) for l in open(e)] if os.path.exists(e) else []
+        f = sorted(glob.glob(os.path.join(d, 'out*.sph')))
+        g = os.path.join(d, 'log0.sph')
+        log = open(g, errors='replace').read() if os.path.exists(g) else ''
+        return p, E, f, max(abs(x / E[0] - 1) for x in E) if E else 9.0, log, log.count('particles go with their neighbours')
+    def last(q):
+        return open(q[2][-1], 'rb').read() if q[2] else None
+    def ok(tag, q):
+        if q[0].returncode or not q[2]:
+            raise Fail('%s: return code %d\n%s' % (tag, q[0].returncode, (q[0].stdout + q[0].stderr)[-800:]))
+        return q
+    on = dict(nheatbal=1, cnsteep='0.6d0', cn1='0.4d0', cn3='0.6d0', dtout='1.d30')
+    first = {k: ok('the star of kernel %d' % k, go('star%d' % k, tf='6.d0', dtout='6.d0', nkernel=k))[2][-1] for k in (0, 1, 2)}
+    one = {k: (first[k], 0.4, 100.0, 300.0) for k in first}
+    ball = {k: (first[k], 0.4, 100.0, 300.0, 0.15) for k in first}
+    worst, less = 0.0, 1e30
+    for name, case in (('one', one), ('ball', ball)):
+        for k in (0, 1, 2):
+            a, q = (go('%s%d_%d' % (name, k, m), case[k], tf='7.d0', nkernel=k, ntie=m, **on) for m in (0, 256))
+            if a[0].returncode or q[0].returncode or not q[5] or q[3] > 1e-2 or 3 * len(q[1]) > 2 * len(a[1]):
+                raise Fail('%s, nkernel=%d: return codes %d and %d, %d steps against %d, %d of them with tied particles; the energy moves by %.1e of itself (%.1e with ntie=0)\n%s' %
+                           (name, k, q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[5], q[3], a[3], (q[0].stdout + q[0].stderr)[-400:]))
+            worst, less = max(worst, q[3]), min(less, len(a[1]) / len(q[1]))
+    out = ['%.1f times fewer steps at least, the energy holds within %.1e' % (less, worst)]
+    a, q = (go('cold_%d' % m, (first[2], 0.4, 100.0, 1e-12), first=1e-6, tf='6.3d0', nkernel=2, ntie=m, **on) for m in (0, 256))
+    if a[0].returncode or q[0].returncode or not q[5] or q[3] > 1e-3 or len(q[1]) > 2 * len(a[1]) + 20:
+        raise Fail('a light particle without heat: return codes %d and %d, %d steps against %d, %d of them with tied particles; the energy moves by %.1e of itself (%.1e with ntie=0)\n%s' %
+                   (q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[5], q[3], a[3], (q[0].stdout + q[0].stderr)[-400:]))
+    a, q = (go('bomb_%d' % m, (first[2], 0.4, 30.0, 1e4), first=1e-6, tf='7.d0', nkernel=2, ntie=m, **on) for m in (0, 256))
+    if a[0].returncode or q[0].returncode or q[3] > 2 * a[3]:
+        raise Fail('a light particle with more heat than its neighbours: return codes %d and %d, %d steps against %d; the energy moves by %.1e of itself (%.1e with ntie=0)\n%s' %
+                   (q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[3], a[3], (q[0].stdout + q[0].stderr)[-400:]))
+    for k in (0, 2):
+        a, q = (go('fly%d_%d' % (k, m), (first[k], 0.4, 30.0, 30.0, 0.0, 10.0), first=1e-6, tf='6.2d0', nkernel=k, ntie=m, **on) for m in (0, 256))
+        if a[0].returncode or q[0].returncode or not q[5] or q[3] > 2 * a[3]:
+            raise Fail('a light particle that flies through its neighbours, nkernel=%d: return codes %d and %d, %d steps against %d, %d of them with tied particles; the energy moves by %.1e of itself (%.1e with ntie=0)\n%s' %
+                       (k, q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[5], q[3], a[3], (q[0].stdout + q[0].stderr)[-400:]))
+    def stir(path):
+        # (the light particle is the one with the least mass; the others get 0.6 times their velocity of the sound, in a direction at random)
+        data, rng = bytearray(open(path, 'rb').read()), random.Random(5)
+        size = struct.calcsize(PART_FMT) + 8
+        at = range(struct.unpack_from('<i', data, 0)[0] + 12, len(data), size)[:struct.unpack_from('<i', data, 4)[0]]
+        least = min(at, key=lambda q: struct.unpack_from('<d', data, q + 24)[0])
+        for q in at:
+            if q != least:
+                c = 0.6 * math.sqrt(10.0 / 27.0 * struct.unpack_from('<d', data, q + 96)[0])
+                struct.pack_into('<3d', data, q + 48, *(v + c * rng.gauss(0.0, 1.0) for v in struct.unpack_from('<3d', data, q + 48)))
+        open(path, 'wb').write(data)
+    def light(path):
+        return min(read_dump(path, full=True)[1], key=lambda p: p[3])[12]
+    for k in (1, 2):
+        a, q = (ok('stirred', go('stir%d_%d' % (k, m), (first[k], 0.4, 30.0, 100.0), first=1e-6, change=stir, tf='8.d0', nkernel=k, ntie=m, **dict(on, dtout='2.d0'))) for m in (0, 256))
+        hot = light(q[2][-1]) / light(a[2][-1])
+        if not q[5] or abs(hot - 1) > 0.15:
+            raise Fail('a light hot particle in a stirred star, nkernel=%d: it ends with %.2f times the internal energy of the one that is free (%d steps against %d, %d of them with tied particles)' %
+                       (k, hot, len(q[1]), len(a[1]), q[5]))
+    fall = dict(on, init="'hyp'", startfile1="'star.sph'", startfile2="'star.sph'", sep0='2.8d0', rp='1.2d0', vinf2='0.d0', tf='7.d0', nkernel=2)
+    a, q = (go('fall_%d' % m, two=(first[2], 0.7, 100.0, 300.0, 0.3), ntie=m, **fall) for m in (0, 256))
+    if a[0].returncode or q[0].returncode or not q[5] or q[3] > 5e-3 or 10 * len(q[1]) > 11 * len(a[1]):
+        raise Fail('two stars that fall on each other: return codes %d and %d, %d steps against %d, %d of them with tied particles; the energy moves by %.1e of itself (%.1e with ntie=0)\n%s' %
+                   (q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[5], q[3], a[3], (q[0].stdout + q[0].stderr)[-400:]))
+    out.append('and within %.1e in the encounter of two stars (%.1e without it)' % (q[3], a[3]))
+    # without gravity: the momentum and K+U of the files
+    def moves(tag, case, **kw):
+        q, w, m = ok(tag, go('free_' + tag, case, **dict(dict(on, ngr=0, tf='6.6d0', dtout='0.1d0', ntie=256), **kw))), [], []
+        if not q[5]:
+            raise Fail('%s: nobody is tied' % tag)
+        for f in q[2]:
+            p = read_dump(f, full=True)[1]
+            w.append(math.fsum(a[3] * (0.5 * (a[6] ** 2 + a[7] ** 2 + a[8] ** 2) + a[12]) for a in p))
+            m.append([math.fsum(a[3] * a[c] for a in p) for c in (6, 7, 8)] + [math.fsum(a[3] * abs(a[c]) for a in p for c in (6, 7, 8))])
+        if len(w) < 4:
+            raise Fail('%s: only %d files' % (tag, len(w)))
+        return max(abs(x / w[0] - 1) for x in w), max(abs(a[c] - m[0][c]) / max(b[3] for b in m) for a in m for c in (0, 1, 2))
+    ways = [('%s%d' % (a, k), c[k], dict(nkernel=k), 1e-12) for k in (0, 1, 2) for a, c in (('one', one), ('ball', ball))]
+    if not cpu:
+        ways += [('%s_%d' % (a, p), c[2], dict(nkernel=2, ngpusph=7, ngpusphprec=p), 1e-6 if p else 1e-12) for p in (0, 1, 2) for a, c in (('one', one), ('ball', ball))]
+    most = [0.0, 0.0]
+    for tag, case, kw, tol in ways:
+        e, m = moves(tag, case, **kw)
+        if e > tol or m > (1e-13 if tol < 1e-10 else 1e-7):      # (in single precision the two forces of a pair are not opposite to the last bit)
+            raise Fail('%s: without gravity K+U moves by %.1e of itself, the momentum by %.1e' % (tag, e, m))
+        if tol < 1e-10:
+            most = [max(most[0], e), max(most[1], m)]
+    out.append('without gravity K+U moves by %.0e and the momentum by %.0e at most' % tuple(most))
+    for m in (2, 3):      # (the bytes depend on the number of processes, as without the option)
+        a, q = (go('ranks%d_%d' % (m, v), ball[2], tf='7.d0', nkernel=2, ntie=v, np=m, threads=2, **on) for v in (0, 256))
+        if a[0].returncode or q[0].returncode or not q[5] or q[3] > 1e-2 or 3 * len(q[1]) > 2 * len(a[1]):
+            raise Fail('%d processes: return codes %d and %d, %d steps against %d, %d of them with tied particles; the energy moves by %.1e of itself\n%s' %
+                       (m, q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[5], q[3], (q[0].stdout + q[0].stderr)[-400:]))
+        e, w = moves('ranks%d' % m, ball[2], nkernel=2, np=m, threads=2)
+        if e > 1e-12 or w > 1e-13:
+            raise Fail('%d processes: without gravity K+U moves by %.1e of itself, the momentum by %.1e' % (m, e, w))
+    out.append('two and three processes do the same')
+    if last(go('threads', ball[2], nkernel=2, ntie=256, **dict(on, threads=3, tf='6.2d0', dtout='0.2d0'))) != last(go('thread', ball[2], nkernel=2, ntie=256, **dict(on, threads=1, tf='6.2d0', dtout='0.2d0'))):
+        raise Fail('the result depends on the number of threads')
+    # a star with no such particle: not even the last bit changes (what tie.f90 finds for the shortest limit may differ from dt in the last bit)
+    calm = [dict(nkernel=k, hnewton=h, ngravorder=o) for k, h, o in ((2, '0.d0', 3), (0, '3.d-4', 4), (1, '3.d-4', 4), (2, '3.d-4', 4))]
+    if not cpu:
+        calm += [dict(nkernel=k, hnewton='3.d-4', ngravorder=4, ngravtree=2, ngpusph=7, ngpusphprec=r, ngravdevtree=r // 2) for r in (0, 2) for k in (0, 1, 2)]
+    for i, c in enumerate(calm):
+        a, q = (ok('quiet', go('quiet%d_%d' % (i, v), copy=first[c['nkernel']], ntie=v, **dict(on, tf='8.d0', dtout='2.d0', **c))) for v in (0, 256))
+        if q[5] or last(q) != last(a):
+            raise Fail('ntie=256 changes a star with no light hot particle (%s; %d steps, %d of them with tied particles)' % (' '.join('%s=%s' % kv for kv in c.items()), len(q[1]), q[5]))
+    quiet = dict(on, nkernel=2, tf='6.2d0', dtout='0.2d0')
+    if last(ok('zero', go('zero', one[2], ntie=0, **quiet))) != last(ok('none', go('none', one[2], **quiet))):
+        raise Fail('ntie=0 changes a bit of a run without the option')
+    def restart(tag, env={}, **kw):
+        q = ok(tag, go(tag, ball[2], env=env, **kw))
+        ck = os.path.join(os.path.dirname(q[2][-1]), 'restartrad.sph')
+        if read_dump(ck)[0] <= read_dump(first[2])[0]:
+            raise Fail('%s: the run of %d steps wrote no checkpoint' % (tag, len(q[1])))
+        r = ok(tag + 'again', go(tag + 'again', copy=ck, env=env, **kw))
+        if last(r) != last(q) or not r[5]:
+            raise Fail('%s: a run that starts from a checkpoint of another one does not end as that one (%d of its steps with tied particles)' % (tag, r[5]))
+        return q
+    long = dict(on, nkernel=2, tf='9.d0', dtout='9.d0', cn1='0.015d0', cn3='0.015d0', ntie=256)
+    q = restart('long', **long)
+    single = dict(on, nkernel=2, nvpred=1, tf='6.2d0', dtout='0.1d0', ntie=256)
+    a = ok('single', go('single', ball[2], **single))
+    if last(go('singleagain', copy=a[2][-2], **single)) != last(a) or not a[5]:
+        raise Fail('nvpred=1: a run that starts from a file of another one does not end as that one')
+    out.append('the bytes do not depend on the threads, nor on a stop in a run of %d steps, %d of them with tied particles' % (len(q[1]), q[5]))
+    if not cpu:
+        noint, flag = {'SPHGPU_NOINT': '1'}, {'SPHGPU_FLAGMOD': '7'}
+        both = {2: [one[2], (None, 0.45, 50.0, 1e-10)]}      # (the limit of the cold one is many times shorter than that of the hot one, which stays tied all the same)
+        for k, prec, case in ((0, 2, one), (2, 2, ball), (0, 1, ball), (0, 0, ball), (2, 0, one), (1, 2, ball), (2, 2, both), (2, 0, both)):
+            dev = dict(on, nkernel=k, ngpusph=7, ngravtree=2, ngpusphprec=prec, ngravdevtree=1 if prec else 0, tf='6.3d0', dtout='0.1d0', ntie=256)
+            r = ok('noint', go('noint%d%d' % (k, prec), case[k], env=noint, **dev))
+            if not r[5]:
+                raise Fail('nobody is tied (nkernel=%d, ngpusphprec=%d)' % (k, prec))
+            for tag, env in (('dev', {}), ('nokeep', {'SPHGPU_NOKEEP': '1'}), ('nostate', {'SPHGPU_NOSTATE': '1'}), ('noendone', {'SPHGPU_NOENDONE': '1'}), ('nodtdev', {'SPHGPU_NODTDEV': '1'}),
+                             ('dtwrong', {'SPHGPU_DTWRONG': '7'}), ('noahead', {'SPHGPU_NOAHEAD': '1'}), ('nodirect', {'SPHGPU_NODIRECT': '1'}), ('check', {'SPHGPU_INTCHECK': '1'}), ('flag', flag)):
+                q = ok(tag, go('%s%d%d' % (tag, k, prec), case[k], env=env, **dev))
+                if tag == 'flag':      # (the CPU solves every seventh particle, whose last bits are its own)
+                    r = ok('flagnoint', go('flagnoint%d%d' % (k, prec), case[k], env=dict(flag, **noint), **dev))
+                if last(q) != last(r) or len(q[1]) != len(r[1]) or q[5] != r[5]:
+                    raise Fail('the device (%s, nkernel=%d, ngpusphprec=%d) does not give the bytes of the CPU: %d and %d steps, %d and %d of them with tied particles' %
+                               (tag, k, prec, len(q[1]), len(r[1]), q[5], r[5]))
+        for prec in (0, 2):
+            dev = dict(fall, ngpusph=7, ngravtree=2, ngpusphprec=prec, ngravdevtree=1 if prec else 0, dtout='3.5d0', ntie=256)
+            q, r = (ok('fall on the device', go('devfall%d_%d' % (prec, m), two=(first[2], 0.7, 100.0, 300.0, 0.3), env=e, **dev)) for m, e in enumerate(({}, noint)))
+            if last(q) != last(r) or q[5] != r[5] or not q[5] or q[3] > 5e-3:
+                raise Fail('the encounter of two stars on the device (ngpusphprec=%d): %d and %d steps, %d and %d of them with tied particles, the energy moves by %.1e of itself' %
+                           (prec, len(q[1]), len(r[1]), q[5], r[5], q[3]))
+        restart('devlong', **dict(long, ngpusph=7, ngravtree=2, ngpusphprec=2, ngravdevtree=1))
+        out.append('the device gives the bytes of the CPU on every path of the step')
+        for m, env in ((2, {}), (1, {'SPHGPU_NDEV': '2'})):      # (two processes, or two devices: the CPU ends the steps)
+            dev = dict(on, nkernel=2, ngpusph=7, ngravtree=2, np=m, threads=2)
+            a, q = (go('two%d_%d' % (m, v), ball[2], env=env, tf='7.d0', ntie=v, **dev) for v in (0, 256))
+            if a[0].returncode or q[0].returncode or not q[5] or q[3] > 1e-2 or 3 * len(q[1]) > 2 * len(a[1]):
+                raise Fail('%d processes with the SPH on the GPU: return codes %d and %d, %d steps against %d, %d of them with tied particles; the energy moves by %.1e of itself\n%s' %
+                           (m, q[0].returncode, a[0].returncode, len(q[1]), len(a[1]), q[5], q[3], (q[0].stdout + q[0].stderr)[-400:]))
+        e, w = moves('twodev', ball[2], nkernel=2, np=2, threads=2, ngpusph=7)
+        if e > 1e-12 or w > 1e-13:
+            raise Fail('two processes with the SPH on the GPU: without gravity K+U moves by %.1e of itself, the momentum by %.1e' % (e, w))
+        out.append('two processes and two devices do the same')
+    for tag, kw in (('blocks', dict(nblock=1, nvpred=1)), ('nobalance', dict(nheatbal=0)), ('relaxation', dict(nrelax=1, trelax=1.0))):
+        kw = dict(dict(on, tf='6.05d0', dtout='0.05d0', nkernel=2), **kw)
+        q = go(tag, one[2], ntie=256, **kw)
+        if q[0].returncode or 'nstartramp and nav=4: ntie=0' not in q[4]:
+            raise Fail('%s does not turn ntie off with a line in log0.sph\n%s' % (tag, (q[0].stdout + q[0].stderr)[-500:]))
+        if last(q) != last(go(tag + '0', one[2], ntie=0, **kw)):
+            raise Fail('%s turns ntie off, but the run is not that with ntie=0' % tag)
+    for tag, kw, say in (('many', dict(ntie=2000), 'ntie must be from 0 to 1024'), ('heavy', dict(ntie=10, tielight='0.9d0'), 'tielight must be above 0 and at most 0.5')):
+        q = go(tag, tf='1.d0', nkernel=2, **kw)
+        if q[1] or say not in q[0].stdout + q[0].stderr:
+            raise Fail('%s was not refused with its message\n%s' % (kw, (q[0].stdout + q[0].stderr)[-500:]))
+    out.append('where it cannot be used it is off')
+    return 'ntie: ' + '; '.join(out)
+
 def t_hnewton(ctx):
     """hnewton ends the solve of the smoothing lengths at a longer Newton step: the smoothing lengths are as accurate, with other last digits.
 
@@ -4312,6 +4527,7 @@ TESTS = {
     'hnewton':          t_hnewton,
     'steep_step':       t_steep_step,
     'heat_balance':     t_heat_balance,
+    'tied_particles':   t_tied_particles,
     'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'guard_room':       t_guard_room,

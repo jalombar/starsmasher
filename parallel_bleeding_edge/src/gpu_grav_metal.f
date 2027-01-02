@@ -352,8 +352,8 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
 
       subroutine gpu_sph_int_go(n,nlow,nup,dt,dth,dthnew,skin,skiplist,
      $     hfloor,nnopt,nselfg,ngrav,vxo,vyo,vzo,uo,vxdot,vydot,vzdot,
-     $     udot,uijmax,divv,status)
-      integer n,nlow,nup,skiplist,nnopt,nselfg,ngrav,status
+     $     udot,uijmax,divv,ntied,status)
+      integer n,nlow,nup,skiplist,nnopt,nselfg,ngrav,ntied,status
       real*8 dt,dth,dthnew,skin,hfloor
       real*8 vxo(*),vyo(*),vzo(*),uo(*),vxdot(*),vydot(*),vzdot(*)
       real*8 udot(*),uijmax(*),divv(*)
@@ -402,6 +402,12 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       end
       subroutine gpu_sph_int_heat(on)
       integer on
+      end
+      subroutine gpu_sph_int_tie(most,light,cb)
+      use iso_c_binding
+      integer most
+      real*8 light
+      type(c_funptr) cb
       end
       subroutine gpu_sph_direct_hyd(n,hx,hy,hz)
       integer n

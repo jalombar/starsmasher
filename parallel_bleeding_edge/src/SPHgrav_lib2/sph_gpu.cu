@@ -5830,6 +5830,10 @@ struct IntArm
   double dth = 0, skin = 0, hfloor = 0, cn[4] = {0, 0, 0, 0}, dtforce = 0;
   double *vxo = 0, *vyo = 0, *vzo = 0, *uo = 0, *vxdot = 0, *vydot = 0, *vzdot = 0, *udot = 0, *uijmax = 0, *divv = 0;
   void (*cb)(int *, double *, double *, int *) = 0;     // Fortran: the exact dt of the candidates (gpusph.f90, gi_dtcand_cb)
+  // ntie>0 (tie.f90, see TieArg): the most particles that are looked at (0: off), and what a light one is; tcb: Fortran, the step that the device goes on with and how many are tied (gi_tie_cb)
+  int tie = 0;
+  double tielight = 0.0;
+  void (*tcb)(double *, int *) = 0;
 };
 constexpr int NCAND = 64;      // the most candidates for dt that are sent to the CPU
 constexpr int NLIM = 5;        // the numbers whose minima they are: the step of a particle and its four limits
@@ -5890,6 +5894,7 @@ struct IntState
   bool launched = false;               // the call is queued with the step of the device, which the CPU has not checked yet
   bool moved = false;                  // the arrays of the device are not those of this step any more
   bool arm_used = false;               // the early part was made in this step (moved is of it)
+  bool tieq = false;                   // ntie>0: the particles that go with their neighbours in this step are queued (tie_queue)
   int dtwrong = 0;                     // SPHGPU_DTWRONG=k, a test of the code: every k-th step made by the device is wrong by its last bit
   long n_dtdev = 0, n_dtwrong = 0;
   unsigned long long *dmin = 0;
@@ -6003,7 +6008,13 @@ struct IntK
   unsigned long long *hash;
   int heat;                                          // nheatbal=1; 2 while a relaxation takes the heat of the viscosity away
   const double *bal;                                 // ngravbal=1: the correction that takes away the net force and the net torque of the gravity (see gbal_end), or 0
+  // ntie>0 (TieArg), or 0: for each particle 0, or (below 0) the place in tr of one that goes with its neighbours, or (above) the place in rs of what it gets from such ones, in units of rscal
+  const int *sl;
+  const double *tr, *rscal;
+  const long long *rs;
+  double *wax, *way, *waz, *wud;                     // (SPHGPU_INTCHECK) where the accelerations and du/dt go that the corrector and the predictor were made with, as the CPU leaves them, or 0
 };
+enum { TIEW = 11, TIER = 4 };                        // the numbers of a tied particle in tr: its acceleration, the one that the next prediction uses; and see k_tie_sum.  Those of a neighbour in rs
 
 // div v, du/dt and uijmax of each particle from the results of the targets of the forces, and a poison if a place has no particle
 __global__ void k_int_pre(int nt, int nlow, const FOut *fo, double *divv, double *udot, double *uij, unsigned long long *hash)
@@ -6291,11 +6302,29 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
   }
   if (i < K.n)
   {
-    const double ax = K.ax[i], ay = K.ay[i], az = K.az[i];
+    double ax = K.ax[i], ay = K.ay[i], az = K.az[i];
     const double dt = K.dtp ? *K.dtp : K.dt, dthnew = K.dtp ? __dmul_rn(0.5, dt) : K.dthnew;
     const double sdt = __dadd_rn(K.dth, dthnew);
     const double u0 = K.u[i];
-    double ud = K.udot[i];
+    double ud = K.udot[i], got = 0.0;
+    const double *tied = 0;
+    if (K.sl)
+    {
+      const int q = K.sl[i];
+      if (q < 0)
+      {
+        tied = K.tr + TIEW * (size_t)(-q - 1);
+        ax = tied[0]; ay = tied[1]; az = tied[2];
+      }
+      else if (q > 0)
+      {
+        const long long *r = K.rs + TIER * (size_t)(q - 1);
+        const double c = K.rscal[0], rx = (double)r[0] * c, ry = (double)r[1] * c, rz = (double)r[2] * c, hs = 0.5 * sdt;
+        ax = ax + rx; ay = ay + ry; az = az + rz;
+        got = (double)r[3] * K.rscal[1] - hs * ((rx * rx + ry * ry) + rz * rz);
+        ud = ud + got;
+      }
+    }
     if (K.heat && u0 != 0.0)
     {
       // (hb_heat of heatbal.f90)
@@ -6321,6 +6350,7 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
     bool bad = false;
     if (u0 != 0.0) un = __dadd_rn(K.uo[i], __dmul_rn(sdt, ud));
     else if (ud != 0.0) bad = true;
+    ud = ud - got;      // (it gets this once: the next prediction goes without, as in tie_after of tie.f90)
     // the predictor of the next step
     const double xn = __dadd_rn(K.x[i], __dmul_rn(dt, vxn));
     const double yn = __dadd_rn(K.y[i], __dmul_rn(dt, vyn));
@@ -6329,7 +6359,9 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
     if (K.vp > 1)
     {
       const double b = bc[0], c = bc[1];
-      const double a1[3] = {ax, ay, az};
+      // (of a tied particle its own acceleration is remembered, tie_remember in tie.f90)
+      const bool own = tied && K.vkept;
+      const double a1[3] = {own ? K.ax[i] : tied ? tied[3] : ax, own ? K.ay[i] : tied ? tied[4] : ay, own ? K.az[i] : tied ? tied[5] : az};
       double g[3];
       for (int k = 0; k < 3; k++)
       {
@@ -6339,6 +6371,12 @@ __global__ void __launch_bounds__(256) k_int_step(IntK K)
         if (!K.vkept) K.pa[k][i] = 0.0;
       }
       gx = g[0]; gy = g[1]; gz = g[2];
+    }
+    if (tied) { gx = tied[3]; gy = tied[4]; gz = tied[5]; }
+    if (K.wud)
+    {
+      K.wud[i] = ud;
+      K.wax[i] = tied ? gx : ax; K.way[i] = tied ? gy : ay; K.waz[i] = tied ? gz : az;
     }
     const double vxp = __dadd_rn(vxn, __dmul_rn(dthnew, gx));
     const double vyp = __dadd_rn(vyn, __dmul_rn(dthnew, gy));
@@ -6969,6 +7007,353 @@ __global__ void k_end_last(EndK K, int np, const EnPart *part, double *h, double
 }
 static_assert(NCAND == 64, "k_end_last has two warps for the candidates");
 
+// ---------------------------------------------------------------------------------------------------- the light particles that go with their neighbours
+// ntie>0: tie.f90 says what it is for and has the formulas.  The operations are the ones made there, in the same order (this file is compiled without fused operations), so the bits are the CPU's: a step
+// that the CPU ends in the place of the device, or the other way round, changes nothing.  Queued behind k_end_last (or k_cand_dt), which has left the shortest limit in ddt:
+//   k_tie_hist    how many particles have their limit in each of the TIEB bins from that of the shortest one on
+//   k_tie_edge    the limit below which there are at most ntie of them, and the one of those that are looked at
+//   k_tie_list    these, with their exact limits
+//   k_tie_light   for each of them its neighbours, in the order of their numbers, whether it is light, and what it asks of the step
+//   k_tie_dt      the step, to ddt: k_int_step and everything else goes on with it; and who is tied (sl).  The same numbers to the memory of the host
+//   k_tie_sum     what the neighbours of the tied ones do, and what these have instead of their own acceleration (tr)
+//   k_tie_react   what the neighbours get from them (rs), in fixed point
+// The arrays of the step are left as they are (k_int_step looks in sl for what to use instead): if the CPU has to end the step after all, it starts from them.
+enum { TIEB = 256, TIEBIT = 46, TIEMOST = 1024, TIEN = 512, TIEP = 16 };      // (tie_nb, tie_bit and tie_most of tie_mod; the most neighbours; how many particles a thread takes)
+constexpr double TIENEAR = 3.9999;                                              // (tie_near)
+constexpr double TIELOOSE = 0.3, TIESOFT = 1.25, TIEHOT = 16.0, TIECOLD = 0.01; // (tie_loose, tie_soft, tie_hot, tie_cold)
+struct TieHead
+{
+  int k[TIEB];
+  double edge, reach, dtmin, dt, rscal[2];
+  unsigned long long dl, fm[2];         // the bits of the smallest of what they ask of the step, and of the largest part that a neighbour gets: of the force, and of the energy
+  int nl, nt, bad, ns;                  // the particles that are looked at, those that are tied; bad: one has no list on the device, or one that is too long; ns: those with a limit below tie_soft_edge
+};
+struct TieArg
+{
+  int n, sch, lcap, places, most;       // places=1: the lists have places of the work (FView::both); 0: particles
+  double c1, c3, light, dth;
+  const float *fw;
+  const double *x, *y, *z, *vx, *vy, *vz, *vxo, *vyo, *vzo, *ax, *ay, *az, *ud, *u, *uij, *hp, *am;
+  const SphOut *sout;
+  const int *inv, *list;
+  double *ddt;
+  TieHead *hd, *hh;
+  int *sl, *who, *nb, *nn, *lt;         // lt: 1 light, 3 below tie_loose, 2 tied; nb: the neighbours, TIEN for each; nn: how many
+  double *dti, *uc, *tr;                // uc: the least u of a neighbour that takes a part of the force
+  long long *rs;
+};
+__device__ __forceinline__ int tie_bin(double d) { return (int)(__double_as_longlong(d) >> TIEBIT); }
+__device__ __forceinline__ double tie_edge(int b) { return __longlong_as_double((long long)b << TIEBIT); }
+// (roots, divisions and sums only: the bits are the CPU's, while those of cand_step may differ in the last one from the powers of the C library)
+__device__ __forceinline__ double tie_rate(const TieArg &K, int i)
+{
+  const double v2 = (K.vx[i] * K.vx[i] + K.vy[i] * K.vy[i]) + K.vz[i] * K.vz[i];
+  return sqrt(fmax(K.uij[i], v2 / 16.0)) / (K.c1 * K.hp[i]);
+}
+__device__ __forceinline__ double tie_limit(const TieArg &K, int i) { return 1.0 / (tie_rate(K, i) + fabs(K.ud[i]) / (K.c3 * K.u[i])); }
+
+// (below this a particle may be one that is let go in the middle of a long change of the velocity)
+__device__ __forceinline__ double tie_soft_edge(const TieArg &K, int b0) { return (K.dth + 0.5 * tie_edge(b0 + TIEB)) / TIESOFT; }
+
+// (the numbers in single precision are off by less than 2e-6, see k_end_last: where that may matter for the bin the exact limit is made; 0 is a particle whose numbers are not ordinary ones)
+__global__ void k_tie_hist(TieArg K)
+{
+  __shared__ int S[TIEB];
+  const int t = threadIdx.x;
+  S[t] = 0;
+  __syncthreads();
+  const double dtmin = *K.ddt;
+  if (!(dtmin > 0.0)) return;
+  const int b0 = tie_bin(dtmin);
+  const double soft = tie_soft_edge(K, b0);
+  const float fs = (float)soft, thr = fmaxf((float)tie_edge(b0 + TIEB), fs) * 1.00001f;
+  int ns = 0;
+  for (int k = 0; k < TIEP; k++)
+  {
+    const int i = (blockIdx.x * TIEP + k) * TIEB + t;
+    if (i >= K.n) break;
+    const float f = K.fw[i];
+    if (!(f < thr)) continue;
+    int b = tie_bin((double)(f * 0.99999f));
+    bool in = f * 1.00001f < fs;
+    if (f == 0.0f || b != tie_bin((double)(f * 1.00001f)) || (!in && f * 0.99999f < fs))
+    {
+      const double d = tie_limit(K, i);
+      b = tie_bin(d);
+      in = d < soft;
+    }
+    if (in) ns++;
+    b = max(0, b - b0);      // (the shortest may be below dt in the last bit)
+    if (b < TIEB) atomicAdd(&S[b], 1);
+  }
+  if (ns) atomicAdd(&K.hd->ns, ns);
+  __syncthreads();
+  if (S[t]) atomicAdd(&K.hd->k[t], S[t]);
+}
+// (and the counts are cleared for the next step)
+__global__ void k_tie_edge(TieArg K)
+{
+  __shared__ int S[TIEB];
+  const int t = threadIdx.x;
+  S[t] = K.hd->k[t];
+  K.hd->k[t] = 0;
+  __syncthreads();
+  if (t) return;
+  const double dtmin = *K.ddt;
+  int m = 0, b = 0;
+  if (dtmin > 0.0)
+    for (; b < TIEB && m + S[b] <= K.most; b++) m += S[b];
+  const double edge = m > 0 ? tie_edge(tie_bin(dtmin) + b) : 0.0;
+  K.hd->edge = edge;
+  K.hd->reach = m > 0 && K.hd->ns <= K.most ? fmax(edge, tie_soft_edge(K, tie_bin(dtmin))) : edge;
+  K.hd->ns = 0;
+  K.hd->dtmin = dtmin;
+  K.hd->rscal[0] = K.hd->rscal[1] = 0.0;
+  K.hd->dl = 0x7FEFFFFFFFFFFFFFULL;
+  K.hd->fm[0] = K.hd->fm[1] = 0;
+  K.hd->nl = 0; K.hd->nt = 0; K.hd->bad = 0;
+}
+__global__ void k_tie_list(TieArg K)
+{
+  const double edge = K.hd->reach;
+  if (!(edge > 0.0)) return;
+  const float thr = (float)edge * 1.00001f;
+  for (int k = 0; k < TIEP; k++)
+  {
+    const int i = (blockIdx.x * TIEP + k) * blockDim.x + threadIdx.x;
+    if (i >= K.n) break;
+    if (!(K.fw[i] < thr)) continue;
+    const double d = tie_limit(K, i);
+    if (!(d < edge)) continue;
+    const int q = atomicAdd(&K.hd->nl, 1);
+    if (q < K.most) { K.who[q] = i; K.dti[q] = d; }
+  }
+}
+// a warp for each of them.  Its neighbours are put in the order of their numbers, and the 32 threads make 32 sums side by side, which are then added two by two
+struct TieSh { int id[TIEN], so[TIEN]; };
+__global__ void k_tie_light(TieArg K)
+{
+  __shared__ TieSh S;
+  const unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x, q = blockIdx.x;
+  if (q >= min(K.hd->nl, K.most)) return;
+  const int i = K.who[q], o = K.inv[i], nn = o < 0 ? TIEN + 1 : K.sout[o].nn;
+  if (nn > TIEN)
+  {
+    if (lane == 0) { K.hd->bad = 1; K.lt[q] = 0; K.nn[q] = 0; }
+    return;
+  }
+  const int fo = o / K.sch * K.sch * K.lcap + K.sout[o].first;
+  const double x = K.x[i], y = K.y[i], z = K.z[i], h = K.hp[i], h2 = h * h;
+  int na = 0;
+  for (int k = lane; k < nn; k += 32)
+  {
+    const int e = K.list[fo + k], j = K.places ? K.sout[e > 0 ? e - 1 : K.inv[-e - 1]].idx : e - 1;
+    const double dx = x - K.x[j], dy = y - K.y[j], dz = z - K.z[j];
+    const bool in = j != i && dx * dx + dy * dy + dz * dz < TIENEAR * h2;
+    S.id[k] = in ? j : 0x7fffffff;
+    na += in ? 1 : 0;
+  }
+  for (int w = 16; w > 0; w >>= 1) na += __shfl_xor_sync(full, na, w);
+  __syncthreads();
+  for (int k = lane; k < nn; k += 32)
+  {
+    const int j = S.id[k];
+    if (j == 0x7fffffff) continue;
+    int c = 0;
+    for (int m = 0; m < nn; m++) c += S.id[m] < j ? 1 : 0;
+    S.so[c] = j;
+  }
+  __syncthreads();
+  double s0 = 0.0, s1 = 0.0, s3 = 0.0;
+  for (int k = lane; k < na; k += 32)
+  {
+    const int j = S.so[k];
+    const double dx = x - K.x[j], dy = y - K.y[j], dz = z - K.z[j], r2 = dx * dx + dy * dy + dz * dz, wq = 1.0 - r2 / (4.0 * h2);
+    s0 = s0 + wq;
+    s1 = s1 + wq * K.am[j];
+    s3 = s3 + (wq * K.am[j]) * K.u[j];
+    K.nb[(size_t)q * TIEN + k] = j;
+  }
+  for (int w = 16; w > 0; w >>= 1) { s0 = s0 + __shfl_down_sync(full, s0, w); s1 = s1 + __shfl_down_sync(full, s1, w); s3 = s3 + __shfl_down_sync(full, s3, w); }
+  if (lane) return;
+  const double am = K.am[i], d = K.dti[q], hot = (am * K.u[i]) * s0;
+  const bool light = s0 > 3.0 && am * s0 < K.light * s1 && hot < TIEHOT * s3, near = am * s0 < fmax(K.light, TIELOOSE) * s1 && hot < 4.0 * TIEHOT * s3;
+  const double dl = light ? 1.0 / (tie_rate(K, i) * sqrt(am * s0 / s1) + fabs(K.ud[i]) / (K.c3 * K.u[i])) : d;
+  K.nn[q] = na;
+  K.uc[q] = s1 > 0.0 ? TIECOLD * s3 / s1 : 0.0;
+  K.lt[q] = light ? 1 : near ? 3 : 0;
+  atomicMin(&K.hd->dl, (unsigned long long)__double_as_longlong(dl));
+}
+__global__ void k_tie_dt(TieArg K)
+{
+  const int t = threadIdx.x, nl = min(K.hd->nl, K.most);
+  const double dtmin = K.hd->dtmin, dtn = fmax(dtmin, fmin(K.hd->edge, __longlong_as_double((long long)K.hd->dl)));
+  for (int q = t; q < nl && dtn > dtmin; q += blockDim.x)
+    if (K.lt[q] == 1 && K.dti[q] < dtn)
+    {
+      K.lt[q] = 2;
+      atomicAdd(&K.hd->nt, 1);
+    }
+  __syncthreads();
+  const double dt = K.hd->nt > 0 ? dtn : dtmin;      // (nobody is light: dtn may be above dtmin in the last bit)
+  __syncthreads();
+  // (and the light ones for which this change of the velocity, half of it from the step before, is still too long)
+  const double s = K.dth + 0.5 * dt;
+  for (int q = t; q < nl; q += blockDim.x)
+  {
+    if ((K.lt[q] == 1 || K.lt[q] == 3) && TIESOFT * K.dti[q] < s)
+    {
+      K.lt[q] = 2;
+      atomicAdd(&K.hd->nt, 1);
+    }
+    if (K.lt[q] == 2) K.sl[K.who[q]] = -(q + 1);
+  }
+  __syncthreads();
+  if (t) return;
+  K.hd->dt = dt;
+  *K.ddt = K.hd->bad ? 0.0 : dt;
+  K.hh->dtmin = dtmin; K.hh->dt = dt; K.hh->nl = nl; K.hh->nt = K.hd->nt; K.hh->bad = K.hd->bad;
+}
+// tr: 0-2 the acceleration in this step, 3-5 the one of the next prediction, 6 the mass over the sum of the weights, 7-9 what is left of its own acceleration, 10 the energy of its motion that this takes away
+__global__ void k_tie_sum(TieArg K)
+{
+  const unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x, q = blockIdx.x;
+  if (q >= min(K.hd->nl, K.most) || K.lt[q] != 2) return;
+  const int i = K.who[q], na = K.nn[q];
+  const double x = K.x[i], y = K.y[i], z = K.z[i], h = K.hp[i], h2 = h * h, uc = K.uc[q];
+  double s[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  for (int k = lane; k < na; k += 32)
+  {
+    const size_t e = (size_t)q * TIEN + k;
+    for (int m = 0; m < TIER; m++) K.rs[TIER * e + m] = 0;
+    const int j = K.nb[e];
+    if (K.sl[j] < 0 || K.u[j] < uc) continue;
+    const double dx = x - K.x[j], dy = y - K.y[j], dz = z - K.z[j], r2 = dx * dx + dy * dy + dz * dz, w = K.am[j] * (1.0 - r2 / (4.0 * h2));
+    s[0] = s[0] + w;
+    s[1] = s[1] + w * K.vxo[j]; s[2] = s[2] + w * K.vyo[j]; s[3] = s[3] + w * K.vzo[j];
+    s[4] = s[4] + w * K.ax[j]; s[5] = s[5] + w * K.ay[j]; s[6] = s[6] + w * K.az[j];
+  }
+#pragma unroll
+  for (int w = 16; w > 0; w >>= 1)
+#pragma unroll
+    for (int m = 0; m < 7; m++) s[m] = s[m] + __shfl_down_sync(full, s[m], w);
+  if (lane) return;
+  const double sdt = K.dth + 0.5 * K.hd->dt, hs = 0.5 * sdt;
+  const double a[3] = {K.ax[i], K.ay[i], K.az[i]}, vo[3] = {K.vxo[i], K.vyo[i], K.vzo[i]};
+  double va[3] = {vo[0], vo[1], vo[2]}, aa[3] = {a[0], a[1], a[2]}, ex[3], rr[3], wm[3], c = 0.0, f = sdt * tie_rate(K, i);
+  if (s[0] > 0.0)
+  {
+    c = K.am[i] / s[0];
+    for (int m = 0; m < 3; m++) { va[m] = s[1 + m] / s[0]; aa[m] = s[4 + m] / s[0]; }
+  }
+  double fm = 0.0;
+  f = 1.0 / (1.0 + f * f);
+  for (int m = 0; m < 3; m++)
+  {
+    ex[m] = (((va[m] + sdt * aa[m]) + f * ((vo[m] - va[m]) + sdt * (a[m] - aa[m]))) - vo[m]) / sdt;
+    rr[m] = s[0] > 0.0 ? a[m] - ex[m] : 0.0;
+    wm[m] = (vo[m] + hs * ex[m]) - (va[m] + hs * aa[m]);
+    fm = fmax(fm, fabs(c * rr[m]));
+  }
+  double *r = K.tr + TIEW * (size_t)q;
+  for (int m = 0; m < 3; m++) { r[m] = ex[m]; r[3 + m] = aa[m] + f * (a[m] - aa[m]); r[7 + m] = rr[m]; }
+  r[6] = c;
+  r[10] = (rr[0] * wm[0] + rr[1] * wm[1]) + rr[2] * wm[2];
+  atomicMax(&K.hd->fm[0], (unsigned long long)__double_as_longlong(fm));
+  atomicMax(&K.hd->fm[1], (unsigned long long)__double_as_longlong(fabs(c * r[10])));
+}
+// (the first that gives something to a particle also gives it the place where that is added up: the one of its own neighbour in nb)
+__global__ void k_tie_react(TieArg K)
+{
+  const int lane = threadIdx.x, q = blockIdx.x;
+  if (q >= min(K.hd->nl, K.most) || K.lt[q] != 2) return;
+  const int i = K.who[q], na = K.nn[q];
+  double scal[2] = {0.0, 0.0};
+  for (int m = 0; m < 2; m++)
+  {
+    const unsigned long long fb = K.hd->fm[m];
+    if (!(__longlong_as_double((long long)fb) > 1.0e-290)) { if (m) break; return; }
+    const int e2 = (int)((fb >> 52) & 0x7ff) - 1022;                                // (fm = f * 2**e2, f from 0.5 to 1)
+    scal[m] = __longlong_as_double((long long)(1023 + 50 - e2) << 52);
+    if (lane == 0) K.hd->rscal[m] = __longlong_as_double((long long)(1023 - 50 + e2) << 52);
+  }
+  const double x = K.x[i], y = K.y[i], z = K.z[i], h = K.hp[i], h2 = h * h, uc = K.uc[q], *r = K.tr + TIEW * (size_t)q, c = r[6];
+  for (int k = lane; k < na; k += 32)
+  {
+    const int e = q * TIEN + k, j = K.nb[e];
+    if (K.sl[j] < 0 || K.u[j] < uc) continue;
+    const double dx = x - K.x[j], dy = y - K.y[j], dz = z - K.z[j], r2 = dx * dx + dy * dy + dz * dz, wq = 1.0 - r2 / (4.0 * h2);
+    const int old = atomicCAS(&K.sl[j], 0, e + 1);
+    const size_t p = TIER * (size_t)(old > 0 ? old - 1 : e);
+    for (int m = 0; m < TIER; m++)
+    {
+      const double v = (c * wq) * r[7 + m];
+      atomicAdd((unsigned long long *)&K.rs[p + m], (unsigned long long)(long long)(v * scal[m / 3] + copysign(0.5, v)));
+    }
+  }
+}
+
+FView g_tview;                          // the lists that the forces of this step were made from (gpu_sph_forces_)
+struct TieState
+{
+  size_t cap = 0;
+  int most = 0;
+  int *sl = 0, *who = 0, *nb = 0, *nn = 0, *lt = 0;
+  double *dti = 0, *uc = 0, *tr = 0;
+  long long *rs = 0;
+  TieHead *hd = 0, *hh = 0, *hhd = 0;
+};
+TieState g_tie;
+void tie_queue(int n, cudaStream_t st)
+{
+  const IntArm &A = g_it.arm;
+  Dev &d = g_dev[0];
+  FDev &f = g_fdev[0];
+  TieState &T = g_tie;
+  const int most = std::min(A.tie, (int)TIEMOST);
+  if ((size_t)n > T.cap || most > T.most)
+  {
+    cudaStreamSynchronize(st);
+    T.cap = 0;
+    T.most = 0;
+    dfree(T.sl); dfree(T.who); dfree(T.nb); dfree(T.nn); dfree(T.lt); dfree(T.dti); dfree(T.uc); dfree(T.tr); dfree(T.rs);
+    dmalloc(T.sl, g_it.cap);
+    dmalloc(T.who, most); dmalloc(T.nn, most); dmalloc(T.lt, most); dmalloc(T.dti, most); dmalloc(T.uc, most); dmalloc(T.tr, TIEW * (size_t)most);
+    dmalloc(T.nb, TIEN * (size_t)most); dmalloc(T.rs, TIER * TIEN * (size_t)most);
+    if (!T.hd)
+    {
+      dmalloc(T.hd, 1);
+      CK(cudaMemsetAsync(T.hd, 0, sizeof(TieHead), st));
+      CK(cudaHostAlloc((void **)&T.hh, sizeof(TieHead), cudaHostAllocMapped | cudaHostAllocPortable));
+      CK(cudaHostGetDevicePointer((void **)&T.hhd, T.hh, 0));
+    }
+    T.cap = g_it.cap;
+    T.most = most;
+  }
+  CK(cudaMemsetAsync(T.sl, 0, (size_t)n * sizeof(int), st));
+  TieArg K;
+  memset(&K, 0, sizeof K);
+  K.n = n; K.sch = g_tview.sch; K.lcap = g_tview.lcap; K.places = g_tview.both ? 1 : 0; K.most = most;
+  K.c1 = A.cn[0]; K.c3 = A.cn[2]; K.light = A.tielight; K.dth = A.dth;
+  K.fw = g_it.dfw;
+  K.x = d.x; K.y = d.y; K.z = d.z; K.vx = f.vx; K.vy = f.vy; K.vz = f.vz; K.vxo = g_it.vxo; K.vyo = g_it.vyo; K.vzo = g_it.vzo;
+  K.ax = g_it.dax; K.ay = g_it.day; K.az = g_it.daz; K.ud = g_it.udot; K.u = d.u; K.uij = g_it.uij; K.hp = d.hp; K.am = d.am;
+  K.sout = g_tview.sout; K.inv = g_tview.inv; K.list = g_tview.list;
+  K.ddt = g_it.ddt; K.hd = T.hd; K.hh = T.hhd;
+  K.sl = T.sl; K.who = T.who; K.nb = T.nb; K.nn = T.nn; K.lt = T.lt; K.dti = T.dti; K.uc = T.uc; K.tr = T.tr; K.rs = T.rs;
+  k_tie_hist<<<nblocks(n, TIEB * TIEP), TIEB, 0, st>>>(K);
+  k_tie_edge<<<1, TIEB, 0, st>>>(K);
+  k_tie_list<<<nblocks(n, 256 * TIEP), 256, 0, st>>>(K);
+  k_tie_light<<<most, 32, 0, st>>>(K);
+  k_tie_dt<<<1, 256, 0, st>>>(K);
+  k_tie_sum<<<most, 32, 0, st>>>(K);
+  k_tie_react<<<most, 32, 0, st>>>(K);
+  CK(cudaGetLastError());
+  g_it.tieq = true;
+}
+
 struct EnState
 {
   bool can = false;                     // the device holds everything that the sums need (set by gpu_sph_forces_)
@@ -7108,6 +7493,8 @@ int int_prepare(bool early)
     // (what the predicted steps have lost cannot be given back without the line)
     if (g_it.gevery > 1 && g_it.gw != 0.0 && !int_grav_held(n, 1)) why = 5;
   }
+  // (ntie>0: the sums over the neighbours are made from the lists of the device; if the forces were made from the CPU's, the CPU makes them)
+  if (!why && early && A.tie > 0 && !(g_tview.sout && g_tview.inv && g_tview.list)) why = 8;
   if (why) return why;
   Dev &d = g_dev[0];
   FDev &f = g_fdev[0];
@@ -7898,6 +8285,9 @@ void int_launch(double dt, double dthnew, const double *dtp)
   for (int a = 0; a < 6; a++) K.pa[a] = g_it.vp > 1 ? g_it.pa[3 * g_it.ps[a / 3] + a % 3] : 0;
   for (int a = 0; a < 3; a++) K.pw[a] = g_it.vp > 1 ? g_it.pa[3 * g_it.ps[2] + a] : 0;
   K.hash = g_it.dhash;
+  if (g_it.tieq) { K.sl = g_tie.sl; K.tr = g_tie.tr; K.rs = g_tie.rs; K.rscal = g_tie.hd->rscal; }
+  g_it.tieq = false;
+  if (g_it.check) { K.wax = g_it.dax; K.way = g_it.day; K.waz = g_it.daz; K.wud = g_it.udot; }
   // the velocities and u for the forces of the next step, packed (see gpu_sph_fearly_), only if the call that collects this one will let them be used; and what the build of the next step can start from
   const bool fastdrain = fast_drain_enabled() && A.skiplist != 0 && nown > 0, pack = fastdrain && fe_enabled();
   static const bool nostart = getenv("SPHGPU_NOSTART") != NULL;
@@ -7973,6 +8363,7 @@ void int_early_queue()
   g_it.early_wait = false;
   g_it.launched = false;
   g_it.moved = false;
+  g_it.tieq = false;
   try
   {
     const int why = int_prepare(true);
@@ -7994,6 +8385,7 @@ void int_early_queue()
       k_end_last<<<2, 256, 0, st>>>(g_endk, nblocks(n, ENB * ENK), g_en.part, g_en.hd, A.cn[0], A.cn[1], A.cn[2], A.cn[3], A.dtforce, wrong, g_it.ddt, g_it.hcandd, g_it.hflagd);
       CK(cudaGetLastError());
       CK(cudaEventRecord(g_en.ev, st));
+      if (A.tie > 0) tie_queue(n, st);
       CK(cudaEventRecord(g_it.evC, st));
       g_en.valid = true;
       g_it.early_wait = true;
@@ -8012,6 +8404,7 @@ void int_early_queue()
     k_cand_dt<<<1, 32, 0, st>>>(g_it.dcand, g_it.dflag, A.cn[0], A.cn[1], A.cn[2], A.cn[3], A.dtforce, wrong, g_it.ddt);
     k_cand_publish<<<1, 256, 0, st>>>(g_it.dcand, g_it.dflag, g_it.ddt, g_it.hcandd, g_it.hflagd);
     CK(cudaGetLastError());
+    if (A.tie > 0) tie_queue(n, st);
     CK(cudaEventRecord(g_it.evC, st));
     g_it.early_wait = true;
   }
@@ -8070,7 +8463,15 @@ void int_early_go(bool wait)
     double dt = 0.0;
     // (not a case for the candidates: a value that is not a number, a point particle, too many particles equal to the smallest)
     if (flags == 0 && m > 0 && m <= NCAND && A.cb) A.cb(&m, g_it.hcand, &dt, &ok);
+    // (ntie>0: the step that the device has made from the shortest limit, if that is the CPU's too)
+    if (ok && A.tie > 0 && (g_tie.hh->bad || memcmp(&dt, &g_tie.hh->dtmin, 8) != 0)) ok = 0;
     const bool right = ok && memcmp(&dt, &g_it.hcand[12 * NCAND], 8) == 0;
+    if (right && A.tie > 0)
+    {
+      dt = g_tie.hh->dt;
+      int nt = g_tie.hh->nt;
+      if (A.tcb) A.tcb(&dt, &nt);
+    }
     g_it.dt_trust = right;
     if (ok && !right) g_it.n_dtwrong++;
     if (g_it.launched && !right)
@@ -8087,6 +8488,7 @@ void int_early_go(bool wait)
       // the call is made after tstep, as without this.  (The gravity that it has kept may not be the final one, if the CPU is to give its own)
       if (!g_dir.got) for (int k = 0; k < 3; k++) if (!g_it.ghok[k]) g_it.ghid[k] = -1;
       g_it.pending = false;
+      g_it.tieq = false;
       g_it.n_eref++;
       return;
     }
@@ -9136,6 +9538,7 @@ extern "C"
       }
       if (g_it.early_ok)
       {
+        g_tview = views[0];
         int_early_queue();
         g_it.early_queued = g_it.pending;
         g_it.arm_used = true;
@@ -9816,6 +10219,14 @@ extern "C"
     for (int k = 0; k < 6; k++) g_it.hpa[k] = a[k];
   }
 
+  // ntie>0 (tie.f90), before gpu_sph_int_arm_: the most particles that may go with their neighbours in the step that follows (0: it is not to be), what a light one is, and gi_tie_cb of gpusph.f90
+  void gpu_sph_int_tie_(int *most, double *light, void (**cb)(double *, int *))
+  {
+    g_it.arm.tie = *most;
+    g_it.arm.tielight = *light;
+    g_it.arm.tcb = cb ? *cb : 0;
+  }
+
   // Before the forces of a step: what the device needs to go on by itself from them (see IntState).  cb: Fortran, the exact dt from the candidates (gi_dtcand_cb).  The arrays are the
   // CPU's, read only to give the device the old velocities when it does not hold them and, with SPHGPU_INTCHECK, to compare.  With armed=0 nothing is done in the middle of the step.
   void gpu_sph_int_arm_(int *armed, int *n_, int *nlow_, int *nup_, double *dth_, double *skin_, int *skiplist_, double *hfloor_, int *nnopt_, int *nselfg_, int *ngrav_, double *cn,
@@ -9840,7 +10251,7 @@ extern "C"
   // CPU's (see gpu_sph_int_arm_).  status: 0 queued, else the reason why not (see gpu_sph_int_stats_); nothing has changed on the device or on the CPU then.
   void gpu_sph_int_go_(int *n_, int *nlow_, int *nup_, double *dt_, double *dth_, double *dthnew_, double *skin_, int *skiplist_, double *hfloor_, int *nnopt_, int *nselfg_,
                        int *ngrav_, double *vxo, double *vyo, double *vzo, double *uo, double *vxdot, double *vydot, double *vzdot, double *udot, double *uijmax, double *divv,
-                       int *status)
+                       int *ntied_, int *status)
   {
     *status = 0;
     int_env();
@@ -9856,7 +10267,15 @@ extern "C"
       }
       if (g_it.pending) int_discard();
       g_it.adopt = false;
+      g_it.tieq = false;
       IntArm &A = g_it.arm;
+      if (*ntied_ > 0)
+      {
+        // (ntie>0: the CPU has tied some particles.  What they have instead of their own is with the device only if it has gone on with it: the next step starts from the arrays of the CPU)
+        *status = 8;
+        g_it.state_valid = false;
+        return;
+      }
       A.n = *n_; A.nlow = *nlow_ - 1; A.nup = *nup_; A.dth = *dth_; A.skin = *skin_; A.skiplist = *skiplist_; A.hfloor = *hfloor_; A.nnopt = *nnopt_; A.nselfg = *nselfg_; A.ngrav = *ngrav_;
       A.vxo = vxo; A.vyo = vyo; A.vzo = vzo; A.uo = uo; A.vxdot = vxdot; A.vydot = vydot; A.vzdot = vzdot; A.udot = udot; A.uijmax = uijmax; A.divv = divv;
       const int why = int_prepare(false);
@@ -9924,9 +10343,7 @@ extern "C"
           {"the old vz", g_it.vzo, vzo}, {"the old u", g_it.uo, uo}, {"h", d.hp, hp}, {"div v", d.divv, divv}, {"the mass", d.am, am},
           {"the x acceleration", g_it.dax, g_it.arm.vxdot}, {"the y acceleration", g_it.day, g_it.arm.vydot}, {"the z acceleration", g_it.daz, g_it.arm.vzdot},
           {"du/dt", g_it.udot, g_it.arm.udot}, {"uijmax", g_it.uij, g_it.arm.uijmax}};
-        // (nheatbal=1: the CPU has changed du/dt for its corrector, and the device has not written its own back: u and the old u say whether they are the same)
-        for (size_t k = 0; k < sizeof arr / sizeof arr[0]; k++)
-          if (!g_it.heat || arr[k].dv != g_it.udot) int_cmp(arr[k].nm, arr[k].dv, arr[k].hv, n, 0);
+        for (size_t k = 0; k < sizeof arr / sizeof arr[0]; k++) int_cmp(arr[k].nm, arr[k].dv, arr[k].hv, n, 0);
         if ((long long)hd != *hosthash)
         {
           fprintf(stderr, "StarSmasher (SPHGPU_INTCHECK): the arrays are the same but the sums of the check differ: device %016llx, CPU %016llx\n", hd, (unsigned long long)*hosthash);
