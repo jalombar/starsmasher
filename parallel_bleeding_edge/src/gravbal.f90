@@ -24,15 +24,17 @@
       integer, parameter :: nl=32,nrow=8,nw=4,lb=nl*nrow*nw,nv=16
       contains
 
-!     the n particles with the masses am at x, y, z have the gravity gx, gy, gz: takes the net force and the net torque away from it
-      subroutine gb_apply(n,am,x,y,z,gx,gy,gz)
-      integer, intent(in) :: n
-      real*8, intent(in) :: am(n),x(n),y(n),z(n)
-      real*8, intent(inout) :: gx(n),gy(n),gz(n)
+!     the particles n1 to n2 with the masses am at x, y, z have the gravity gx, gy, gz: takes the net force and the net torque away from
+!     it.  nr ranks of comm do the gravity, each one of its own particles, and the sums are those of all of them
+      subroutine gb_apply(n1,n2,nr,comm,am,x,y,z,gx,gy,gz)
+      include 'mpif.h'
+      integer, intent(in) :: n1,n2,nr,comm
+      real*8, intent(in) :: am(*),x(*),y(*),z(*)
+      real*8, intent(inout) :: gx(*),gy(*),gz(*)
       real*8, allocatable :: part(:,:)
       real*8 p(nl,16),s(16),m,mx,my,mz,q,qx,qy,qz,r(3),a(3),t(3),c(3),w(3),xx,yy,zz,xy,yz,zx,i1,i2,i3,c11,c22,c33,c12,c23,c31,det,tr
-      integer i,j,k,l,o,b,nb
-      nb=(n+lb-1)/lb
+      integer i,j,k,l,o,b,nb,ierr
+      nb=(n2-n1+lb)/lb
       allocate(part(16,nb))
 !     with q=m*|g|**2: q, q*r, m*g, m*(r x g) and q*(xx,yy,zz,xy,yz,zx)
 !$omp parallel do schedule(static) private(i,j,k,l,o,p,s,m,mx,my,mz,q,qx,qy,qz)
@@ -41,9 +43,9 @@
          do k=0,nw-1
             p=0.d0
             do j=0,nrow-1
-               i=(b-1)*lb+k*nl*nrow+j*nl
+               i=n1-1+(b-1)*lb+k*nl*nrow+j*nl
 !$omp simd private(m,mx,my,mz,q,qx,qy,qz)
-               do l=1,min(nl,n-i)
+               do l=1,min(nl,n2-i)
                   m=am(i+l)
                   mx=m*x(i+l)
                   my=m*y(i+l)
@@ -88,6 +90,7 @@
          s=s+p(1,:)
       enddo
       deallocate(part)
+      if(nr.gt.1) call mpi_allreduce(mpi_in_place,s,16,mpi_double_precision,mpi_sum,comm,ierr)
       if(.not.s(1).gt.0.d0) return
 !     the center r of the weights q, the net force a divided by their sum, and the torque t and the second moments of q about r
       r=s(2:4)/s(1)
@@ -124,7 +127,7 @@
       c(2)=-a(2)-(w(3)*r(1)-w(1)*r(3))
       c(3)=-a(3)-(w(1)*r(2)-w(2)*r(1))
 !$omp parallel do simd schedule(static) private(q)
-      do i=1,n
+      do i=n1,n2
          q=(gx(i)*gx(i)+gy(i)*gy(i))+gz(i)*gz(i)
          gx(i)=gx(i)+q*(c(1)+(w(2)*z(i)-w(3)*y(i)))
          gy(i)=gy(i)+q*(c(2)+(w(3)*x(i)-w(1)*z(i)))

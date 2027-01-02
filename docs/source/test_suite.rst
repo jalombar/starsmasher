@@ -115,7 +115,8 @@ something changed.  These tell you whether the answer is right.
        twentieth of what they change without it, and the energy is conserved as well.  The
        bytes do not depend on the number of threads or on which of the CPUs and the GPU
        advances the particles, and are the same for a run started from the checkpoint.
-       With the direct sum, block steps and two ranks it is off, and ``log0.sph`` says so.
+       It works with two and three ranks too.  With the direct sum and block steps it is off,
+       and ``log0.sph`` says so.
    * - ``gpu_sph``
      - ``ngpusph = 1`` (the smoothing lengths, densities and neighbour lists on the GPU) gives exactly the bits of
        ``ngpusph = 0``: the energies of every row and the bytes of every dump, on
