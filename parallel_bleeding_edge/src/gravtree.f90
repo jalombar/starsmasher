@@ -59,6 +59,7 @@ module gravtree
   implicit none
   private
   public :: gt_forces, gt_gpu, gt_start, gt_finish, gt_pend, gt_early, gt_int_mark_m, gt_int_ok_m, gt_int_early_ok_m
+  public :: gpu_visit_end, gpu_visit_take
   public :: gt_step_begin_m, gt_step_end_m, gt_dumped_m, gt_dumped_take_m, gt_report_m, gt_o4
   integer, parameter :: dp = kind(1.d0)
   integer, parameter :: lenf = 20
@@ -131,6 +132,8 @@ module gravtree
   ! one that reads it; ginv_ok says that it is the one of the tree that stands
   integer, allocatable, save :: ginv(:)
   logical, save :: ginv_want = .false., ginv_ok = .false.
+  ! gt_noinv: the gravity of the visit goes to the arrays of the cpus by itself (Direct in sph_gpu.cu), ginv was not made
+  logical, save :: gt_noinv = .false.
   ! the integration on the device (gpusph.f90, gi_*) needs the particle at each place of the tree (gind) to add the gravity to the accelerations: gt_ginv_send makes the structure of the
   ! tree give the address of gind to the library (gpu_sph_int_gind); gt_visits counts the visits queued on the gpus, gt_visits_mark is the count at the start of the step
   logical, save :: gt_ginv_send = .false.
@@ -202,6 +205,12 @@ module gravtree
        import :: c_int
        integer(c_int), intent(out) :: ierr
      end subroutine gpu_tree_wait
+     subroutine gpu_tree_bring() bind(C, name='gpu_tree_bring_')
+     end subroutine gpu_tree_bring
+     subroutine gpu_sph_direct_now(yes) bind(C, name='gpu_sph_direct_now_')
+       import :: c_int
+       integer(c_int), intent(out) :: yes
+     end subroutine gpu_sph_direct_now
      subroutine gpu_sph_solved(yes) bind(C, name='gpu_sph_solved_')
        import :: c_int
        integer(c_int), intent(out) :: yes
@@ -648,6 +657,7 @@ contains
     logical, intent(in) :: act(n), blk
     integer(c_int) :: ok
     ginv_want = .true.
+    gt_noinv = .false.
     if (st_half .and. st_half_n == n) then
        if (st_part) then
           am_p => am
@@ -663,8 +673,10 @@ contains
              call top_moments()
              call gpu_visit_pack_nodes(n)
              call gpu_visit_launch(n, nk, theta*theta)
-             ! (only who collects the results reads it: made when the device has its work)
-             if (.not. ginv_ok) call make_ginv(n)
+             ! (only who collects the results reads it: made when the device has its work, if the cpus are going to)
+             call gpu_sph_direct_now(ok)
+             gt_noinv = ok == 1
+             if (.not. (ginv_ok .or. gt_noinv)) call make_ginv(n)
              return
           end if
           ! the device cannot make the particles of the visit after all
@@ -1349,10 +1361,20 @@ contains
 !     particles
 !     that were done).
   subroutine gpu_visit_finish(gx, gy, gz, gpot)
-    use gpusph_mod, only: gi_limok
     real(dp), intent(inout) :: gx(*), gy(*), gz(*), gpot(*)
-    integer :: i, ig, ierr
+    logical :: again
     if (.not. gt_pend) stop 'gravtree: gpu_visit_finish without a visit'
+    if (ps_nwork > 0) call gpu_tree_bring()
+    call gpu_visit_end(again)
+    call gpu_visit_take(gx, gy, gz, gpot)
+  end subroutine gpu_visit_finish
+
+!     waits for the visit.  again: it had to be done again (the results are right, but who read them on the device before had others)
+  subroutine gpu_visit_end(again)
+    use gpusph_mod, only: gi_limok
+    logical, intent(out) :: again
+    integer(c_int) :: ierr
+    again = .false.
     if (ps_nwork > 0) then
        call gpu_tree_wait(ierr)
        if (ierr == 1) then
@@ -1363,10 +1385,16 @@ contains
           stop 'gravtree: no room in the pool of the visit on the gpu'
        end if
        ! the visit was done again: the limits of the step that the device made from its first results are not those of these ones (tstep makes them)
-       if (ierr < 0) gi_limok = .false.
+       again = ierr < 0
+       if (again) gi_limok = .false.
     end if
     gt_pend = .false.
+  end subroutine gpu_visit_end
 
+!     the results of the visit in gx, gy, gz, gpot
+  subroutine gpu_visit_take(gx, gy, gz, gpot)
+    real(dp), intent(inout) :: gx(*), gy(*), gz(*), gpot(*)
+    integer :: i, ig
     if (.not. ginv_ok) call make_ginv(ps_n)
     if (ps_all) then
 !$omp parallel do schedule(static) private(i, ig)
@@ -1396,7 +1424,7 @@ contains
           gpot(ig) = 0.d0
        end if
     end do
-  end subroutine gpu_visit_finish
+  end subroutine gpu_visit_take
 
 !     A visit that was queued is not wanted (a new one starts): wait for it.
   subroutine gpu_visit_discard()
@@ -2356,7 +2384,7 @@ contains
     integer, intent(in) :: n
     integer, intent(out) :: ok
     ok = 0
-    if (gt_pend .or. .not. ginv_ok) return
+    if (gt_pend .or. .not. (ginv_ok .or. gt_noinv)) return
     if (ps_n /= n .or. ps_ilow /= 1 .or. ps_ihigh /= n .or. ps_nwork <= 0) return
     if (gt_visits /= gt_visits_mark + 1) return
     ok = 1
@@ -2368,7 +2396,7 @@ contains
     integer, intent(in) :: n
     integer, intent(out) :: ok
     ok = 0
-    if (.not. gt_pend .or. .not. ginv_ok) return
+    if (.not. gt_pend .or. .not. (ginv_ok .or. gt_noinv)) return
     if (ps_n /= n .or. ps_ilow /= 1 .or. ps_ihigh /= n .or. ps_nwork <= 0) return
     if (gt_visits /= gt_visits_mark + 1) return
     ok = 1
@@ -2464,6 +2492,21 @@ subroutine gt_int_ok(n, ok)
   call gt_int_ok_m(n, ok)
   return
 end subroutine gt_int_ok
+
+!     the end of a visit whose results the device gives to the cpus by itself (gpusph_dend in gpusph.f90), and the results of one that was done again
+subroutine gt_visit_end(again)
+  use gravtree
+  logical again
+  call gpu_visit_end(again)
+  return
+end subroutine gt_visit_end
+
+subroutine gt_visit_take(gxo, gyo, gzo, grpoto)
+  use gravtree
+  real*8 gxo(*), gyo(*), gzo(*), grpoto(*)
+  call gpu_visit_take(gxo, gyo, gzo, grpoto)
+  return
+end subroutine gt_visit_take
 
 subroutine gt_int_early_ok(n, ok)
   use gravtree

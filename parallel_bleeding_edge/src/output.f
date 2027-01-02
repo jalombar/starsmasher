@@ -591,9 +591,9 @@ c     temperature before it can be added to the energy budget.
                rhocgs=rho(i)*munit/runit3
 c     pressure_one found this temperature from these u, rho and mean molecular weight when pressure was called
 c     (same arguments of gettemperature): then it is not found again
-               if(nintvar.eq.tmemo_nv .and. tmemo_u(i).eq.u(i) .and.
+               if(nintvar.eq.tmemo_nv .and. (tmemo_all .or. (tmemo_u(i).eq.u(i) .and.
      $              tmemo_rho(i).eq.rho(i) .and.
-     $              tmemo_mu(i).eq.meanmolecular(i)) then
+     $              tmemo_mu(i).eq.meanmolecular(i)))) then
                   temperature=tempcache(i)
                else
                   call gettemperature(qconst*rhocgs/meanmolecular(i),
@@ -813,6 +813,8 @@ c     log stays at one per dtmaxblk, plus the first call, at the start.
 
          epot=0.d0
          if(ngr.ne.0)then
+c     (the potential may be on its way from the GPU)
+            call gpu_sph_direct_wait(2)
 c     do loop to get total gravitational potential energy:
 c     the sum is made by blocks.  The loop that follows it is the one that
 c     reports point masses and NaNs, and it adds up epot itself in the
