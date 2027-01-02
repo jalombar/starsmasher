@@ -79,7 +79,7 @@ Time and output
    * - ``nhdf5``
      - ``0``
      - every run
-     - snapshot format: 0 writes out\*.sph only, 1 writes out\*.h5 (HDF5) as well, 2 writes out\*.h5 only.  1 and 2 need a build made with make HDF5=1.  2 leaves no out\*.sph, which startfile1 and splash read, so use it only to analyse a run.  restartrad.sph is always written in the native format
+     - snapshot format: 0 writes out\*.sph only, 1 writes out\*.h5 (HDF5) as well, 2 writes out\*.h5 only, 3 writes a light out\*.h5 only: single precision, without the accelerations, udot and divv (52 bytes for each particle; out\*.sph takes 148).  1, 2 and 3 need a build made with make HDF5=1.  2 and 3 leave no out\*.sph, which startfile1 and splash read, so use it only to analyse a run.  restartrad.sph is always written in the native format
 
 .. _sph-input-the-particles:
 

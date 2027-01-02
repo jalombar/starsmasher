@@ -14,7 +14,8 @@ one per column, named like the Fortran variables of the code.
 
 The columns are x y z am hp rho vx vy vz vxdot vydot vzdot u udot grpot
 meanmolecular cc divv, and ueq tthermal as well when the run had ncooling not 0.
-Everything is float64 except cc, which is int32.  Everything is in code units
+Everything is float64 except cc, which is int32.  The light files of nhdf5=3 hold
+float32 instead, and have no vxdot vydot vzdot udot divv.  Everything is in code units
 (see the page on units in the documentation); `code_units` gives the factors.
 
 out*.sph is a Fortran sequential unformatted file written by gfortran, which is

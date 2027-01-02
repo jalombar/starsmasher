@@ -230,7 +230,10 @@ something changed.  These tell you whether the answer is right.
      - With ``nhdf5=1`` the ``out*.h5`` snapshots hold exactly the numbers of
        the ``out*.sph`` ones, bit for bit, in every column and every entry of
        the header; with ``nhdf5=2`` the same files appear without
-       ``out*.sph``; ``restartrad.sph`` stays native.  Skipped unless the
+       ``out*.sph``, and with ``nhdf5=3`` light ones that hold 13 of the columns
+       rounded to single precision; the run itself writes the same files as the
+       thread does (``STARSMASHER_DUMPWAIT=1``), and a file that cannot be written
+       stops the run; ``restartrad.sph`` stays native.  Skipped unless the
        build has HDF5 and ``h5py`` is installed.
    * - ``snapshots``
      - The ``out*.sph`` that a thread writes while the run goes on are byte for

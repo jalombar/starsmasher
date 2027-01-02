@@ -2,10 +2,10 @@
  * hdf5_dump.c -- writes a StarSmasher snapshot as an HDF5 file.
  *
  * Built only with `make HDF5=1`; without it hdf5_stub.f takes its place and
- * says the writer is not there.  dumph5 in output.f calls these functions,
- * through iso_c_binding, from the same place and with the same arrays that
- * dump uses for out*.sph, so the two files hold the same numbers.  Only rank 0
- * writes.  The C API is used, and not the Fortran modules of HDF5, because the
+ * says the writer is not there.  dumph5 in output.f calls the last four
+ * functions, through iso_c_binding, from the same place and with copies of the
+ * arrays that dump uses for out*.sph, so the two files hold the same numbers.
+ * Only rank 0 writes.  The C API is used, and not the Fortran modules of HDF5, because the
  * .mod files depend on the version of the Fortran compiler and the C API does
  * not.
  *
@@ -20,6 +20,10 @@
  *                named like the Fortran variable (float64; cc is int32), each
  *                with the attributes `description` and `units`
  *
+ * With nhdf5=3 the files are light ones: float32 in place of float64, and
+ * without the columns that a picture or an analysis seldom needs (the
+ * accelerations, udot and divv).  /header then has the attribute `content`.
+ *
  * The datasets are not compressed: measured on real data, deflate (levels 1
  * and 4, with the shuffle filter) saves about a quarter of the size and makes
  * the write about eleven times slower and the read eight to nine times slower.
@@ -28,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <hdf5.h>
 
 #define FORMAT_VERSION 1
@@ -108,7 +113,7 @@ int ss_h5_available(void) { return 1; }
 
 static int fail(const char *what)
 {
-    fprintf(stderr, " hdf5_dump: %s failed\n", what);
+    fprintf(stderr, " hdf5_dump: %s: %s failed\n", S.path, what);
     if (S.particles >= 0) H5Gclose(S.particles);
     if (S.header >= 0) H5Gclose(S.header);
     if (S.file >= 0) H5Fclose(S.file);
@@ -161,32 +166,19 @@ static int attr_entry(hid_t loc, const entry *e, double v)
     return attr_double(loc, e->name, v);
 }
 
-/* Opens <fname>.tmp and writes /header.  hdr has the 25 entries of the header
+/* Opens <S.path>.tmp and writes /header.  hdr has the 25 entries of the header
  * of out*.sph in file order, ext the NEXT settings; integers are passed as
- * doubles.  The file gets its final name in ss_h5_close, so that a run killed
- * in the middle of a write never leaves a half-written out*.h5 behind. */
-int ss_h5_create(const char *fname, int ntot, const double *hdr, int nhdr,
-                 const double *ext, int next)
+ * doubles.  The file gets its final name in closefile, so that a run killed in
+ * the middle of a write never leaves a half-written out*.h5 behind. */
+static int create(int ntot, const double *hdr, const double *ext, int light)
 {
     int i;
     unsigned maj, min, rel;
     char ver[64];
     hid_t fapl;
 
-    if (nhdr != NHDR || next != NEXT) {
-        fprintf(stderr, " hdf5_dump: header has %d/%d entries, expected "
-                "%d/%d\n", nhdr, next, NHDR, NEXT);
-        return 1;
-    }
-    /* One writer, one file: the locking of HDF5 only gets in the way, and
-     * fails outright on some network file systems. */
-    setenv("HDF5_USE_FILE_LOCKING", "FALSE", 0);
-
     S.ntot = (hsize_t)ntot;
-
-    if (strlen(fname) + 5 > sizeof(S.tmp)) return fail("file name too long");
-    strcpy(S.path, fname);
-    snprintf(S.tmp, sizeof(S.tmp), "%s.tmp", fname);
+    snprintf(S.tmp, sizeof(S.tmp), "%s.tmp", S.path);
 
     fapl = H5P_DEFAULT;
     S.file = H5Fcreate(S.tmp, H5F_ACC_TRUNC, H5P_DEFAULT, fapl);
@@ -211,6 +203,9 @@ int ss_h5_create(const char *fname, int ntot, const double *hdr, int nhdr,
     snprintf(ver, sizeof(ver), "%u.%u.%u", maj, min, rel);
     if (attr_string(S.header, "hdf5_library_version", ver))
         return fail("writing the library version");
+    if (light && attr_string(S.header, "content", "single precision, without "
+                             "vxdot, vydot, vzdot, udot and divv"))
+        return fail("writing the content");
     return 0;
 }
 
@@ -242,18 +237,7 @@ static int put(const char *name, hid_t ftype, hid_t mtype, const void *data)
     return bad ? fail("writing a dataset") : 0;
 }
 
-/* The caller passes the first element of a Fortran array of at least ntot. */
-int ss_h5_put_double(const char *name, const double *a)
-{
-    return put(name, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, a);
-}
-
-int ss_h5_put_int(const char *name, const int *a)
-{
-    return put(name, H5T_STD_I32LE, H5T_NATIVE_INT, a);
-}
-
-int ss_h5_close(void)
+static int closefile(void)
 {
     herr_t r = 0;
     if (S.particles >= 0) r |= H5Gclose(S.particles);
@@ -271,4 +255,105 @@ int ss_h5_close(void)
         return 1;
     }
     return 0;
+}
+
+/*
+ * What dumph5 calls: ss_h5_begin, ss_h5_column for every column and ss_h5_go.
+ * A thread then writes the file while the run goes on with its steps; the
+ * arrays given to ss_h5_column must stay as they are until ss_h5_begin or
+ * ss_h5_wait has come back.
+ *
+ * Only one thread is in the HDF5 library at a time, which is what a library
+ * built without thread safety asks for: ss_h5_begin waits for the file before,
+ * and the run calls HDF5 nowhere else.  The run itself opens the library, since
+ * one built with MPI may call MPI then, and only the main thread may.
+ */
+static struct {
+    int ntot, ncols, light, running, error, atexit;
+    double hdr[NHDR], ext[NEXT];
+    struct {
+        const char *name;
+        const void *a;
+        int kind;
+    } col[NCOLS];
+    pthread_t thread;
+} W;
+
+static void *writefile(void *arg)
+{
+    int i, bad = create(W.ntot, W.hdr, W.ext, W.light);
+    for (i = 0; i < W.ncols && !bad; i++) {
+        const char *name = W.col[i].name;
+        const void *a = W.col[i].a;
+        if (W.col[i].kind == 0) bad = put(name, H5T_IEEE_F64LE, H5T_NATIVE_DOUBLE, a);
+        if (W.col[i].kind == 1) bad = put(name, H5T_IEEE_F32LE, H5T_NATIVE_FLOAT, a);
+        if (W.col[i].kind == 2) bad = put(name, H5T_STD_I32LE, H5T_NATIVE_INT, a);
+    }
+    W.error = bad ? bad : closefile();
+    return arg;
+}
+
+/* Until the last file is written: 0 if it was, or if there was none. */
+int ss_h5_wait(void)
+{
+    if (W.running) pthread_join(W.thread, NULL);
+    W.running = 0;
+    return W.error;
+}
+
+/* stop, and the end of the program: the file is finished before HDF5 closes */
+static void atend(void) { ss_h5_wait(); }
+
+/* light: the header says that the columns are those of nhdf5=3 */
+int ss_h5_begin(const char *fname, int ntot, const double *hdr, int nhdr,
+                const double *ext, int next, int light)
+{
+    if (ss_h5_wait()) return 1;
+    if (nhdr != NHDR || next != NEXT) {
+        fprintf(stderr, " hdf5_dump: header has %d/%d entries, expected "
+                "%d/%d\n", nhdr, next, NHDR, NEXT);
+        return 1;
+    }
+    if (strlen(fname) >= sizeof(S.path)) {
+        fprintf(stderr, " hdf5_dump: file name too long: %s\n", fname);
+        return 1;
+    }
+    strcpy(S.path, fname);
+    W.ntot = ntot;
+    W.light = light;
+    W.ncols = 0;
+    memcpy(W.hdr, hdr, sizeof(W.hdr));
+    memcpy(W.ext, ext, sizeof(W.ext));
+    /* One writer, one file: the locking of HDF5 only gets in the way, and
+     * fails outright on some network file systems. */
+    setenv("HDF5_USE_FILE_LOCKING", "FALSE", 0);
+    return H5open() < 0;
+}
+
+/* kind: 0 for real*8, 1 for real*4, 2 for integer */
+int ss_h5_column(const char *name, const void *a, int kind)
+{
+    int c;
+    for (c = 0; c < NCOLS; c++)
+        if (strcmp(COLS[c].name, name) == 0) break;
+    if (c == NCOLS || W.ncols == NCOLS) {
+        fprintf(stderr, " hdf5_dump: unknown column %s\n", name);
+        return 1;
+    }
+    W.col[W.ncols].name = COLS[c].name;
+    W.col[W.ncols].a = a;
+    W.col[W.ncols].kind = kind;
+    W.ncols++;
+    return 0;
+}
+
+/* wait: the run writes the file itself.  Without it an error is known at the next ss_h5_begin or ss_h5_wait. */
+int ss_h5_go(int wait)
+{
+    if (!W.atexit) W.atexit = atexit(atend) == 0;
+    W.error = 0;
+    W.running = !wait && pthread_create(&W.thread, NULL, writefile, NULL) == 0;
+    if (W.running) return 0;
+    writefile(NULL);
+    return W.error;
 }

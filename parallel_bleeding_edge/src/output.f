@@ -171,9 +171,16 @@ c     writes the snapshot that dump writes to out*.sph, as the HDF5 file
 c     h5name instead (nhdf5>0 in sph.input; needs make HDF5=1).  duout calls
 c     it on rank 0 at the same point as dump, so it sees the same arrays,
 c     after the same gathers, and the numbers are the same by construction.
+c     With nhdf5=3 they are rounded to real*4, and the accelerations, udot
+c     and divv are left out: 52 bytes for each particle instead of 140.
+c     The columns are copied here, with all the threads, and a thread writes
+c     the file while the run goes on, as for out*.sph (dumpfile.f90).  The
+c     run waits for a file before it makes the next one, and at its end
+c     (dumph5_wait).  With STARSMASHER_DUMPWAIT=1 in the environment the run
+c     writes the file itself.
 c     The writer is in hdf5_dump.c, reached through iso_c_binding.  It is
 c     described in docs/source/using/hdf5.rst.
-      use iso_c_binding, only: c_int,c_double,c_char,c_null_char
+      use iso_c_binding, only: c_int,c_double,c_float,c_char,c_ptr,c_loc,c_null_char
       include 'starsmasher.h'
       include 'mpif.h'
       character*(*) h5name
@@ -188,33 +195,36 @@ c     described in docs/source/using/hdf5.rst.
       integer lastnumstars
       common /starcount/ lastnumstars
       real*8 hdr(25),ext(17),tunit
-      integer ierr,ierr2
+      integer ierr,ierr2,ncol,iwait
+      logical light
+      character(len=8) env
+c     the copies of the columns: the thread reads them until ss_h5_begin or
+c     ss_h5_wait has come back
+      real(c_double), allocatable, target, save :: b8(:,:)
+      real(c_float), allocatable, target, save :: b4(:,:)
+      integer(c_int), allocatable, target, save :: bc(:)
+      integer, parameter :: ncmax=19
       interface
-         function ss_h5_create(fname,ntot,hdr,nhdr,ext,next)
-     $        bind(c,name='ss_h5_create')
+         function ss_h5_begin(fname,ntot,hdr,nhdr,ext,next,light)
+     $        bind(c,name='ss_h5_begin')
             use iso_c_binding, only: c_int,c_double,c_char
-            integer(c_int) :: ss_h5_create
+            integer(c_int) :: ss_h5_begin
             character(kind=c_char), intent(in) :: fname(*)
-            integer(c_int), value :: ntot,nhdr,next
+            integer(c_int), value :: ntot,nhdr,next,light
             real(c_double), intent(in) :: hdr(*),ext(*)
          end function
-         function ss_h5_put_double(name,a)
-     $        bind(c,name='ss_h5_put_double')
-            use iso_c_binding, only: c_int,c_double,c_char
-            integer(c_int) :: ss_h5_put_double
+         function ss_h5_column(name,a,kind)
+     $        bind(c,name='ss_h5_column')
+            use iso_c_binding, only: c_int,c_char,c_ptr
+            integer(c_int) :: ss_h5_column
             character(kind=c_char), intent(in) :: name(*)
-            real(c_double), intent(in) :: a(*)
+            type(c_ptr), value :: a
+            integer(c_int), value :: kind
          end function
-         function ss_h5_put_int(name,a)
-     $        bind(c,name='ss_h5_put_int')
-            use iso_c_binding, only: c_int,c_double,c_char
-            integer(c_int) :: ss_h5_put_int
-            character(kind=c_char), intent(in) :: name(*)
-            integer(c_int), intent(in) :: a(*)
-         end function
-         function ss_h5_close() bind(c,name='ss_h5_close')
+         function ss_h5_go(wait) bind(c,name='ss_h5_go')
             use iso_c_binding, only: c_int
-            integer(c_int) :: ss_h5_close
+            integer(c_int) :: ss_h5_go
+            integer(c_int), value :: wait
          end function
       end interface
 
@@ -265,44 +275,113 @@ c     what else is needed to read the file; same order as EXT in hdf5_dump.c
       ext(16)=boxy
       ext(17)=boxz
 
-      ierr=ss_h5_create(trim(h5name)//c_null_char,ntot,hdr,25,ext,17)
-      if(ierr.eq.0) then
+      light=nhdf5.eq.3
+      call get_environment_variable('STARSMASHER_DUMPWAIT',env)
+      iwait=0
+      if(env.ne.' ' .and. env.ne.'0') iwait=1
+      ierr=ss_h5_begin(trim(h5name)//c_null_char,ntot,hdr,25,ext,17,
+     $     merge(1,0,light))
+      if(ierr.eq.0) call room
+      ncol=0
 c     one dataset per column of dump, named like the variable
-         ierr=ierr+ss_h5_put_double('x'//c_null_char,x)
-         ierr=ierr+ss_h5_put_double('y'//c_null_char,y)
-         ierr=ierr+ss_h5_put_double('z'//c_null_char,z)
-         ierr=ierr+ss_h5_put_double('am'//c_null_char,am)
-         ierr=ierr+ss_h5_put_double('hp'//c_null_char,hp)
-         ierr=ierr+ss_h5_put_double('rho'//c_null_char,rho)
-         ierr=ierr+ss_h5_put_double('vx'//c_null_char,vx)
-         ierr=ierr+ss_h5_put_double('vy'//c_null_char,vy)
-         ierr=ierr+ss_h5_put_double('vz'//c_null_char,vz)
-         ierr=ierr+ss_h5_put_double('vxdot'//c_null_char,vxdot)
-         ierr=ierr+ss_h5_put_double('vydot'//c_null_char,vydot)
-         ierr=ierr+ss_h5_put_double('vzdot'//c_null_char,vzdot)
-         ierr=ierr+ss_h5_put_double('u'//c_null_char,u)
-         ierr=ierr+ss_h5_put_double('udot'//c_null_char,udot)
-         ierr=ierr+ss_h5_put_double('grpot'//c_null_char,grpot)
-         ierr=ierr+ss_h5_put_double('meanmolecular'//c_null_char,
-     $        meanmolecular)
-         ierr=ierr+ss_h5_put_int('cc'//c_null_char,cc)
-         ierr=ierr+ss_h5_put_double('divv'//c_null_char,divv)
-         if(ncooling.ne.0) then
-            ierr=ierr+ss_h5_put_double('ueq'//c_null_char,ueq)
-            ierr=ierr+ss_h5_put_double('tthermal'//c_null_char,tthermal)
-         endif
-c     the file gets its final name only here, if everything went well
-         if(ierr.eq.0) ierr=ss_h5_close()
+      call take('x',x)
+      call take('y',y)
+      call take('z',z)
+      call take('am',am)
+      call take('hp',hp)
+      call take('rho',rho)
+      call take('vx',vx)
+      call take('vy',vy)
+      call take('vz',vz)
+      if(.not.light) then
+         call take('vxdot',vxdot)
+         call take('vydot',vydot)
+         call take('vzdot',vzdot)
       endif
+      call take('u',u)
+      if(.not.light) call take('udot',udot)
+      call take('grpot',grpot)
+      call take('meanmolecular',meanmolecular)
+      if(ierr.eq.0) then
+         bc(1:ntot)=cc(1:ntot)
+         ierr=ss_h5_column('cc'//c_null_char,c_loc(bc),2)
+      endif
+      if(.not.light) call take('divv',divv)
+      if(ncooling.ne.0) then
+         call take('ueq',ueq)
+         call take('tthermal',tthermal)
+      endif
+      if(ierr.eq.0) ierr=ss_h5_go(iwait)
       if(ierr.ne.0) then
-         write(69,*) 'dumph5: could not write ',trim(h5name)
+c     (the message of hdf5_dump.c on the standard error names the file: it
+c     may be the one before)
+         write(69,*) 'dumph5: could not write an HDF5 snapshot'
          call flush(69)
-         write(6,*) 'dumph5: could not write ',trim(h5name)
+         write(6,*) 'dumph5: could not write an HDF5 snapshot'
          call mpi_abort(mpi_comm_world,1,ierr2)
          stop 'dumph5: error writing the HDF5 snapshot'
       endif
 
       return
+
+      contains
+
+c     the arrays for the copies
+      subroutine room
+      logical short
+      short=.true.
+      if(allocated(bc)) short=size(bc).lt.ntot
+      if(.not.short) return
+      if(allocated(bc)) deallocate(bc)
+      if(allocated(b4)) deallocate(b4)
+      if(allocated(b8)) deallocate(b8)
+      allocate(bc(ntot),stat=ierr)
+      if(ierr.eq.0 .and. light) allocate(b4(ntot,ncmax),stat=ierr)
+      if(ierr.eq.0 .and. .not.light) allocate(b8(ntot,ncmax),stat=ierr)
+      if(ierr.ne.0) write(0,*) 'dumph5: no memory for the columns of ',trim(h5name)
+      end subroutine room
+
+c     one column more
+      subroutine take(name,a)
+      character(len=*), intent(in) :: name
+      real*8, intent(in) :: a(*)
+      integer i
+      if(ierr.ne.0) return
+      ncol=ncol+1
+      if(light) then
+!$omp parallel do schedule(static)
+         do i=1,ntot
+            b4(i,ncol)=real(a(i),c_float)
+         enddo
+!$omp end parallel do
+         ierr=ss_h5_column(name//c_null_char,c_loc(b4(1,ncol)),1)
+      else
+!$omp parallel do schedule(static)
+         do i=1,ntot
+            b8(i,ncol)=a(i)
+         enddo
+!$omp end parallel do
+         ierr=ss_h5_column(name//c_null_char,c_loc(b8(1,ncol)),0)
+      endif
+      end subroutine take
+      end
+********************************************************************
+      subroutine dumph5_wait
+c     waits until the last out*.h5 is written.  Rank 0 calls it at the end
+c     of a run (hdf5_dump.c does it too, however the run ends).
+      use iso_c_binding, only: c_int
+      implicit none
+      include 'mpif.h'
+      integer ierr
+      interface
+         function ss_h5_wait() bind(c,name='ss_h5_wait')
+            use iso_c_binding, only: c_int
+            integer(c_int) :: ss_h5_wait
+         end function
+      end interface
+      if(ss_h5_wait().eq.0) return
+      write(6,*) 'dumph5: could not write the last HDF5 snapshot'
+      call mpi_abort(mpi_comm_world,1,ierr)
       end
 ********************************************************************
       integer function hdf5avail()
@@ -1100,9 +1179,10 @@ c     this is here for the generation of col*.sph files
          endif
          
 c     nhdf5=0: out*.sph only.  nhdf5=1: out*.sph and out*.h5, which holds the
-c     same numbers.  nhdf5=2: out*.h5 only.  Each write is timed, since the
-c     cost of the two formats is what one wants to compare.
-         if(nhdf5.ne.2) then
+c     same numbers.  nhdf5=2: out*.h5 only.  nhdf5=3: a light out*.h5 only.
+c     Each write is timed, since the cost of the two formats is what one wants
+c     to compare.
+         if(nhdf5.le.1) then
             write (69,*) 'duout: writing file ',outfn,'at t=',t
             twall=mpi_wtime()
             call dumpfile(outfn)
@@ -1334,6 +1414,7 @@ c     way to the disk (dumpfile.f90): it is completed before.
       integer ierr
       real*8 t0
       call bg_wait
+      call dumph5_wait
       t0=mpi_wtime()
       do while(myrank.ne.0 .and. mpi_wtime()-t0.lt.5.d0)
       enddo

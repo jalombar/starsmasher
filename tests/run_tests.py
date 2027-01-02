@@ -2580,6 +2580,11 @@ def t_hdf5_dump(ctx):
     The two files are compared bit for bit, column by column (the floats
     through their bit patterns) and entry by entry of the header.  nhdf5=2 must
     write the same out*.h5 and no out*.sph, and restartrad.sph stays native.
+    nhdf5=3 writes light files only: the columns of out*.sph rounded to single
+    precision, without the accelerations, udot and divv.  The files that a
+    thread writes while the run goes on hold what those written by the run
+    itself (STARSMASHER_DUMPWAIT=1) hold, and one that cannot be written stops
+    the run.
     A build without the HDF5 writer stops a run that asks for nhdf5>0 (in init,
     with a message), and the test is skipped then, as it is when h5py is
     missing.  Build with make HDF5=1, or run the suite with --hdf5, to run it.
@@ -2656,9 +2661,61 @@ def t_hdf5_dump(ctx):
                 raise Fail('ncooling=1: %s differs from %s (%d columns, %s, %s)'
                            % (os.path.basename(b), os.path.basename(a), nd, bad, badh))
         extra = ', and with ncooling=1 (20 columns)'
+
+    # nhdf5=3: the light files, and no .sph
+    left_out = ('vxdot', 'vydot', 'vzdot', 'udot', 'divv')
+    def light(d, ref):
+        if glob.glob(os.path.join(d, 'out*.sph')):
+            raise Fail('nhdf5=3 wrote out*.sph')
+        got = sorted(glob.glob(os.path.join(d, 'out*.h5')))
+        if [os.path.basename(f)[:-3] for f in got] != [os.path.basename(f)[:-4] for f in ref]:
+            raise Fail('nhdf5=3 wrote %s' % [os.path.basename(f) for f in got])
+        for a, b in zip(ref, got):
+            (ha, da), (hb, db) = ss.read(a), ss.read(b)
+            want = {c: v if c == 'cc' else v.astype('<f4') for c, v in da.items() if c not in left_out}
+            bad = [c for c in sorted(set(want) | set(db)) if c not in want or c not in db or not ss._same_bits(want[c], db[c])]
+            badh = [k for k in ss.HEADER.names if ha[k] != hb[k]]
+            if bad or badh or 'single precision' not in hb.get('content', ''):
+                raise Fail('nhdf5=3: %s is not %s in single precision without %s: columns %s, header entries %s'
+                           % (os.path.basename(b), os.path.basename(a), ', '.join(left_out), bad, badh))
+        return os.path.getsize(got[0]) / os.path.getsize(ref[0])
+    d4 = ctx.dir('hdf5_dump_light')
+    run(ctx.exe, d4, np=ctx.np, nhdf5=3, **s)
+    size = light(d4, sph)
+    if extra:
+        d5 = ctx.dir('hdf5_dump_light_cooling')
+        shutil.copy(os.path.join(d3, 'sph.opacity'), d5)
+        run(ctx.exe, d5, np=ctx.np, nhdf5=3, ncooling=1, **s)
+        light(d5, sph3)
+
+    # the run writes the files itself, and a file that cannot be written
+    saved = os.environ.get('STARSMASHER_DUMPWAIT')
+    try:
+        os.environ['STARSMASHER_DUMPWAIT'] = '1'
+        for n, ref in ((2, h5b), (3, sorted(glob.glob(os.path.join(d4, 'out*.h5'))))):
+            d6 = ctx.dir('hdf5_dump_wait_%d' % n)
+            run(ctx.exe, d6, np=ctx.np, nhdf5=n, **s)
+            got = sorted(glob.glob(os.path.join(d6, 'out*.h5')))
+            if len(got) != len(ref) or any(ss.compare(a, b)[1:] != ([], []) for a, b in zip(ref, got)):
+                raise Fail('nhdf5=%d: the files that the run writes itself are not those of the thread' % n)
+        for wait in ('1', '0'):
+            os.environ['STARSMASHER_DUMPWAIT'] = wait
+            d7 = ctx.dir('hdf5_dump_error_%s' % wait)
+            os.makedirs(os.path.join(d7, 'out0003.h5.tmp'))
+            p, _ = run(ctx.exe, d7, np=ctx.np, nhdf5=3, **dict(s, dtout=0.2))
+            text = p.stdout + p.stderr
+            if p.returncode == 0 or 'hdf5_dump: out0003.h5' not in text or os.path.exists(os.path.join(d7, 'out0005.h5')):
+                raise Fail('STARSMASHER_DUMPWAIT=%s: an HDF5 file that cannot be written did not stop the run with a message (exit code %d)\n%s'
+                           % (wait, p.returncode, text[-800:]))
+    finally:
+        if saved is None:
+            os.environ.pop('STARSMASHER_DUMPWAIT', None)
+        else:
+            os.environ['STARSMASHER_DUMPWAIT'] = saved
     return ('%d snapshots: out*.h5 equals out*.sph bit for bit (18 columns, 25 '
-            'header entries); nhdf5=2 gives the same files without out*.sph%s'
-            % (len(sph), extra))
+            'header entries); nhdf5=2 gives the same files without out*.sph%s; '
+            'nhdf5=3 gives 13 columns in single precision, %.2f of the size'
+            % (len(sph), extra, size))
 
 def t_gpu_rebuild(ctx):
     """ngravrebuild=k makes the structure of the gravity tree every k steps and uses it, with the positions of each step, in between.
