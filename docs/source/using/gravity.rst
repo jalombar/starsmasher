@@ -253,7 +253,7 @@ and writes the choice in the log of rank 0, for example::
    With ``ngravtree = -1`` the code can take the tree, which does not conserve the angular momentum as the direct sum does.
    How well it does depends on the opening angle ``treeacc``: a smaller angle conserves it better and takes more time,
    above all when the CPUs walk the tree.  A small change of the total energy does not show that the angular momentum is
-   conserved, so check both.  With one rank, ``ngravbal = 1`` removes most of the drift (see below).  Where the angular
+   conserved, so check both.  ``ngravbal = 1`` removes most of the drift (see below).  Where the angular
    momentum must be conserved exactly, keep ``ngravtree = 0``, the default: ``ngpusph = -1`` still chooses the part of the
    SPH done on the GPU then.
 
@@ -294,7 +294,7 @@ of the tree is larger where the gravity is strong.  It is always a very small pa
 of the particle, and it hardly touches the gas that is far from the stars.  The drift of the
 angular momentum becomes much smaller, and the energy is conserved as well as before.
 
-* It is used with ``ngravtree`` of 1 or 2, one rank and shared time steps.
+* It is used with ``ngravtree`` of 1 or 2 and shared time steps.
 * It is not used in the relaxation of a star whose core particle is held in place.
 
 In the cases where it is not used the code turns it off, and ``log0.sph`` says so.

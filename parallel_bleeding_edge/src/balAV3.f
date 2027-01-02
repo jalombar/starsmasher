@@ -354,7 +354,7 @@ c     90% are active, when the symmetric pair loop over all pairs is cheaper
             call gr_keep(ntot,1,ntot,t,gx,gy,gz,grpot)
          endif   
 c     (what the gpu integrates has the correction already)
-         if(ngravbal.eq.1 .and. .not.gs_direct) call gb_apply(n,am,x,y,z,gx,gy,gz)
+         if(ngravbal.eq.1 .and. .not.gs_direct) call gb_apply(ngrav_lower,ngrav_upper,ngravprocs,comm_worker,am,x,y,z,gx,gy,gz)
          if(myrank.eq.ngravprocs-1) call wall_time(time1)
 c     (with block steps the potential is needed only when every particle is active, for the energies)
          if(ngravprocs.gt.1 .and. (nblock.ne.1 .or. count(actblk(1:ntot)).eq.ntot)) then

@@ -251,14 +251,14 @@ c     ngpusph=-1: chosen here too, from the gravity just chosen, the threads and
          stop
       endif
 
-c     ngravbal=1: no net force and no net torque from the gravity of the tree (gravbal.f90).  The sums are over all the particles, in one rank.  The direct sum has nothing
+c     ngravbal=1: no net force and no net torque from the gravity of the tree (gravbal.f90).  The sums are over all the particles.  The direct sum has nothing
 c     to take away, and the core of a star that is relaxed (nrelax=1) is held where it is, so that the force on the gas is not zero (ntot is n+1 then)
-      if(ngravbal.eq.1 .and. (nblock.eq.1 .or. nprocs.gt.1 .or. ngr.eq.0 .or. ngravtree.eq.0 .or. ntot.ne.n)) then
+      if(ngravbal.eq.1 .and. (nblock.eq.1 .or. ngr.eq.0 .or. ngravtree.eq.0 .or. ntot.ne.n)) then
          ngravbal=0
          if(myrank.eq.0) then
-            write(69,'(2a)') 'gravity: ngravbal=1 is not used with several ranks, block steps, ',
+            write(69,'(2a)') 'gravity: ngravbal=1 is not used with block steps, ',
      $           'the direct sum, no gravity or a core that is held: ngravbal=0'
-            write(6,'(2a)') 'gravity: ngravbal=1 is not used with several ranks, block steps, ',
+            write(6,'(2a)') 'gravity: ngravbal=1 is not used with block steps, ',
      $           'the direct sum, no gravity or a core that is held: ngravbal=0'
          endif
       endif

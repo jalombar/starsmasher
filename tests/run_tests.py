@@ -1688,7 +1688,8 @@ def t_gravity_balance(ctx):
     changed by less than a twentieth of what they change without the option, and the energy must be conserved as well as without it.  The correction is made by the CPUs (gravbal.f90) or by the GPU
     (k_gbal), with the same bits: the bytes must not depend on the number of threads nor on who advances the particles (SPHGPU_NOINT, _NODIRECT, _NOSTATE, _NOKEEP, _GRAVFIRST, _INTCHECK), with the tree
     of the CPUs and with that of the GPU, in double and in single precision, with a predicted gravity (ngravevery), a structure that is kept (ngravrebuild), in a relaxation, with particles left to the
-    CPUs and with a point particle.  A run that starts from the checkpoint must give the last dump of the one that went on.  ngravbal=0 is the default; the direct sum, block steps and two ranks turn the option off and log0.sph says so, and 2 is refused.
+    CPUs and with a point particle.  A run that starts from the checkpoint must give the last dump of the one that went on.  With two and three ranks the momentum and the angular momentum must stay as well, also with a predicted
+    gravity.  ngravbal=0 is the default; the direct sum and block steps turn the option off and log0.sph says so, and 2 is refused.
     """
     exe = ctx.exe or ctx.cpu_exe
     if not exe:
@@ -1754,6 +1755,13 @@ def t_gravity_balance(ctx):
         if b[:2] != c[:2]:
             raise Fail('ngravtree=%d: the energies or a dump are not the same with 1 and 3 threads' % nt)
         out.append('ngravtree=%d: the momentum changes by %.1e (%.1e without) and the angular momentum by %.1e (%.1e), the energy moves by %.1e (%.1e), the same bytes with 1 and 3 threads' % (nt, p1, p0, j1, j0, d1, d0))
+        # several ranks: each one has the gravity of its own particles
+        for np, kw in ((2, {}), (3, {}), (2, dict(ngravevery=4))):
+            c = go('%d_np%d%s' % (nt, np, '_every' if kw else ''), np=np, ngravbal=1, **dict(turn, **kw))
+            p2, j2 = moved(c)
+            if p2 > 0.05 * p0 or j2 > 0.05 * j0 or 'net torque of the tree are removed' not in log(c):
+                raise Fail('ngravtree=%d with %d ranks%s: the momentum changes by %.2e and the angular momentum by %.2e, without the option and with one rank by %.2e and %.2e' % (nt, np, ', ngravevery=4' if kw else '', p2, j2, p0, j0))
+            out.append('%d ranks%s: %.1e and %.1e' % (np, ', ngravevery=4' if kw else '', p2, j2))
     fast = dict(ngravdevtree=1, ngravorder=4, treeacc=0.6, nvpred=3, cn3='0.3d0', hnewton='3d-4', ngpusphprec=2)
     if gpu:
         hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
@@ -1789,11 +1797,11 @@ def t_gravity_balance(ctx):
     if len(x) != len(y) or x[:88] != y[:88] or x[96:] != y[96:]:
         raise Fail('the last dump of the run started from the checkpoint is not that of the run that went on')
     out.append('a run started from the checkpoint gives the last dump of the one that went on')
-    for name, kw in (('direct', dict(ngravtree=0)), ('block', dict(nblock=1)), ('ranks', dict(np=2))):
+    for name, kw in (('direct', dict(ngravtree=0)), ('block', dict(nblock=1))):
         a, b = go(name + '0', tf=0.2, dtout=0.1, **kw), go(name + '1', tf=0.2, dtout=0.1, ngravbal=1, **kw)
         if a[:2] != b[:2] or 'ngravbal=1 is not used with' not in log(b):
             raise Fail('%s: the bytes are not those of ngravbal=0, or log0.sph does not say that the option is off' % name)
-    out.append('off, with a line in log0.sph, with the direct sum, block steps and two ranks')
+    out.append('off, with a line in log0.sph, with the direct sum and block steps')
     p, e = run(exe, ctx.dir('gb_bad'), np=1, **dict(base, ngravbal=2))
     if (os.path.exists(e) and os.path.getsize(e) > 0) or 'ngravbal must be 0 or 1' not in p.stdout + p.stderr:
         raise Fail('ngravbal=2 was not refused with its message\n%s' % (p.stdout + p.stderr)[-500:])
