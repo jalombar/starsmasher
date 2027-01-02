@@ -21,14 +21,25 @@ c     step negative, returning NaN.  That NaN, from a hot, nearly isolated
 c     particle orbiting close to a black hole, stopped a run by making the
 c     timestep NaN.
 
+c
+c     Where the sums of the GPU are made in single precision
+c     (ngpusphprec>0) the root comes from root_quick.
+
       implicit none
       real*8 q,r,x3,dx
       integer it
+      integer ngpusphprec
+      common/gpusphpars3/ ngpusphprec
 
 c     no internal energy (or a negative one, which has no temperature); a
 c     NaN goes on through, so that it shows
       if(r.ge.0.d0) then
          x3=0.d0
+         return
+      endif
+
+      if(ngpusphprec.gt.0) then
+         call root_quick(q,-r,x3)
          return
       endif
 
@@ -40,6 +51,97 @@ c     NaN goes on through, so that it shows
          if(abs(dx).le.1.d-15*x3) return
       enddo
 
+      end
+
+
+      subroutine root_quick(q,s,t)
+c     The positive root of t^4 + q t = s as the GPU finds it (root_quick in
+c     sph_gpu.cu): the same operations one by one, so the same bits.  Newton's
+c     method in single precision, and a last step whose numerator is in double
+c     precision, which leaves an error of a few 1e-14.  Where the numbers do
+c     not fit in single precision all of it is in double precision.
+      implicit none
+      real*8 q,s,t,t2,t4,dx
+      real*4 fq,fs,x,x2,x3,x4,a,b,d
+      integer it
+
+      fq=real(q,4)
+      fs=real(s,4)
+      if(fs.gt.1.e-30_4 .and. fs.lt.1.e37_4 .and.
+     $     fq.ge.0.e0_4 .and. fq.lt.1.e37_4) then
+         x=sqrt(sqrt(fs))
+         if(fq.gt.0.e0_4) x=min(x,fs/fq)
+         do it=1,8
+            x2=x*x
+            x3=x2*x
+            x4=x2*x2
+            a=fq*x
+            a=x4+a
+            a=a-fs
+            b=4.e0_4*x3
+            b=b+fq
+            d=a/b
+            x=x-d
+            if(abs(d).le.1.e-5_4*x) exit
+         enddo
+         t=dble(x)
+         t2=t*t
+         t4=t2*t2
+         dx=q*t
+         dx=t4+dx
+         dx=dx-s
+         x2=x*x
+         x3=x2*x
+         b=4.e0_4*x3
+         b=b+fq
+         a=real(dx,4)
+         d=a/b
+         t=t-dble(d)
+         return
+      endif
+
+      t=sqrt(sqrt(s))
+      if(q.gt.0.d0) t=min(t,s/q)
+      do it=1,50
+         t2=t*t
+         dx=(t2*t2+q*t-s)/(4.d0*(t2*t)+q)
+         t=t-dx
+         if(abs(dx).le.1.d-15*t) return
+      enddo
+
+      end
+
+
+      subroutine eos_quick_const(c)
+c     What eos_quick multiplies by, here and on the GPU (EosPar in
+c     sph_gpu.cu): q = c(1) rho/mu, u rho/arad = c(2) u rho, and what makes
+c     the pressure of the gas over 2 rho of T/mu
+      include 'starsmasher.h'
+      real*8 c(3),crho,cu
+      crho=munit/runit**3.d0
+      cu=gravconst*munit/runit
+      c(1)=qconst*crho
+      c(2)=cu*crho/arad
+      c(3)=0.5d0*boltz/cu
+      end
+
+
+      subroutine eos_quick(c,rhoi,ui,rmu,p,t)
+c     The temperature t of ideal gas and radiation and p, the pressure over
+c     rho^2, from the density and the internal energy in the units of the code
+c     and one over the mean molecular weight, as the GPU makes them.  With
+c     u rho = 3/2 Pgas + 3 Prad the pressure is u rho/3 + Pgas/2, whatever the
+c     share of each: one division, and no difference of close numbers.
+      implicit none
+      real*8 c(3),rhoi,ui,rmu,p,t,q,s
+      q=(c(1)*rhoi)*rmu
+      s=(c(2)*ui)*rhoi
+      p=0.d0
+      t=0.d0
+      if(s.le.0.d0) return
+      call root_quick(q,s,t)
+      p=ui*(1.d0/3.d0)+c(3)*(t*rmu)
+      p=p/rhoi
       end
 
 

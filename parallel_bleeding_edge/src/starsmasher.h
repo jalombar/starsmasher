@@ -174,7 +174,7 @@
 !     ngpusphskin (input): the margin of the Verlet lists of bit 4 of ngpusph, as a fraction of the search radius
       real*8 ngpusphskin
       common/gpusphpars2/ ngpusphskin
-!     ngpusphprec (input): 1 makes the terms of the pairs of the forces on the GPU in single precision (never the default)
+!     ngpusphprec (input): 1 makes the forces of the SPH on the GPU in single precision, 2 the smoothing lengths and the densities too (never the default)
       integer ngpusphprec
       common/gpusphpars3/ ngpusphprec
       integer stellarevolutioncodetype	

@@ -130,7 +130,8 @@ something changed.  These tell you whether the answer is right.
        solve together: with ``ngpusph`` of 1, 3 and 7, block steps, two logical GPUs,
        and room for few of their lists or for none (``SPHGPU_MANYROOM``), the energies
        and the dumps are the same bytes as when the CPUs solve them
-       (``SPHGPU_NOMANY = 1``).
+       (``SPHGPU_NOMANY = 1``). In single precision the room for the lists grows when
+       they do not fit, and the dumps are the same.
    * - ``gpu_forces``
      - ``ngpusph = 3`` (the pair sums of the forces on the GPU too) agrees with
        ``ngpusph = 1`` to the rounding of the sums, with shared and with block
@@ -151,12 +152,16 @@ something changed.  These tell you whether the answer is right.
        ``ngpusphcheck = 3``; the CPU build says in ``log0.sph`` that it has no GPU
        code and gives the same bits.
    * - ``gpu_mixed``
-     - ``ngpusphprec = 1`` (the terms of the pairs of the forces on the GPU in
-       single precision, sums in double) stays within the tolerances:
+     - ``ngpusphprec = 1`` (the forces of the SPH on the GPU in single precision)
+       stays within the tolerances:
        with ``ngpusphcheck = 2`` the accelerations differ from the CPU's by less
        than 1e-4 and du/dt by less than 1e-3 of the largest at every step, and the
        energies are within 1e-4 of those in double precision; the CPU build says in
-       ``log0.sph`` that it has no GPU code and gives the same bits.
+       ``log0.sph`` that it has no GPU code and gives the same energies. With
+       ``ngpusphprec`` of 1 and 2 the particles after one step agree with those in
+       double precision: the smoothing lengths and densities to 2e-5, the accelerations
+       and du/dt to 1e-4 of the largest, also with particles that have many candidates
+       and for two stars that are far from each other.
    * - ``sph_auto``
      - ``ngpusph = -1`` chooses from the configuration, writes the
        choice and the reason in ``log0.sph`` (the CPU build chooses 0, a GPU build
