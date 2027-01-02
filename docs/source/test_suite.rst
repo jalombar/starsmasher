@@ -57,6 +57,9 @@ something changed.  These tell you whether the answer is right.
        passing close to it loses the same number of particles as with shared steps,
        and the black hole's position and velocity and the total energy, with what
        was swallowed, agree.
+   * - ``block_potential``
+     - With block timesteps every snapshot holds the potential of every particle, also
+       the first one of a run and the one written again after a restart.
    * - ``restart_relax``
      - A relaxation with ``trelax=0`` and ``treloff=0`` restarted before
        ``treloff`` goes on with the same drag timescale and switches the drag
