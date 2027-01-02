@@ -48,6 +48,10 @@ HDF5 from 1.10 on will do, whether it was built with MPI or not.  Without
      - ``out*.sph`` and ``out*.h5``, with the same number and at the same moment.
    * - 2
      - Only ``out*.h5``.
+   * - 3
+     - Only a light ``out*.h5``: the numbers in single precision, without the
+       accelerations, ``udot`` and ``divv``.  It is a third of the size of
+       ``out*.sph``; see `The light files`_.
 
 A run that asks for ``nhdf5`` above 0 with a build made without ``HDF5=1`` stops
 at the start with ``nhdf5>0 needs a build with make HDF5=1``, rather than going
@@ -55,15 +59,15 @@ on and writing nothing.
 
 The name is ``nhdf5`` and not ``enable_hdf5`` because the integer settings of
 the code are all called ``n...`` (``ncooling``, ``nkernel``, ``nintvar``), and
-because this one has three values.
+because this one has four values.
 
 .. warning::
 
-   With ``nhdf5=2`` there are no ``out*.sph`` files.  Those are also what a
-   collision starts from (``startfile1`` and the others read that format), what
-   SPLASH reads, and what the tools in ``splot_routines`` read.  Use ``nhdf5=2``
-   to analyse a run, and ``nhdf5=1`` for a run whose snapshots you may want to
-   start another calculation from.
+   With ``nhdf5=2`` and ``nhdf5=3`` there are no ``out*.sph`` files.  Those are
+   also what a collision starts from (``startfile1`` and the others read that
+   format), what SPLASH reads, and what the tools in ``splot_routines`` read.
+   Use ``nhdf5=2`` or ``3`` to analyse a run, and ``nhdf5=1`` for a run whose
+   snapshots you may want to start another calculation from.
 
 What is written
 ---------------
@@ -71,9 +75,10 @@ What is written
 ``out0001.h5`` goes with ``out0001.sph``: the same number, with as many digits
 as the native file has, written at the same point of the run and from the same
 arrays, after the same MPI gathers, so that the two hold the same numbers
-exactly.  Rank 0 writes it.  The file is written under the name
-``out0001.h5.tmp`` and renamed when it is complete, so that a run that is
-killed in the middle of a write never leaves a half-written ``out0001.h5``.
+exactly (``nhdf5=3`` rounds them, see `The light files`_).  Rank 0 writes it.  The
+file is written under the name ``out0001.h5.tmp`` and renamed when it is complete,
+so that a run that is killed in the middle of a write never leaves a half-written
+``out0001.h5``.
 
 ``log*.sph`` gets a line for every snapshot written, in either format, with the
 wall time of the write::
@@ -81,10 +86,12 @@ wall time of the write::
    duout: wall time writing out0001.sph (native):   <seconds> s
    duout: wall time writing out0001.h5 (hdf5):   <seconds> s
 
-It is the time the run waited.  For the native format, which a thread writes while
-the run goes on (see :doc:`output`), that is the time to prepare the file, except
-for the first file of a run; the run waits for the whole of an HDF5 file.  To compare
-the two formats set ``STARSMASHER_DUMPWAIT=1`` in the environment.
+It is the time the run waited.  In both formats a thread writes the file while the
+run goes on (see :doc:`output`), so that is the time to copy the numbers, except
+for the first ``out*.sph`` of a run.  The run waits for a file before it makes the
+next one and before it ends, and a file that cannot be written stops the run.  To
+compare the two formats set ``STARSMASHER_DUMPWAIT=1`` in the environment: the run
+then writes the files itself.
 
 The file has two groups.  This is version 1 of the layout.
 
@@ -210,9 +217,27 @@ record with two four-byte markers), 156 with ``ncooling``.
 
 Nothing is compressed, on purpose: see the measurements below.
 
+The light files
+~~~~~~~~~~~~~~~
+
+A run on a GPU makes its steps faster than a disk takes the snapshots, if they are
+many: they are then what the run waits for.  With ``nhdf5=3`` a file holds
+
+``x y z am hp rho vx vy vz u grpot meanmolecular`` as ``float32`` and ``cc`` as
+``int32`` (and ``ueq`` and ``tthermal`` with ``ncooling``),
+
+52 bytes per particle, which is enough for pictures, profiles, centres of mass and
+for finding what is bound to what.  Seven digits are left of each number.
+``/header`` is the same, in double precision, with one attribute more, ``content``,
+that says so.  The datasets have the same names and attributes, and a script that
+reads the other files reads these too, unless it asks for ``vxdot``, ``vydot``,
+``vzdot``, ``udot`` or ``divv``.
+
 How long it takes
 ~~~~~~~~~~~~~~~~~
 
+These measurements were made when the run itself wrote the files, as it still does
+with ``STARSMASHER_DUMPWAIT=1``: now it waits only for the copy of the numbers.
 Measured on one compute node of the UPSCALE cluster (gfortran 14.2, Open MPI
 5.0.7, HDF5 1.14.5, four MPI ranks), writing to its network file system (NFS).
 Every value is the median of three runs.  The time to write is the one the code

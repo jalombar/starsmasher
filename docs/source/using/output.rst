@@ -342,8 +342,8 @@ them that way.  ``log0.sph`` says which of the two it is after the first file.
 and wait for it.
 
 With ``nhdf5=1`` in ``sph.input`` (and a code built with ``make HDF5=1``) each
-snapshot is also written as ``out*.h5``, in HDF5, which Python reads directly;
-see :doc:`hdf5`.
+snapshot is also written as ``out*.h5``, in HDF5, which Python reads directly, and
+with ``nhdf5=3`` only as an HDF5 file of a third of the size; see :doc:`hdf5`.
 
 ``restartrad.sph``
 ~~~~~~~~~~~~~~~~~~
