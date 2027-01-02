@@ -32,6 +32,11 @@
 !     sums that is fixed by the tree.  With theta=0 no node is well separated
 !     and the result is the direct sum.
 !
+!     Point particles (u=0: a black hole, a compact object, the core of a giant), when there are not more than maxpt of them: the force on
+!     them and their potential are a direct sum over all the particles (point_sum), whatever theta is.  The mass of a point particle can be
+!     1.d6 times that of the gas, and multiplies the error of its potential in the total energy: in a run with a star of 20,000 particles that
+!     passes a black hole of 1.d6 solar masses the total energy moved by twice the energy of the star (treeacc=0.45), while the orbit was right.
+!
 !     ngravtree=2 (gt_gpu = .true.): the tree, its moments and the list of the
 !     leaves are made here, on the cpus, as above, but the visit is done by the
 !     gpus (SPHgrav_lib2/grav_tree_gpu.cu, which has the same physics: the same
@@ -62,6 +67,10 @@ module gravtree
   integer, parameter :: stackmax = 1024
   ! leaves handed to a thread at a time
   integer, parameter :: leafchunk = 4
+  ! the point particles whose force is a direct sum: at most maxpt, pt_n of them in this tree (0 if there are more), at the places pt_i of
+  ! the order of the tree
+  integer, parameter :: maxpt = 64
+  integer, save :: pt_n = 0, pt_i(maxpt)
   ! ngravtree=2: the visit of the tree on the gpus (set by the caller before gt_forces)
   logical, save :: gt_gpu = .false.
   ! ngravoverlap=1 with ngravtree=2: gt_start has made the tree and queued the visit on the gpus, and gt_finish has not
@@ -140,6 +149,10 @@ module gravtree
        integer(c_int), intent(in) :: n, nnode, nwork, nkernel
        real(c_double), intent(in) :: theta2
      end subroutine gpu_tree_launch
+     subroutine gpu_tree_points(np, ip) bind(C, name='gpu_tree_points_')
+       import :: c_int
+       integer(c_int), intent(in) :: np, ip(*)
+     end subroutine gpu_tree_points
      subroutine gpu_tree_wait(ierr) bind(C, name='gpu_tree_wait_')
        import :: c_int
        integer(c_int), intent(out) :: ierr
@@ -343,8 +356,28 @@ contains
           ft(i) = 0.d0
        end if
     end do
+    call find_points(n)
     call moments()
   end subroutine make_tree_fill
+
+!     The point particles of the tree (after ft): pt_n and pt_i, in the order of the tree.
+  subroutine find_points(n)
+    integer, intent(in) :: n
+    integer :: i, c
+    c = 0
+!$omp parallel do simd schedule(static) reduction(+:c)
+    do i = 1, n
+       c = c + merge(1, 0, ft(i) == 0.d0)
+    end do
+    pt_n = 0
+    if (c == 0 .or. c > maxpt) return
+    do i = 1, n
+       if (ft(i) /= 0.d0) cycle
+       pt_n = pt_n + 1
+       pt_i(pt_n) = i
+       if (pt_n == c) exit
+    end do
+  end subroutine find_points
 
 !     Everything of the tree and of the buffers of the visit that does not depend on the smoothing lengths, for gt_start to find it made (it is
 !     the work that the cpus do while the gpus solve the smoothing lengths, see gpusph.f90): the structure, the masses and the moments of the
@@ -385,6 +418,7 @@ contains
           ft(i) = 0.d0
        end if
     end do
+    call find_points(n)
     call moments()
     call gpu_visit_pack(n, ilow, ihigh, act, blk)
     ! (with one gpu what is in the buffers goes to it now, while the cpus do visit_hfill)
@@ -839,8 +873,10 @@ contains
   subroutine gpu_visit_launch(n, nk, theta2)
     integer, intent(in) :: n, nk
     real(dp), intent(in) :: theta2
-    if (ps_nwork > 0) &
-         call gpu_tree_launch(int(n, c_int), int(ps_nnode, c_int), int(ps_nwork, c_int), int(nk, c_int), real(theta2, c_double))
+    if (ps_nwork > 0) then
+       call gpu_tree_points(int(pt_n, c_int), int(pt_i, c_int))
+       call gpu_tree_launch(int(n, c_int), int(ps_nnode, c_int), int(ps_nwork, c_int), int(nk, c_int), real(theta2, c_double))
+    end if
     gt_pend = .true.
     gt_visits = gt_visits + 1
   end subroutine gpu_visit_launch
@@ -1166,14 +1202,61 @@ contains
        zi = zt(i)
        hi = ht(i)
        h2i = h2t(i)
-       call expand_taylor(fnode, xi - xl, yi - yl, zi - zl, ax, ay, az, pt)
-       call near_sum(it, nn, nc, nnp, ncp, i, xi, yi, zi, h2i, hi, nk, ax, ay, az, pt)
+       if (pt_n > 0 .and. ft(i) == 0.d0) then
+          call point_sum(n, i, nk, ax, ay, az, pt)
+       else
+          call expand_taylor(fnode, xi - xl, yi - yl, zi - zl, ax, ay, az, pt)
+          call near_sum(it, nn, nc, nnp, ncp, i, xi, yi, zi, h2i, hi, nk, ax, ay, az, pt)
+       end if
        gx(ig) = ax
        gy(ig) = ay
        gz(ig) = az
        gpot(ig) = pt
     end do
   end subroutine walk_leaf
+
+!     The direct sum for the point particle i over all the n particles, mb of them at a time.
+  subroutine point_sum(n, i, nk, ax, ay, az, pt)
+    integer, intent(in) :: n, i, nk
+    real(dp), intent(out) :: ax, ay, az, pt
+    integer, parameter :: mb = 512
+    integer :: j0, j, k, m, mp
+    real(dp) :: c(mb,8), gacc, gpt, selff
+    ax = 0.d0
+    ay = 0.d0
+    az = 0.d0
+    pt = 0.d0
+    do j0 = 0, n - 1, mb
+       m = min(mb, n - j0)
+       mp = 8*((m + 7)/8)
+       do k = 1, m
+          j = j0 + k
+          c(k,1) = xt(j)
+          c(k,2) = yt(j)
+          c(k,3) = zt(j)
+          c(k,4) = mt(j)
+          c(k,5) = ht(j)
+          c(k,6) = h2t(j)
+          c(k,7) = ft(j)
+       end do
+       ! (sources without mass, far away, to fill the last group of 8)
+       do k = m + 1, mp
+          c(k,1) = 1.d100
+          c(k,2:7) = 0.d0
+       end do
+       call newton_masked(mp, mb, xt(i), yt(i), zt(i), h2t(i), c, ax, ay, az, pt)
+       do k = 1, m
+          if (c(k,8) >= max(h2t(i), c(k,6))) cycle
+          selff = 0.5d0
+          if (j0 + k == i) selff = 1.d0
+          call grav_soft(nk, c(k,8), ht(i), c(k,5), c(k,4), c(k,7), selff, gacc, gpt)
+          ax = ax + gacc*(c(k,1) - xt(i))
+          ay = ay + gacc*(c(k,2) - yt(i))
+          az = az + gacc*(c(k,3) - zt(i))
+          pt = pt + gpt
+       end do
+    end do
+  end subroutine point_sum
 
 !     The direct sum for the particle i over the lists n (all the pairs are Newtonian) and c of the thread it.
   subroutine near_sum(it, nn, nc, nnp, ncp, i, xi, yi, zi, h2i, hi, nk, ax, ay, az, pt)

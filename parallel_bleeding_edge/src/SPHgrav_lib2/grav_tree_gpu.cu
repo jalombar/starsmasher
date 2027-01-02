@@ -52,6 +52,10 @@
 // particle to do, divided in proportion to the speed of its first pass measured in the calls before.  The leaves are independent, so the bits do not depend
 // on the division.
 //
+// Point particles (u=0: a black hole, a compact object, the core of a giant).  The mass of one can be 1.e6 times that of the gas, and it multiplies the error of its potential in the total
+// energy, so the results of the visit for the point particles (gpu_tree_points_: at most TREE_MAXPT) are replaced by a direct sum over all the particles, in double (k_point_sum, a block
+// for each run of TREE_PTCH particles, and k_point_add, which adds the blocks in their order: the same bits on any device).
+//
 // The interface is in C for the Fortran of gravtree.f90: gpu_tree_reserve_ gives pointers to the (pinned) host buffers that Fortran fills,
 // gpu_tree_launch_ queues everything (copies, kernel, copy back) on the devices and returns, gpu_tree_wait_ waits and says if the stack or
 // the pool of the chunks had no room.  Nothing is allocated again unless the problem grows.
@@ -96,6 +100,8 @@ namespace SPHgrav
 #else
 #define TREE_KERNEL_LIMITS __launch_bounds__(TREE_WARPS * 32, 4)
 #endif
+#define TREE_MAXPT 64       // point particles whose force is a direct sum, at most (maxpt of gravtree.f90)
+#define TREE_PTCH 1024      // particles that a block of k_point_sum sums
 #define TREE_FARCAP 256     // entries of the list of the nodes that are well separated
 #define TREE_NEARCAP 256    // entries of the list of the leaves that are near
 #define FULLMASK 0xffffffffu
@@ -1101,6 +1107,127 @@ D4 *h_out = NULL;
 float *h_ph = NULL, *h_nh = NULL;   // 2h of the particles and of the nodes, when the rest was sent before them (gpu_tree_send_)
 size_t cap_n = 0, cap_node = 0;
 
+// the softening kernels in double: force and potential factors for q = r/h in [0,1]  (the expressions of gravpair.f90)
+__device__ __forceinline__ void kern_ap_d(const int nk, const double q, double &acc, double &pot)
+{
+  const double q2 = q * q;
+  if (nk == 0)
+  {
+    if (q < 0.5)
+    {
+      acc = 10.666666666667 + q2 * (32.0 * q - 38.4);
+      pot = -2.8 + q2 * (5.333333333333 + q2 * (6.4 * q - 9.6));
+    }
+    else
+    {
+      const double iq = 1.0 / q;
+      const double q3 = q * q2;
+      acc = 21.333333333333 - 48.0 * q + 38.4 * q2 - 10.666666666667 * q3 - 0.066666666667 * (iq * iq * iq);
+      pot = -3.2 + 0.066666666667 * iq + q2 * (10.666666666667 + q * (-16.0 + q * (9.6 - 2.133333333333 * q)));
+    }
+  }
+  else if (nk == 1)
+  {
+    acc = 28.4375 + q2 * (-187.6875 + q2 * (804.375 + q2 * (-4379.375 + q * (9009.0 + q * (-8957.8125 + q * (5005.0 + q * (-1515.9375 + 195.0 * q)))))));
+    pot = -3.828125 + q2 * (14.21875 + q2 * (-46.921875 + q2 * (134.0625 + q2 * (-547.421875 + q * (1001.0 + q * (-895.78125 + q * (455.0 + q * (-126.328125 + 15.0 * q))))))));
+  }
+  else
+  {
+    acc = 20.625 + q2 * (-115.5 + q2 * (618.75 + q * (-1155.0 + q * (962.5 + q * (-396.0 + 65.625 * q)))));
+    pot = -3.4375 + q2 * (10.3125 + q2 * (-28.875 + q2 * (103.125 + q * (-165.0 + q * (120.3125 + q * (-44.0 + 6.5625 * q))))));
+  }
+}
+
+// The force on point particle ip[p] from the particles b*TREE_PTCH .. of the order of the tree: block (b, p), 256 threads, each one sums every 256th of them, and the sums of the threads
+// are added two by two.  The pair formula of gravpair.f90 (grav_soft).
+struct PointList
+{
+  int np, n, nk, nch;      // the points, the particles, the softening kernel, the blocks for each point
+  int ip[TREE_MAXPT];
+};
+
+__global__ void k_point_sum(const float4 *pa, const float4 *pb, const PointList l, D4 *part)
+{
+  __shared__ D4 sh[256];
+  const int b = blockIdx.x, t = threadIdx.x, i = l.ip[blockIdx.y];
+  const double xi = (double)pa[i].x + (double)pb[i].x, yi = (double)pa[i].y + (double)pb[i].y, zi = (double)pa[i].z + (double)pb[i].z;
+  const double hi = fabs((double)pb[i].w);
+  const int e = min(l.n, (b + 1) * TREE_PTCH);
+  double sx = 0.0, sy = 0.0, sz = 0.0, sp = 0.0;
+  for (int j = b * TREE_PTCH + t; j < e; j += 256)
+  {
+    const float4 a = pa[j], c = pb[j];
+    const double dx = ((double)a.x + (double)c.x) - xi, dy = ((double)a.y + (double)c.y) - yi, dz = ((double)a.z + (double)c.z) - zi;
+    const double r2 = dx * dx + dy * dy + dz * dz, m = (double)a.w, hj = fabs((double)c.w);
+    const bool inI = r2 <= hi * hi, inJ = r2 <= hj * hj;
+    double g, p;
+    if (r2 <= 0.0)
+    {
+      // no force; the potential of a gas particle at the same place (the point particle itself, and another one, have none)
+      const double cself = l.nk == 0 ? 1.4 : (l.nk == 1 ? 1.9140625 : 1.71875);
+      g = 0.0;
+      p = c.w < 0.0f ? 0.0 : -cself * 0.5 * (m / hi + m / hj);
+    }
+    else
+    {
+      const double r = sqrt(r2), ri = 1.0 / r;
+      const double m1 = m * ri, m3 = m1 * ri * ri;
+      double gi = m3, gj = m3, pi = -m1, pj = -m1, ac, po;
+      if (inI)
+      {
+        kern_ap_d(l.nk, r / hi, ac, po);
+        gi = m / (hi * hi * hi) * ac;
+        pi = m / hi * po;
+      }
+      if (inJ)
+      {
+        kern_ap_d(l.nk, r / hj, ac, po);
+        gj = m / (hj * hj * hj) * ac;
+        pj = m / hj * po;
+      }
+      g = 0.5 * (gi + gj);
+      p = 0.5 * (pi + pj);
+    }
+    sx += g * dx;
+    sy += g * dy;
+    sz += g * dz;
+    sp += p;
+  }
+  sh[t].x = sx;
+  sh[t].y = sy;
+  sh[t].z = sz;
+  sh[t].w = sp;
+  for (int s = 128; s > 0; s >>= 1)
+  {
+    __syncthreads();
+    if (t < s)
+    {
+      sh[t].x += sh[t + s].x;
+      sh[t].y += sh[t + s].y;
+      sh[t].z += sh[t + s].z;
+      sh[t].w += sh[t + s].w;
+    }
+  }
+  if (t == 0) part[blockIdx.y * l.nch + b] = sh[0];
+}
+
+// The blocks of each point particle added in their order, one thread for each of them; the sum takes the place of what the visit found (if its force is wanted).
+__global__ void k_point_add(const unsigned char *need, const PointList l, const D4 *part, D4 *out)
+{
+  const int p = blockIdx.x * 32 + threadIdx.x;
+  if (p >= l.np || !need[l.ip[p]]) return;
+  D4 s = part[p * l.nch];
+  for (int b = 1; b < l.nch; b++)
+  {
+    const D4 q = part[p * l.nch + b];
+    s.x += q.x;
+    s.y += q.y;
+    s.z += q.z;
+    s.w += q.w;
+  }
+  out[l.ip[p]] = s;
+}
+
 // what a device holds
 struct TreeDev
 {
@@ -1122,6 +1249,8 @@ struct TreeDev
   int *cnext, *clist;
   D4 *part;
   size_t poolcap;
+  D4 *ptpart;             // the sums of the blocks of the point particles (k_point_sum): room for cpt of them
+  size_t cpt;
   int tag;                // the number of the last call (see TreeArgs)
   TreeArgs a1, a2;        // the arguments of the two passes of the last call (to do it again with a larger pool)
   int nk;
@@ -1130,7 +1259,7 @@ struct TreeDev
   int nlaunch;
   bool longstk;      // the stack of TREE_STK was not enough once: the kernels with TREE_STKLONG are used from then on
   TreeDev() : dev(0), nsm(0), pa(NULL), pb(NULL), nf(NULL), ph(NULL), nh(NULL), need(NULL), ni(NULL), work(NULL), work2(NULL), sortcnt(NULL), out(NULL), counter(NULL), st(NULL),
-              cn(0), cnode(0), cwork(0), events(false), counter2(NULL), hcount(NULL), hdone(NULL), hrec(NULL), pdesc(NULL), cnext(NULL), clist(NULL), part(NULL), poolcap(0), tag(0),
+              cn(0), cnode(0), cwork(0), events(false), counter2(NULL), hcount(NULL), hdone(NULL), hrec(NULL), pdesc(NULL), cnext(NULL), clist(NULL), part(NULL), poolcap(0), ptpart(NULL), cpt(0), tag(0),
               nk(0), off(0), cnt(0), plo(0), phi(-1), nlaunch(0), longstk(false) { memset(&a1, 0, sizeof(a1)); memset(&a2, 0, sizeof(a2)); }
 };
 
@@ -1158,6 +1287,7 @@ int t_first = 0, t_nd = 1;       // the devices of the call in flight
 int t_pending = 0;
 int t_sent = 0, t_sn = 0, t_snode = 0, t_swork = 0;   // gpu_tree_send_ has queued the copies of a tree of t_sn particles, t_snode nodes and t_swork leaves
 int t_nwork = 0;
+PointList t_pt;                  // the point particles of the next launch (gpu_tree_points_; none: np = 0, as the static storage starts)
 TreeStats *t_host_st = NULL;      // pinned: one for each device, where the counts come back (the copy is asynchronous)
 
 void free_host()
@@ -1303,6 +1433,13 @@ void launch_two(TreeDev &d)
   CUDA_SAFE_CALL(cudaEventRecord(d.em, 0));
   launch_nk(d, d.a2, d.nk);
   CUDA_SAFE_CALL(cudaGetLastError());
+  // the point particles: a direct sum takes the place of their results (those of the other devices are not read by the host)
+  if (t_pt.np > 0)
+  {
+    k_point_sum<<<dim3(t_pt.nch, t_pt.np), 256>>>(d.pa, d.pb, t_pt, d.ptpart);
+    k_point_add<<<(t_pt.np + 31) / 32, 32>>>(d.need, t_pt, d.ptpart, d.out);
+    CUDA_SAFE_CALL(cudaGetLastError());
+  }
   CUDA_SAFE_CALL(cudaEventRecord(d.em2, 0));
 }
 
@@ -1450,6 +1587,14 @@ extern "C"
     *nh = h_nh;
   }
 
+  // The point particles of the tree of the next launch: np places in the order of the tree, from 1 (np = 0: none, or too many)
+  void gpu_tree_points_(const int *np, const int *ip)
+  {
+    t_pt.np = std::min(*np, TREE_MAXPT);
+    for (int k = 0; k < t_pt.np; k++)
+      t_pt.ip[k] = ip[k] - 1;
+  }
+
   // Queue the copies, the kernel and the copy back of the result on the devices of the process, and return.
   void gpu_tree_launch_(int *n_, int *nnode_, int *nwork_, int *nkernel_, double *theta2_)
   {
@@ -1479,6 +1624,9 @@ extern "C"
       t_host_st = (TreeStats *)hostalloc(16 * sizeof(TreeStats));
     t_nd = nd;
     t_nwork = nwork;
+    t_pt.n = n;
+    t_pt.nk = nk;
+    t_pt.nch = (n + TREE_PTCH - 1) / TREE_PTCH;
     std::vector<int> cnt;
     if (nd == 1)
       cnt.assign(1, nwork);
@@ -1504,6 +1652,12 @@ extern "C"
     {
       TreeDev &d = tdev[k];
       ensure_dev(d, (size_t)n, (size_t)nnode, (size_t)std::max(d.cnt, 1));
+      if ((size_t)t_pt.np * t_pt.nch > d.cpt)
+      {
+        if (d.ptpart) cudaFree(d.ptpart);
+        d.cpt = (size_t)t_pt.np * t_pt.nch + 1024;
+        CUDA_SAFE_CALL(cudaMalloc((void **)&d.ptpart, d.cpt * sizeof(D4)));
+      }
       if (d.cnt > 0 && sent)
       {
         CUDA_SAFE_CALL(cudaMemcpyAsync(d.ph, h_ph, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, 0));

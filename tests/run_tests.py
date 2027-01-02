@@ -2714,6 +2714,63 @@ def t_gpu_rebuild(ctx):
     out.append('0 and 17 are refused')
     return 'the structure of the gravity tree made every k steps: ' + '; '.join(out)
 
+def t_point_mass(ctx):
+    """With the tree the gravity of a point particle (a black hole) is a direct sum over all the particles, on the CPUs and on the GPU.
+
+    A black hole of 1000 times the mass of a small star is put at three radii from its centre, and a few steps are made (ngravtree=1 with every executable, 2 with the GPU one).  Its potential and
+    its acceleration in the last dump must be the exact sums over the particles of that dump, made here (the tree alone is wrong by about 1e-5), with the same bytes for 1 and 4 threads.  Then a
+    black hole as heavy as the star is put inside it, among the particles it is softened with: the two trees must agree with each other and with the direct sum for all (ngravtree=0).
+    """
+    out = []
+    base = dict(POLY, nrelax=0, n=2000)
+    for tag, exe in (('gpu', ctx.exe), ('cpu', ctx.cpu_exe)):
+        if not exe:
+            continue
+        d0 = ctx.dir('pm_%s_star' % tag)
+        run(exe, d0, np=1, **dict(base, tf=1, dtout=1))
+        star = sorted(f for f in os.listdir(d0) if f.startswith('out') and f.endswith('.sph'))[-1]
+        def go(name, gt, th, which, **kw):
+            d = ctx.dir('pm_%s_%s_%d_t%d' % (tag, name, gt, th))
+            shutil.copy(os.path.join(d0, star), os.path.join(d, 'star.sph'))
+            p, e = run(exe, d, np=1, threads=th, **dict(base, init="'hyp'", startfile1="'star.sph'", e0='1d0', ngravtree=gt, treeacc=0.45, nleafgrav=24, **kw))
+            f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+            if p.returncode != 0 or not f:
+                raise Fail('%s, %s, ngravtree=%d: the run stopped\n%s' % (tag, name, gt, (p.stdout + p.stderr)[-800:]))
+            tm, part = read_dump(os.path.join(d, f[which]), full=True)
+            if part[-1][12] != 0.0:
+                raise Fail('the last particle is not the black hole')
+            return part, open(os.path.join(d, f[which]), 'rb').read()
+        trees = (1, 2) if tag == 'gpu' else (1,)
+        for gt in trees:
+            far = dict(mbh='2d2', rp='0.5d0', sep0='0.6d0', tf='5.d-3', dtout='5.d-3')
+            part, f1 = go('far', gt, 1, -1, **far)
+            if go('far', gt, 4, -1, **far)[1] != f1:
+                raise Fail('%s, ngravtree=%d: 1 and 4 threads do not give the same bytes' % (tag, gt))
+            h = part[-1]
+            pot, acc = [], ([], [], [])
+            for q in part[:-1]:
+                dx = [q[k] - h[k] for k in range(3)]
+                r = math.sqrt(sum(v * v for v in dx))
+                if r <= 2 * max(h[4], q[4]):
+                    raise Fail('a particle is inside the softening of the black hole')
+                pot.append(-q[3] / r)
+                for k in range(3):
+                    acc[k].append(q[3] * dx[k] / r ** 3)
+            a = [math.fsum(v) for v in acc]
+            dphi = abs(h[14] / math.fsum(pot) - 1.0)
+            da = math.sqrt(sum((x - y) ** 2 for x, y in zip(h[9:12], a)) / sum(x * x for x in a))
+            if dphi > 1e-7 or da > 1e-7:
+                raise Fail('%s, ngravtree=%d: the potential of the black hole differs by %.1e from the exact sum and its acceleration by %.1e (limit 1e-7)' % (tag, gt, dphi, da))
+            out.append('%s, ngravtree=%d: potential to %.0e and acceleration to %.0e' % (tag, gt, dphi, da))
+        near = {gt: go('near', gt, 1, 0, mbh='2d-1', rp='0.05d0', sep0='0.1d0', tf='1.d-3', dtout='1.d-3')[0][-1] for gt in (0,) + trees}
+        for gt in trees:
+            dphi = abs(near[gt][14] / near[0][14] - 1.0)
+            da = math.sqrt(sum((x - y) ** 2 for x, y in zip(near[gt][9:12], near[0][9:12])) / sum(x * x for x in near[0][9:12]))
+            if dphi > 1e-6 or da > 1e-5:
+                raise Fail('%s, a black hole inside the star: ngravtree=%d and 0 differ by %.1e in its potential (limit 1e-6) and %.1e in its acceleration (limit 1e-5)' % (tag, gt, dphi, da))
+            out.append('%s, inside the star %d against 0: %.0e and %.0e' % (tag, gt, dphi, da))
+    return '; '.join(out)
+
 def t_gravity_every(ctx):
     """ngravevery=k finds the gravity in one step of every k at most and predicts it in the others, with an error that gravevtol bounds.
 
@@ -2868,6 +2925,7 @@ TESTS = {
     'gpu_integ':        t_gpu_integ,
     'gpu_rebuild':      t_gpu_rebuild,
     'gravity_every':    t_gravity_every,
+    'point_mass':       t_point_mass,
     'guard_ngravprocs': t_guard_ngravprocs,
     'guard_room':       t_guard_room,
     'startfiles':       t_startfiles,

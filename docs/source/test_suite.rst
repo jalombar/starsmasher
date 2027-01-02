@@ -207,6 +207,10 @@ something changed.  These tell you whether the answer is right.
        ``gravevtol`` calculates it more often; a run started from a checkpoint gives the
        last dump of the one that went on; the energy is conserved too when a black hole
        swallows gas; block steps turn it off.
+   * - ``point_mass``
+     - With the tree (``ngravtree`` 1 and 2) the potential and the acceleration of a
+       black hole near a star are the exact sums over the particles, and inside the star
+       they are those of ``ngravtree = 0``.
    * - ``guard_ngravprocs``
      - Asking for more gravity processes than there are GPUs is clamped rather
        than fatal.
