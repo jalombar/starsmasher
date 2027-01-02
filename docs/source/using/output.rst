@@ -167,6 +167,14 @@ this is the file that says what the code thought it was doing at the time.
    the beginning: copy the ``out*.sph`` written just before that time to
    ``restartrad.sph`` and resubmit.
 
+   The run watches this too.  At its end the screen and ``log*.sph`` have a line with the
+   largest change of the total energy since its start, the time of it and the change at
+   the end; the first time that the change is more than a percent a warning says so,
+   once.  The change is divided by the energy at the start, or by a tenth of the
+   gravitational energy where the total is nearly zero.  Relaxations, and runs with
+   cooling or with a point mass that swallows particles (``reat``), have neither: there
+   the energy is not meant to stay the same.
+
    The ``indx`` line is worth consulting first.  If one particle is repeatedly
    responsible, the problem is more likely to be that particle, perhaps one with
    a very small smoothing length in a dense region, than the Courant numbers, and

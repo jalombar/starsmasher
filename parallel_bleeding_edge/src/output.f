@@ -822,6 +822,7 @@ c     (the comparison is false for a NaN too)
          
 c     append results of iteration to file:
          if(printingenergytofile)then
+            call ewatch(1,epot,etot)
 c            if (einit == 128.0) einit = etot
 c            if (einit .eq. 0.0) then
 c               print *, etot
@@ -875,6 +876,82 @@ c     $              (etot-einit)/abs(einit), stot,ajtot
       return
       end
 ********************************************************************
+      subroutine ewatch(ido,epot,etot)
+c     How well the run keeps its total energy (rank 0 only).
+c     ido=1 (enout, at each row of energy*.sph): the change since the first
+c     row of this run, and one warning when it passes emost.
+c     ido=2 (main, at the end of the run): a line with the largest change, in
+c     the log and on the screen.
+c     ido=0 (main): the next row counts as the first one, after a jump ahead.
+c     Only where the energy should stay the same: not while the stars are
+c     relaxed, nor with cooling, nor where a point mass swallows particles.
+c     The change is divided by the energy at the start, or by a tenth of the
+c     gravitational energy if that is more: the total can be nearly zero.
+      include 'starsmasher.h'
+      integer ido,iu
+      real*8 epot,etot,wfirst,wscale,wmost,wtmost,wlast,emost
+      logical started,counted,told
+      character*40 of
+      character*12 ct,c1,c2
+      save wfirst,wscale,wmost,wtmost,wlast,started,counted,told,of
+      data wmost,wtmost,wlast/3*0.d0/
+      data started,counted,told/3*.false./
+c     (about a percent: see the documentation, using/output)
+      parameter(emost=1.d-2)
+
+      if(ido.eq.0) started=.false.
+
+      if(ido.eq.1) then
+         if((nrelax.ne.0 .and. .not.gonedynamic) .or. ncooling.ne.0
+     $        .or. reat.ge.0.d0) return
+         if(.not.started) then
+            started=.true.
+            counted=.true.
+            wfirst=etot
+            wscale=abs(etot)
+            of='of its value at the start'
+            if(wscale.lt.0.1d0*abs(epot)) then
+               wscale=0.1d0*abs(epot)
+               of='of a tenth of the gravitational energy'
+            endif
+            if(wscale.eq.0.d0) wscale=1.d0
+         endif
+         wlast=(etot-wfirst)/wscale
+         if(abs(wlast).gt.abs(wmost)) then
+            wmost=wlast
+            wtmost=t
+         endif
+         if(abs(wlast).gt.emost .and. .not.told) then
+            told=.true.
+            write(ct,'(f12.5)') t
+            write(c1,'(es9.2)') wlast
+            do iu=6,69,63
+               write(iu,'(7a,i0,a)')
+     $              ' StarSmasher: warning: the total energy has changed by ',
+     $              trim(adjustl(c1)),' ',trim(of),' (at t=',
+     $              trim(adjustl(ct)),', iteration ',nit,').'
+               write(iu,'(a)') '    More than a percent is too much: '//
+     $              'the steps are too long for this run.  See'
+               write(iu,'(a)') '    "When energy conservation is '//
+     $              'strongly violated" in the documentation (output files).'
+            enddo
+            call flush(69)
+         endif
+      endif
+
+      if(ido.eq.2 .and. counted) then
+         write(ct,'(f12.5)') wtmost
+         write(c1,'(es9.2)') wmost
+         write(c2,'(es9.2)') wlast
+         do iu=6,69,63
+            write(iu,'(8a)')
+     $           ' StarSmasher: energy: the largest change of the total is ',
+     $           trim(adjustl(c1)),' ',trim(of),' (at t=',
+     $           trim(adjustl(ct)),'); at the end ',trim(adjustl(c2))
+         enddo
+      endif
+      end
+***********************************************************************
       subroutine duout
 c     write binary dump file containing complete current results
       include 'starsmasher.h'

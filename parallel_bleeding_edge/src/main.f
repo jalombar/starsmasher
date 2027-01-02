@@ -108,6 +108,7 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
             if(autotf .or. autojump .or. tjumpahead.lt.0.d0) then
                if(myrank.eq.0) write(69,*) 'jumping ahead at time t=',t
                call jumpahead
+               if(myrank.eq.0) call ewatch(0,0.d0,0.d0)
             else
                if(myrank.eq.0) write(69,*)
      $              'we might have jumped ahead but decided not to'
@@ -117,6 +118,7 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
 
          if (t.ge.tf) then
             if(myrank.eq.0) then
+               call ewatch(2,0.d0,0.d0)
                write (69,*) 'main: end of integration, t=',t,tf
                close(22)
                close(69)

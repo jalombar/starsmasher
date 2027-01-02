@@ -21,6 +21,11 @@ something changed.  These tell you whether the answer is right.
        the entropy is the variable (``nintvar = 1``).
    * - ``energy``
      - Total energy is conserved through the run.
+   * - ``energy_watch``
+     - The line about the total energy at the end of a run has the numbers of
+       ``energy0.sph``, for a star, for one that flies so fast that its total energy
+       is nearly zero, and after a relaxation; and a star whose steps are much too
+       long has the warning, once, at the first row beyond a percent.
    * - ``h_search``
      - The smoothing lengths are found from any guess: a star starts from a file
        whose smoothing lengths are up to 1e5 times too large or 1e12 times too
