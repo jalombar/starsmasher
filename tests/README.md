@@ -41,6 +41,7 @@ it. Pass `--exe /path/to/..._sph` to test an executable you have already built.
 | `jump_time` | After a jump ahead `t` is again half a time step ahead of the positions. |
 | `block_cpu_gpu` | With block timesteps, where gravity is computed on the active particles only, the CPU and GPU builds agree. |
 | `block_eat` | With block timesteps and a black hole that swallows gas (`reat>0`), a star passing close to it loses the same number of particles as with shared steps, and the black hole's position and velocity and the total energy, with what was swallowed, agree. |
+| `block_potential` | With block timesteps every snapshot holds the potential of every particle, also the first one of a run and the one written again after a restart. |
 | `restart_relax` | A relaxation with `trelax=0` and `treloff=0` that is restarted keeps its drag schedule before `treloff`, and stays without drag after it. |
 | `restart_binary` | A restarted corotating binary of two equal masses finds the particles of each star, holds the separation and goes on with the bits of the first run. |
 | `gpu_hilo` | GPU gravity with and without the float remainders of the positions (`ngravhilo`) agrees for a single star. |
