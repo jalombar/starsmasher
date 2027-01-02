@@ -123,8 +123,14 @@ something changed.  These tell you whether the answer is right.
    * - ``gpu_search``
      - The search for the neighbors on the GPU gives the bits of the CPUs where the
        spacing of the particles is very uneven: a polytrope with some particles at 2 to
-       4 radii, one with three dense clumps, and a star of only 300 particles. With
+       4 radii, one with four dense clumps, and a star of only 300 particles. With
        ``ngpusph = 7`` the bits are those of ``ngpusph = 3``.
+   * - ``gpu_many``
+     - Particles with too many candidates for one thread, which 32 threads of the GPU
+       solve together: with ``ngpusph`` of 1, 3 and 7, block steps, two logical GPUs,
+       and room for few of their lists or for none (``SPHGPU_MANYROOM``), the energies
+       and the dumps are the same bytes as when the CPUs solve them
+       (``SPHGPU_NOMANY = 1``).
    * - ``gpu_forces``
      - ``ngpusph = 3`` (the pair sums of the forces on the GPU too) agrees with
        ``ngpusph = 1`` to the rounding of the sums, with shared and with block

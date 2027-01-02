@@ -1587,10 +1587,12 @@
 !     put in index order when the groups are on (hgroup>0), because the list of
 !     a group is in index order: a particle then gets the same candidates in
 !     the same order from its group or from a search of its own, whatever the
-!     size of the groups.  Otherwise every search is of tree2, whose order does
-!     not change from run to run, so the candidates are left in tree order.  If
-!     there are more candidates than s%res holds, the search is made again
-!     with room for all of them.
+!     size of the groups; and when the GPU has solved the others (gpudone),
+!     which adds in index order: which particles it leaves can change from run
+!     to run (those whose lists find no room), the bits cannot.  Otherwise every
+!     search is of tree2, whose order does not change from run to run, so the
+!     candidates are left in tree order.  If there are more candidates than
+!     s%res holds, the search is made again with room for all of them.
       subroutine cache_search(i,r2,s)
       integer i,k
       real*8 r2
@@ -1640,7 +1642,7 @@
          deallocate(s%res)
          allocate(s%res(2*s%ncand))
       enddo
-      if(useown .or. hgroup.gt.0) call sort_candidates(s)
+      if(useown .or. hgroup.gt.0 .or. gpudone) call sort_candidates(s)
       end subroutine cache_search
 
 !     The candidates of particle i within sqrt(s%r2last), out of the list of its group: squared distances (once for the particle),
