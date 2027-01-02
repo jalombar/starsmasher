@@ -31,11 +31,11 @@
 //
 // Leaves with a very long list.  A leaf that contains a particle with a large softening length (the particles thrown out of a collision) cannot
 // accept any node near it: its list of near leaves is the whole system, 40 times the average, and one warp doing it alone makes the kernel last as long as that
-// leaf.  The first pass (tree_kernel<..., false>) notices it when the list of the near leaves has more than TREE_HEAVY entries at one of the times it is done: it
-// does the far field and the entries done until then (the "head") and goes on with the visit only to count the entries.  The second pass (tree_kernel<..., true>)
-// has a work item for each chunk of TREE_CHUNK consecutive entries of the list of a heavy leaf: the warp makes the visit of that leaf again (the list and its order
-// depend only on the tree), sums only the entries of its chunk and leaves the sums in the pool; the warp that finishes the last chunk adds the sums of the chunks,
-// in the order of the chunks, to the head.  A heavy leaf has the same result for any number of blocks, devices and threads.  The pool of the chunks has room for
+// leaf.  The first pass notices it when the list of the near leaves has more than TREE_HEAVY entries at one of the times it is done: it
+// does the far field and the entries done until then (the "head") and goes on with the visit, leaving the rest of the list in a pool on the device, in chunks of TREE_CHUNK
+// consecutive entries.  A warp that finds no more leaves takes the chunks that are ready (with one device): it sums the entries of the chunk and leaves the sums in the pool; the warp that finishes
+// last with a leaf (its visit or one of its chunks) adds the sums of the chunks, in the order of the list, to the head.  The second pass does the chunks that are left when the first
+// ends.  A heavy leaf has the same result for any number of blocks, devices and threads.  The pool of the chunks has room for
 // n/16 chunks (at least 8192); if it is not enough the call is done again with a larger pool (the result is the same).  The environment variable
 // STARSMASHER_TREE_HEAVY replaces TREE_HEAVY, so that a test can make the ordinary models take the path of the heavy leaves.
 //
@@ -99,6 +99,9 @@ namespace SPHgrav
 #define TREE_FARCAP 256     // entries of the list of the nodes that are well separated
 #define TREE_NEARCAP 256    // entries of the list of the leaves that are near
 #define FULLMASK 0xffffffffu
+#if TREE_CHUNK > TREE_NEARCAP - 32 || TREE_CHUNK < TREE_NEARCAP / 2
+#error "TREE_CHUNK must be from TREE_NEARCAP / 2 to TREE_NEARCAP - 32"
+#endif
 
 namespace
 {
@@ -130,12 +133,17 @@ struct TreeArgs
   float theta2;
   D4 *out;
   TreeStats *st;
-  int hv, ch;                // heavy leaves: entries of the list near above which a leaf is divided, entries in a chunk
+  int hv;                    // heavy leaves: entries of the list near above which a leaf is divided
   int poolcap;               // chunks that fit in the pool
-  int *hcount;               // [0] heavy leaves found so far, [1] chunks found so far (it goes on counting when the pool is full)
-  int4 *hrec;                // for each heavy leaf: leaf, first chunk in the pool, number of chunks, entries done by the first pass
-  int4 *pdesc;               // for each chunk of the pool: heavy leaf (its place in hrec), number of the chunk
-  int *hdone;                // for each heavy leaf: chunks done
+  int *hcount;               // [0] heavy leaves found so far, [1] chunks found so far (it goes on counting when the pool is full), [2] chunks ready and not taken
+  int *counter2;             // the chunks taken
+  int4 *hrec;                // for each heavy leaf: leaf, its first chunk in the pool, number of chunks, the last one (-1: one of them found no room in the pool)
+  int4 *pdesc;               // for each chunk of the pool: heavy leaf (its place in hrec), number of entries, leaf, and the number of the call (tag), written last: the chunk is ready
+  int *cnext;                // for each chunk of the pool: the next one of the same leaf
+  int *clist;                // for each chunk of the pool: its TREE_CHUNK places of the list near
+  int tag;
+  bool early;                // the first pass takes chunks when its leaves are over (only with one device: with several its time gives the division of the leaves, see gpu_tree_wait_)
+  int *hdone;                // for each heavy leaf: chunks done, less the number of its chunks when its visit is over (0: all is done)
   D4 *part;                  // for each chunk of the pool: 32 lanes x 4 sums
 };
 
@@ -299,50 +307,54 @@ __device__ __forceinline__ void expand_taylor(const float (&f)[20], const float 
          t3 / 3.0f;
 }
 
-// The kernel.  CHUNK = false: the first pass, one warp for each leaf of the list work.  A leaf whose list of near leaves is very long (more than a.hv entries
-// at one of the times the list is done) is not done to the end here: the near leaves that were already done (the first E0 of the list, in the order of the visit)
-// are its "head", added to the far field and written to out; the others are left to the second pass, in chunks of a.ch consecutive entries of the list.  CHUNK =
-// true: the second pass.  A work item is a chunk of a heavy leaf: the visit of the tree is done again for that leaf (it gives the same list in the same order, it
-// does not depend on what is summed), only the entries of the chunk are summed, and the sums go to part.  The warp that finishes the last chunk of a leaf adds the
-// sums of the chunks in the order of the chunks to the head, so the result does not depend on who did what, nor on the number of devices.
-template<int NK, bool CHUNK, int STK>
-__global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
+// A chunk of a heavy leaf, or -1 if none is ready.  In the first pass the chunks are written while others are taken: hcount[2] is the number of chunks that are ready and not taken, and
+// only a warp that has taken one off it gets the next number, so the numbers given are never more than the chunks written.  The chunk of that number can be one that is still being written
+// (they are not finished in their order): its warp is at work and waits for nothing, so it comes.  A warp can leave with a chunk still there: the second pass (no leaves) does it.
+__device__ inline int take_chunk(const TreeArgs &a)
 {
-  __shared__ int s_stk[TREE_WARPS][STK];
-  __shared__ int s_far[TREE_WARPS][TREE_FARCAP];
-  __shared__ int s_near[TREE_WARPS][TREE_NEARCAP];
-  __shared__ float4 s_ta[TREE_WARPS][64];     // the source particles of an entry of the list near, or of two (the leaf with at most 16 lanes at work): 32 for each half of the warp
-  __shared__ float4 s_tb[TREE_WARPS][64];
-  const int lane = threadIdx.x & 31;
-  const int wid = threadIdx.x >> 5;
-  int *const stk = s_stk[wid];
-  int *const farl = s_far[wid];
-  int *const nearl = s_near[wid];
-  float4 *const ta = s_ta[wid];
-  float4 *const tb = s_tb[wid];
+  if (a.nwork == 0)
+  {
+    const int c = atomicAdd(a.counter2, 1);
+    return c < min(__ldcg(&a.hcount[1]), a.poolcap) ? c : -1;
+  }
+  if (!a.early || *(volatile int *)&a.hcount[2] <= 0) return -1;
+  if (atomicAdd(&a.hcount[2], -1) <= 0)
+  {
+    atomicAdd(&a.hcount[2], 1);
+    return -1;
+  }
+  const int c = atomicAdd(a.counter2, 1);
+  while (*(volatile int *)&a.pdesc[c].w != a.tag) { }
+  __threadfence();
+  return c;
+}
+
+// What the kernel does.  CHUNK = false: the leaves, one warp for each leaf of the list work.  A leaf whose list of near leaves is very long (more than a.hv entries at one of the times the
+// list is done) is not done to the end by its warp: the near leaves that were already done (the first of the list, in the order of the visit) are its "head", added to the far field and
+// written to out; the others go to the pool, in chunks of TREE_CHUNK consecutive entries of the list.  CHUNK = true: the chunks, until there is none; the entries of a chunk are summed and
+// the sums go to part.  The warp that is the last to finish with a leaf (its visit or one of its chunks) adds the sums of its chunks, in their order, to the head, so the result does not
+// depend on who did what, nor on the number of devices.
+template<int NK, bool CHUNK, int STK>
+__device__ __forceinline__ void tree_loop(const TreeArgs &a, const int lane, int *const stk, int *const farl, int *const nearl, float4 *const ta, float4 *const tb)
+{
   const unsigned lt = (1u << lane) - 1u;
   const float th2 = a.theta2;
 
   for (;;)
   {
-    int w = 0;
+    int w = 0, leaf, hslot = 0, ncn = 0;
     if (lane == 0)
-      w = atomicAdd(a.counter, 1);
+      w = CHUNK ? take_chunk(a) : atomicAdd(a.counter, 1);
     w = __shfl_sync(FULLMASK, w, 0);
-    int leaf, hslot = 0, hbase = 0, hnch = 0, elo = 0, ehi = 0;
     if (CHUNK)
     {
-      // the second pass: the chunk w of the pool (the number of chunks is final: the first pass is over)
-      if (w >= min(__ldcg(&a.hcount[1]), a.poolcap))
+      if (w < 0)
         break;
+      __syncwarp();      // (lane 0 has seen that the chunk is written: a shuffle alone does not order what the other lanes read)
       const int4 pd = __ldcg(&a.pdesc[w]);
-      const int4 hr = __ldcg(&a.hrec[pd.x]);
-      leaf = hr.x;
       hslot = pd.x;
-      hbase = hr.y;
-      hnch = hr.z;
-      elo = hr.w + pd.y * a.ch;
-      ehi = elo + a.ch;
+      ncn = pd.y;
+      leaf = pd.z;
     }
     else
     {
@@ -408,9 +420,7 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
       tds sax, say, saz, spt;
       int sp = 1;
       int nfar = 0, nnear = 0;
-      // the first pass: the entries of the list near that were done (nflushed), the ones left out when the leaf is heavy (ndrop), and whether it is heavy.
-      // the second pass: the number of entries of the list near so far (ecount)
-      int nflushed = 0, ndrop = 0, ecount = 0;
+      int nflushed = 0;       // the entries of the list near that were done
       bool heavy = false;
 
       // the list far: 32 nodes at a time, a node for each lane.  fin: the last time (the lanes without node do nothing)
@@ -697,11 +707,88 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
           flush_near_from(0);
       };
 
+      // the first cn entries of the list near of a heavy leaf to the pool, as its next chunk; those after them move to the start of the list
+      auto emit = [&](const int cn)
+      {
+        int b = 0;
+        if (lane == 0)
+          b = atomicAdd(&a.hcount[1], 1);
+        b = __shfl_sync(FULLMASK, b, 0);
+        const bool room = b < a.poolcap;
+        if (room)
+        {
+          for (int i = lane; i < cn; i += 32)
+            a.clist[(size_t)b * TREE_CHUNK + i] = nearl[i];
+          __threadfence();
+        }
+        __syncwarp();
+        if (lane == 0)
+        {
+          int4 hr = a.hrec[hslot];
+          if (room)
+          {
+            if (hr.z == 0)     hr.y = b;
+            else if (hr.w >= 0) a.cnext[hr.w] = b;
+            a.pdesc[b].x = hslot;
+            a.pdesc[b].y = cn;
+            a.pdesc[b].z = leaf;
+            __threadfence();
+            *(volatile int *)&a.pdesc[b].w = a.tag;
+            __threadfence();
+            atomicAdd(&a.hcount[2], 1);
+          }
+          hr.w = room && (hr.z == 0 || hr.w >= 0) ? b : -1;
+          ++hr.z;
+          a.hrec[hslot] = hr;
+        }
+        nnear -= cn;
+        for (int i = lane; i < nnear; i += 32)
+          nearl[i] = nearl[cn + i];
+        __syncwarp();
+      };
+
+      // the sums of the chunks of a heavy leaf added to its head, by the warp that is the last to finish with it
+      auto finish_heavy = [&]()
+      {
+        __threadfence();
+        __syncwarp();
+        if (nd_i)
+        {
+          const int4 hr = __ldcg(&a.hrec[hslot]);
+          double tx = 0.0, ty = 0.0, tz = 0.0, tp = 0.0;
+          for (int c = 0, b = hr.y; c < hr.z; ++c)
+          {
+            const double *pp = reinterpret_cast<const double *>(a.part + ((size_t)b * 32 + lane));
+            tx += __ldcg(pp);
+            ty += __ldcg(pp + 1);
+            tz += __ldcg(pp + 2);
+            tp += __ldcg(pp + 3);
+            if (c + 1 < hr.z) b = __ldcg(&a.cnext[b]);
+          }
+          const double *ph = reinterpret_cast<const double *>(a.out + pidx);
+          D4 o;
+          o.x = __ldcg(ph) + tx;
+          o.y = __ldcg(ph + 1) + ty;
+          o.z = __ldcg(ph + 2) + tz;
+          o.w = __ldcg(ph + 3) + tp;
+          a.out[pidx] = o;
+        }
+      };
+
+      if (CHUNK)
+      {
+        // the list near is the one of the chunk, and there is no visit
+        for (int i = lane; i < ncn; i += 32)
+          nearl[i] = __ldcg(&a.clist[(size_t)w * TREE_CHUNK + i]);
+        nnear = ncn;
+        __syncwarp();
+      }
+
       // the visit
-      if (lane == 0)
+      if (!CHUNK && lane == 0)
         stk[0] = 0;
       __syncwarp();
-      while (sp > 0)
+      while (!CHUNK && sp > 0)
       {
         const int np = min(sp, 32);
         const bool act = lane < np;
@@ -738,26 +825,12 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
         const bool ovf = (sp + 2 * nopen > STK);
         if (ovf && lane == 0)
           atomicOr(&a.st->err, 1);
-        if (CHUNK)
-        {
-          // only the entries ecount .. of the chunk elo .. ehi-1 of the list near are kept (they are in the order of the lanes)
-          const int e = ecount + __popc(mn & lt);
-          const bool keep = isleaf && e >= elo && e < ehi;
-          const unsigned mk = __ballot_sync(FULLMASK, keep);
-          if (keep)
-            nearl[nnear + __popc(mk & lt)] = safe ? (s | 0x40000000) : s;
-          nnear += __popc(mk);
-          ecount += __popc(mn);
-        }
-        else
-        {
-          if (isfar)
-            farl[nfar + __popc(mf & lt)] = s;
-          if (isleaf)
-            nearl[nnear + __popc(mn & lt)] = safe ? (s | 0x40000000) : s;
-          nfar += __popc(mf);
-          nnear += __popc(mn);
-        }
+        if (isfar)
+          farl[nfar + __popc(mf & lt)] = s;
+        if (isleaf)
+          nearl[nnear + __popc(mn & lt)] = safe ? (s | 0x40000000) : s;
+        nfar += __popc(mf);
+        nnear += __popc(mn);
         if (isopen && !ovf)
         {
           // the right child below the left one: the left one is taken first
@@ -767,38 +840,38 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
         }
         sp = ovf ? 0 : sp + 2 * nopen;
         __syncwarp();
-        if (CHUNK)
+        if (nfar > TREE_FARCAP - 32)
+          flush_far(false);
+        if (nnear > TREE_NEARCAP - 32)
         {
-          // the chunk is complete: the rest of the visit would only give entries after it
-          if (ecount >= ehi)
-            sp = 0;
-        }
-        else
-        {
-          if (nfar > TREE_FARCAP - 32)
-            flush_far(false);
-          if (nnear > TREE_NEARCAP - 32)
+          // a leaf with a very long list of near leaves is not done here: from the first time the list is that long on, the entries go to the pool
+          if (onepass && !heavy && nflushed + nnear > a.hv)
           {
-            // a leaf with a very long list of near leaves is not done here: from the first time the list is that long on, the entries are only counted
-            if (onepass && !heavy && nflushed + nnear > a.hv)
-              heavy = true;
-            if (heavy)
+            heavy = true;
+            if (lane == 0)
             {
-              ndrop += nnear;
-              nnear = 0;
+              hslot = atomicAdd(&a.hcount[0], 1);
+              a.hrec[hslot] = make_int4(leaf, 0, 0, 0);
+              a.hdone[hslot] = 0;
             }
-            else
-            {
-              nflushed += nnear;
-              flush_near();
-            }
+            hslot = __shfl_sync(FULLMASK, hslot, 0);
+          }
+          if (heavy)
+            emit(TREE_CHUNK);
+          else
+          {
+            nflushed += nnear;
+            flush_near();
           }
         }
       }
+      if (!CHUNK)
+        flush_far(true);
+      if (!heavy)
+        flush_near();
       if (CHUNK)
       {
-        flush_near();
-        // the sums of this chunk, and, for the warp that finishes the last chunk of the leaf, the total in the order of the chunks
+        // the sums of this chunk
         if (nd_i)
         {
           D4 pr;
@@ -812,36 +885,18 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
         __syncwarp();
         int last = 0;
         if (lane == 0)
-          last = (atomicAdd(&a.hdone[hslot], 1) == hnch - 1) ? 1 : 0;
-        last = __shfl_sync(FULLMASK, last, 0);
-        if (last)
-        {
-          __threadfence();
-          if (nd_i)
-          {
-            double tx = 0.0, ty = 0.0, tz = 0.0, tp = 0.0;
-            for (int c = 0; c < hnch; ++c)
-            {
-              const double *pp = reinterpret_cast<const double *>(a.part + ((size_t)(hbase + c) * 32 + lane));
-              tx += __ldcg(pp);
-              ty += __ldcg(pp + 1);
-              tz += __ldcg(pp + 2);
-              tp += __ldcg(pp + 3);
-            }
-            const double *ph = reinterpret_cast<const double *>(a.out + pidx);
-            D4 o;
-            o.x = __ldcg(ph) + tx;
-            o.y = __ldcg(ph + 1) + ty;
-            o.z = __ldcg(ph + 2) + tz;
-            o.w = __ldcg(ph + 3) + tp;
-            a.out[pidx] = o;
-          }
-        }
+          last = atomicAdd(&a.hdone[hslot], 1) == -1 ? 1 : 0;
+        if (__shfl_sync(FULLMASK, last, 0))
+          finish_heavy();
         continue;
       }
-      flush_far(true);
-      if (!heavy)
-        flush_near();
+      if (heavy)
+      {
+        if (nnear > TREE_CHUNK)
+          emit(TREE_CHUNK);
+        if (nnear > 0)
+          emit(nnear);
+      }
 
       // the coefficients of the Taylor series added over the lanes, in an order that is always the same
 #pragma unroll
@@ -869,33 +924,41 @@ __global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
       }
       if (heavy)
       {
-        // the chunks of the entries E0 .. E0+nch*ch-1 of the list near, E0 = nflushed, are for the second pass
-        const int nch = (nflushed + ndrop + nnear - nflushed + a.ch - 1) / a.ch;
-        int slot = 0, base = 0;
+        // the head is there: the visit of this leaf is over
+        __threadfence();
+        __syncwarp();
+        int last = 0;
         if (lane == 0)
         {
-          slot = atomicAdd(&a.hcount[0], 1);
-          base = atomicAdd(&a.hcount[1], nch);
+          const int4 hr = a.hrec[hslot];
+          atomicAdd(&a.st->nchunks, (unsigned long long)hr.z);
+          if (hr.w < 0)
+            atomicOr(&a.st->err, 2);
+          else
+            last = atomicAdd(&a.hdone[hslot], -hr.z) == hr.z ? 1 : 0;
         }
-        slot = __shfl_sync(FULLMASK, slot, 0);
-        base = __shfl_sync(FULLMASK, base, 0);
-        if (base + nch <= a.poolcap)
-        {
-          if (lane == 0)
-          {
-            a.hrec[slot] = make_int4(leaf, base, nch, nflushed);
-            a.hdone[slot] = 0;
-          }
-          for (int c = lane; c < nch; c += 32)
-            a.pdesc[base + c] = make_int4(slot, c, 0, 0);
-        }
-        else if (lane == 0)
-          atomicOr(&a.st->err, 2);
-        if (lane == 0)
-          atomicAdd(&a.st->nchunks, (unsigned long long)nch);
+        if (__shfl_sync(FULLMASK, last, 0))
+          finish_heavy();
       }
     }
   }
+}
+
+// The kernel: the leaves, and then the chunks of the heavy ones that are ready (take_chunk).  The second pass is the same kernel with no leaves (nwork = 0): the chunks that the first one has
+// left.  The two loops are apart, not one loop for both: what one needs does not take registers from the other.
+template<int NK, int STK>
+__global__ void TREE_KERNEL_LIMITS tree_kernel(const TreeArgs a)
+{
+  __shared__ int s_stk[TREE_WARPS][STK];
+  __shared__ int s_far[TREE_WARPS][TREE_FARCAP];
+  __shared__ int s_near[TREE_WARPS][TREE_NEARCAP];
+  __shared__ float4 s_ta[TREE_WARPS][64];     // the source particles of an entry of the list near, or of two (the leaf with at most 16 lanes at work): 32 for each half of the warp
+  __shared__ float4 s_tb[TREE_WARPS][64];
+  const int lane = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  if (a.nwork > 0)
+    tree_loop<NK, false, STK>(a, lane, s_stk[wid], s_far[wid], s_near[wid], s_ta[wid], s_tb[wid]);
+  tree_loop<NK, true, STK>(a, lane, s_stk[wid], s_far[wid], s_near[wid], s_ta[wid], s_tb[wid]);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -1056,8 +1119,10 @@ struct TreeDev
   // heavy leaves: the counter of the second pass, the counts, the records of the heavy leaves, the pool of the chunks
   int *counter2, *hcount, *hdone;
   int4 *hrec, *pdesc;
+  int *cnext, *clist;
   D4 *part;
   size_t poolcap;
+  int tag;                // the number of the last call (see TreeArgs)
   TreeArgs a1, a2;        // the arguments of the two passes of the last call (to do it again with a larger pool)
   int nk;
   int off, cnt;      // the leaves of this call: work[off .. off+cnt)
@@ -1065,7 +1130,7 @@ struct TreeDev
   int nlaunch;
   bool longstk;      // the stack of TREE_STK was not enough once: the kernels with TREE_STKLONG are used from then on
   TreeDev() : dev(0), nsm(0), pa(NULL), pb(NULL), nf(NULL), ph(NULL), nh(NULL), need(NULL), ni(NULL), work(NULL), work2(NULL), sortcnt(NULL), out(NULL), counter(NULL), st(NULL),
-              cn(0), cnode(0), cwork(0), events(false), counter2(NULL), hcount(NULL), hdone(NULL), hrec(NULL), pdesc(NULL), part(NULL), poolcap(0),
+              cn(0), cnode(0), cwork(0), events(false), counter2(NULL), hcount(NULL), hdone(NULL), hrec(NULL), pdesc(NULL), cnext(NULL), clist(NULL), part(NULL), poolcap(0), tag(0),
               nk(0), off(0), cnt(0), plo(0), phi(-1), nlaunch(0), longstk(false) { memset(&a1, 0, sizeof(a1)); memset(&a2, 0, sizeof(a2)); }
 };
 
@@ -1125,9 +1190,12 @@ void *hostalloc(const size_t bytes)
 // the pool of the chunks of the heavy leaves of a device: room for cap chunks
 void set_pool(TreeDev &d, const size_t cap)
 {
-  if (d.part) { cudaFree(d.part); cudaFree(d.pdesc); }
+  if (d.part) { cudaFree(d.part); cudaFree(d.pdesc); cudaFree(d.cnext); cudaFree(d.clist); }
   CUDA_SAFE_CALL(cudaMalloc((void **)&d.part, cap * 32 * sizeof(D4)));
   CUDA_SAFE_CALL(cudaMalloc((void **)&d.pdesc, cap * sizeof(int4)));
+  CUDA_SAFE_CALL(cudaMemset(d.pdesc, 0, cap * sizeof(int4)));      // (no chunk is ready: the calls count from 1)
+  CUDA_SAFE_CALL(cudaMalloc((void **)&d.cnext, cap * sizeof(int)));
+  CUDA_SAFE_CALL(cudaMalloc((void **)&d.clist, cap * TREE_CHUNK * sizeof(int)));
   d.poolcap = cap;
 }
 
@@ -1143,7 +1211,7 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.counter, sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.counter2, sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.sortcnt, TREE_SORTB * sizeof(int)));
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d.hcount, 2 * sizeof(int)));
+    CUDA_SAFE_CALL(cudaMalloc((void **)&d.hcount, 3 * sizeof(int)));
     CUDA_SAFE_CALL(cudaMalloc((void **)&d.st, sizeof(TreeStats)));
     int nsm = 0;
     CUDA_SAFE_CALL(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, d.dev));
@@ -1186,17 +1254,18 @@ void ensure_dev(TreeDev &d, const size_t n, const size_t nnode, const size_t nwo
     set_pool(d, pool);
 }
 
-template<int NK, bool CHUNK, int STK>
+template<int NK, int STK>
 void launch_variant(TreeDev &d, const TreeArgs &args)
 {
   int occ = 0;
-  CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, tree_kernel<NK, CHUNK, STK>, TREE_WARPS * 32, 0));
+  CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, tree_kernel<NK, STK>, TREE_WARPS * 32, 0));
   occ = std::max(occ, 1);
   // the first pass has a block for four leaves of the call (not more than can be resident); the second pass does not know how many chunks there are, and the leaves of a device are few when it
   // holds heavy leaves (see the speed in gpu_tree_wait_), so it has as many blocks as can be resident
-  const int blocks = CHUNK ? std::max(1, occ * d.nsm) : std::max(1, std::min(occ * d.nsm, (args.nwork + TREE_WARPS - 1) / TREE_WARPS));
+  const bool second = args.nwork == 0;
+  const int blocks = second ? std::max(1, occ * d.nsm) : std::max(1, std::min(occ * d.nsm, (args.nwork + TREE_WARPS - 1) / TREE_WARPS));
   TreeArgs a = args;
-  if (!CHUNK && args.nwork > blocks * TREE_WARPS && args.nwork <= TREE_SORTMAX * blocks * TREE_WARPS)
+  if (!second && args.nwork > blocks * TREE_WARPS && args.nwork <= TREE_SORTMAX * blocks * TREE_WARPS)
   {
     // more leaves than warps, and not more than TREE_SORTMAX for each warp: they are taken from the largest cell to the smallest (with fewer leaves than warps every leaf has a warp, and
     // with many for each warp the wait at the end is a small part of the time, so the sort would cost more than it gives: 2% of the call for a star of 2000000 particles on an H100)
@@ -1207,32 +1276,32 @@ void launch_variant(TreeDev &d, const TreeArgs &args)
     k_sort_put<<<sb, 256>>>(args.work, args.nf, args.nwork, d.sortcnt, d.work2);
     a.work = d.work2;
   }
-  tree_kernel<NK, CHUNK, STK><<<blocks, TREE_WARPS * 32>>>(a);
+  tree_kernel<NK, STK><<<blocks, TREE_WARPS * 32>>>(a);
 }
 
-template<bool CHUNK, int STK>
+template<int STK>
 void launch_nk_stk(TreeDev &d, const TreeArgs &args, const int nk)
 {
-  if (nk == 0)      launch_variant<0, CHUNK, STK>(d, args);
-  else if (nk == 1) launch_variant<1, CHUNK, STK>(d, args);
-  else              launch_variant<2, CHUNK, STK>(d, args);
+  if (nk == 0)      launch_variant<0, STK>(d, args);
+  else if (nk == 1) launch_variant<1, STK>(d, args);
+  else              launch_variant<2, STK>(d, args);
 }
 
-template<bool CHUNK>
 void launch_nk(TreeDev &d, const TreeArgs &args, const int nk)
 {
-  if (d.longstk) launch_nk_stk<CHUNK, TREE_STKLONG>(d, args, nk);
-  else           launch_nk_stk<CHUNK, TREE_STK>(d, args, nk);
+  if (d.longstk) launch_nk_stk<TREE_STKLONG>(d, args, nk);
+  else           launch_nk_stk<TREE_STK>(d, args, nk);
 }
 
-// the two passes of a call on a device: the leaves, then the chunks of the heavy leaves
+// the two passes of a call on a device: the leaves, then the chunks of the heavy leaves that are left
 void launch_two(TreeDev &d)
 {
   CUDA_SAFE_CALL(cudaMemsetAsync(d.counter2, 0, sizeof(int), 0));
-  launch_nk<false>(d, d.a1, d.nk);
+  d.a1.tag = d.a2.tag = ++d.tag;
+  launch_nk(d, d.a1, d.nk);
   CUDA_SAFE_CALL(cudaGetLastError());
   CUDA_SAFE_CALL(cudaEventRecord(d.em, 0));
-  launch_nk<true>(d, d.a2, d.nk);
+  launch_nk(d, d.a2, d.nk);
   CUDA_SAFE_CALL(cudaGetLastError());
   CUDA_SAFE_CALL(cudaEventRecord(d.em2, 0));
 }
@@ -1242,7 +1311,7 @@ void redo_call(TreeDev &d, const int k)
 {
   CUDA_SAFE_CALL(cudaMemsetAsync(d.counter, 0, sizeof(int), 0));
   CUDA_SAFE_CALL(cudaMemsetAsync(d.st, 0, sizeof(TreeStats), 0));
-  CUDA_SAFE_CALL(cudaMemsetAsync(d.hcount, 0, 2 * sizeof(int), 0));
+  CUDA_SAFE_CALL(cudaMemsetAsync(d.hcount, 0, 3 * sizeof(int), 0));
   launch_two(d);
   CUDA_SAFE_CALL(cudaMemcpyAsync(h_out + d.plo, d.out + d.plo, (size_t)(d.phi - d.plo + 1) * sizeof(D4), cudaMemcpyDeviceToHost, 0));
   CUDA_SAFE_CALL(cudaMemcpyAsync(&t_host_st[k], d.st, sizeof(TreeStats), cudaMemcpyDeviceToHost, 0));
@@ -1454,7 +1523,7 @@ extern "C"
       {
         CUDA_SAFE_CALL(cudaMemsetAsync(d.counter, 0, sizeof(int), 0));
         CUDA_SAFE_CALL(cudaMemsetAsync(d.st, 0, sizeof(TreeStats), 0));
-        CUDA_SAFE_CALL(cudaMemsetAsync(d.hcount, 0, 2 * sizeof(int), 0));
+        CUDA_SAFE_CALL(cudaMemsetAsync(d.hcount, 0, 3 * sizeof(int), 0));
       }
       CUDA_SAFE_CALL(cudaEventRecord(d.e1, 0));
       if (d.cnt > 0)
@@ -1472,16 +1541,20 @@ extern "C"
         args.out = d.out;
         args.st = d.st;
         args.hv = t_hv;
-        args.ch = TREE_CHUNK;
         args.poolcap = (int)std::min(d.poolcap, (size_t)0x3fffffff);
         args.hcount = d.hcount;
         args.hrec = d.hrec;
         args.pdesc = d.pdesc;
+        args.cnext = d.cnext;
+        args.clist = d.clist;
+        args.counter2 = d.counter2;
+        args.tag = 0;
+        args.early = t_nd == 1;
         args.hdone = d.hdone;
         args.part = d.part;
         d.a1 = args;
         d.a2 = args;
-        d.a2.counter = d.counter2;
+        d.a2.nwork = 0;
         d.nk = nk;
         launch_two(d);
         d.nlaunch = 1;
@@ -1555,9 +1628,13 @@ extern "C"
         d.a1.poolcap = (int)std::min(d.poolcap, (size_t)0x3fffffff);
         d.a1.part = d.part;
         d.a1.pdesc = d.pdesc;
+        d.a1.cnext = d.cnext;
+        d.a1.clist = d.clist;
         d.a2.poolcap = d.a1.poolcap;
         d.a2.part = d.part;
         d.a2.pdesc = d.pdesc;
+        d.a2.cnext = d.cnext;
+        d.a2.clist = d.clist;
         redo_call(d, k);
         redone = true;
         tries++;
