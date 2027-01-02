@@ -248,5 +248,7 @@ The following environment variables are for timing and testing the code.
   wrong in the last bit, to test that it is then discarded.
 * ``SPHGPU_FASTDP=0`` and ``1`` select the method that is used on GPUs with slow or fast
   double precision, whatever the GPU is.
+* ``SPHGPU_NOTREESRC=1`` makes the CPUs prepare the particles for the gravity tree, even if the
+  GPU already has them.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.

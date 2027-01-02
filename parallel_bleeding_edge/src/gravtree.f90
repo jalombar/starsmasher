@@ -110,8 +110,21 @@ module gravtree
   integer, save :: gt_age = 0, gt_n = 0, gt_nleaf = 0, gt_rebuild = 1
   integer, save :: gt_nbuilt = 0, gt_nreused = 0
 
-  type(tbwork), save :: gtw
+  type(tbwork), save, target :: gtw
   integer :: nsave = 0
+  ! The particles of the visit made on the device.  When the gravity is started from the forces (gt_early with half), the device holds the positions, the masses and
+  ! the smoothing lengths of the particles: it needs from here only their order in the tree, the nodes and the leaves, and it makes itself the buffers of the
+  ! particles and the largest 2h of the nodes (k_tree_fill in sph_gpu.cu, k_tree_up in grav_tree_gpu.cu; the same bits).  st_dev: the tree that is being made is for such a visit: the moments
+  ! of the nodes of a subtree are made by the thread that made the subtree, at once (sub_fill), and nothing is made of what the device makes.  am_p:
+  ! the masses, during the calls that make the tree.  hg: the order of the tree in the memory from which it is sent (gpu_tree_order_buf), hg_ok: it is the one of the structure
+  ! that stands.  nzero: particles with u=0 (point particles: their force is not only the visit's, st_dev is not used).  ps_all: the last visit was for all the particles
+  logical, save :: st_dev = .false., hg_ok = .false., ps_all = .false.
+  real(dp), pointer, save :: am_p(:) => null(), u_p(:) => null()
+  integer(c_int), pointer, contiguous, save :: hg(:) => null()
+  integer, save :: nzero = 0
+  ! the visits whose particles the device made, for the report at the end of a run
+  integer, save :: gt_ndev = 0
+  integer, allocatable, save :: wl(:), wcnt(:), sat(:)
   real(dp), allocatable, save :: gxyz(:,:), gpos(:,:)
   integer, allocatable, save :: gind(:)
   ! the place of each particle in tree order (ginv(gind(i)) = i): made with the structure of the tree when the visit is on the gpus (ginv_want), which is the only
@@ -167,6 +180,24 @@ module gravtree
        import :: c_int
        integer(c_int), intent(in) :: np, ip(*)
      end subroutine gpu_tree_points
+     subroutine gpu_tree_order_buf(n, pg) bind(C, name='gpu_tree_order_buf_')
+       import
+       integer(c_int), intent(in) :: n
+       type(c_ptr), intent(out) :: pg
+     end subroutine gpu_tree_order_buf
+     subroutine gpu_tree_send_order(n) bind(C, name='gpu_tree_send_order_')
+       import
+       integer(c_int), intent(in) :: n
+     end subroutine gpu_tree_send_order
+     subroutine gpu_tree_src(org) bind(C, name='gpu_tree_src_')
+       import
+       real(c_double), intent(in) :: org(3)
+     end subroutine gpu_tree_src
+     subroutine gpu_sph_tree_src(n, ok) bind(C, name='gpu_sph_tree_src_')
+       import
+       integer(c_int), intent(in) :: n
+       integer(c_int), intent(out) :: ok
+     end subroutine gpu_sph_tree_src
      subroutine gpu_tree_wait(ierr) bind(C, name='gpu_tree_wait_')
        import :: c_int
        integer(c_int), intent(out) :: ierr
@@ -196,6 +227,7 @@ contains
     real(dp), intent(in) :: x(n), y(n), z(n), am(n), hp(n), u(n)
     st_early = .false.
     st_half = .false.
+    st_dev = .false.
     call make_tree_struct(n, x, y, z, nleaf, .false.)
     call make_tree_fill(n, am, hp, u)
   end subroutine make_tree
@@ -219,6 +251,13 @@ contains
     logical :: reuse, hint
     st_part = .false.
     reuse = gt_in_step .and. .not. gt_rebuild_now .and. gt_valid .and. n == gt_n .and. nleaf == gt_nleaf
+    if (reuse .and. st_dev) then
+       gt_nreused = gt_nreused + 1
+       nzero = count_zero(n)
+       call subs_fill(n, x, y, z)
+       if (gt_ginv_send) call gpu_sph_int_gind(gind, int(n, c_int))
+       return
+    end if
     if (reuse) then
        gt_nreused = gt_nreused + 1
 !$omp parallel do simd schedule(static) private(j)
@@ -243,21 +282,30 @@ contains
     end if
     if (gt_in_step .and. .not. gt_rebuild_now) gt_age = 0
     call reserve(n, nleaf)
-!$omp parallel do simd schedule(static)
-    do i = 1, n
-       gxyz(1,i) = x(i)
-       gxyz(2,i) = y(i)
-       gxyz(3,i) = z(i)
-    end do
     hint = gind_n == n
+    ! (with the order of the last tree the points are taken from x, y and z: writing gxyz, which the threads had read in another order, was a fifth of the construction)
+    if (.not. tb_noxyz(n, hint)) then
+!$omp parallel do simd schedule(static)
+       do i = 1, n
+          gxyz(1,i) = x(i)
+          gxyz(2,i) = y(i)
+          gxyz(3,i) = z(i)
+       end do
+    end if
     gind_n = 0
+    hg_ok = .false.
     if (mayhalt) then
        gt_valid = .false.
-       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, h_solved, hint)
+       if (st_dev) then
+          nzero = count_zero(n)
+          call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, h_solved, hint, sub_fill, x, y, z)
+       else
+          call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, h_solved, hint, x=x, y=y, z=z)
+       end if
        st_part = tb_left(gtw)
        if (st_part) return
     else
-       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, hint=hint)
+       call tb_build(gtw, n, gxyz, gind, gpos, nleaf, 2, hint=hint, x=x, y=y, z=z)
     end if
     call struct_end(n, nleaf)
   end subroutine make_tree_struct
@@ -270,21 +318,81 @@ contains
   end function h_solved
 
 !     the subtrees that make_tree_struct left, and the end of it
-  subroutine struct_rest(n, nleaf)
+  subroutine struct_rest(n, x, y, z, nleaf)
     integer, intent(in) :: n, nleaf
+    real(dp), intent(in) :: x(n), y(n), z(n)
     st_part = .false.
-    call tb_rest(gtw, n, gxyz, gind, gpos, nleaf, 2)
+    if (st_dev) then
+       call tb_rest(gtw, n, gxyz, gind, gpos, nleaf, 2, sub_fill, x, y, z)
+    else
+       call tb_rest(gtw, n, gxyz, gind, gpos, nleaf, 2, x=x, y=y, z=z)
+    end if
     call struct_end(n, nleaf)
   end subroutine struct_rest
 
-!     what follows the construction: the positions in tree order and the places of the particles
-  subroutine struct_end(n, nleaf)
-    integer, intent(in) :: n, nleaf
-    integer :: i
-    ! the builder may have needed more node numbers than the estimate of reserve
-    if (size(nd,2) < gtw%nidmax) then
+!     the particles with u=0
+  integer function count_zero(n)
+    integer, intent(in) :: n
+    integer :: i, c
+    c = 0
+!$omp parallel do simd schedule(static) reduction(+:c)
+    do i = 1, n
+       c = c + merge(1, 0, u_p(i) == 0.d0)
+    end do
+    count_zero = c
+  end function count_zero
+
+!     st_dev: what is made of subtree j when its points are in their places (tb_build, after): the points in the order of the tree, and the moments of its nodes
+  subroutine sub_fill(w, j, ind, pos)
+    type(tbwork), intent(in), target :: w
+    integer, intent(in) :: j, ind(*)
+    real(dp), intent(in) :: pos(3,*)
+    integer :: i, a, b
+    if (j == 0) then
+       call nodes_room(w%nidmax)
+       return
+    end if
+    a = w%nl(w%sub_id(j))
+    b = w%nu(w%sub_id(j))
+    do i = a, b
+       xt(i) = pos(1,i)
+       yt(i) = pos(2,i)
+       zt(i) = pos(3,i)
+    end do
+    do i = a, b
+       hg(i) = ind(i)
+       mt(i) = am_p(ind(i))
+    end do
+    call sub_moments(j)
+  end subroutine sub_fill
+
+!     the same for all the subtrees of a structure that is used again
+  subroutine subs_fill(n, x, y, z)
+    integer, intent(in) :: n
+    real(dp), intent(in) :: x(n), y(n), z(n)
+    integer :: i, j, k
+!$omp parallel do schedule(dynamic,1) private(i, k)
+    do j = 1, gtw%nsub
+       do i = gtw%nl(gtw%sub_id(j)), gtw%nu(gtw%sub_id(j))
+          k = gind(i)
+          xt(i) = x(k)
+          yt(i) = y(k)
+          zt(i) = z(k)
+          mt(i) = am_p(k)
+          if (.not. hg_ok) hg(i) = k
+       end do
+       call sub_moments(j)
+    end do
+    hg_ok = .true.
+    call gpu_tree_send_order(int(n, c_int))
+  end subroutine subs_fill
+
+!     room for the moments of the nodes 1..nid (nothing is kept)
+  subroutine nodes_room(nid)
+    integer, intent(in) :: nid
+    if (size(nd,2) < nid) then
        deallocate (nd)
-       allocate (nd(nfd,gtw%nidmax))
+       allocate (nd(nfd,nid))
     end if
     if (gt_o4) then
        if (.not. allocated(no3)) allocate (no3(10,size(nd,2)))
@@ -293,29 +401,52 @@ contains
           allocate (no3(10,size(nd,2)))
        end if
     end if
-!$omp parallel do simd schedule(static)
-    do i = 1, n
-       xt(i) = gpos(1,i)
-       yt(i) = gpos(2,i)
-       zt(i) = gpos(3,i)
-    end do
+  end subroutine nodes_room
+
+!     what follows the construction: the positions in tree order and the places of the particles
+  subroutine struct_end(n, nleaf)
+    integer, intent(in) :: n, nleaf
     ginv_ok = .false.
-    if (ginv_want) then
-!      (gind is a permutation of 1..n: the places are written once each)
-!$omp parallel do schedule(static)
-       do i = 1, n
-          ginv(gind(i)) = i
-       end do
-       ginv_ok = .true.
-       ! the integration on the device adds the gravity to the accelerations itself and needs the order of the particles in the tree: it keeps the address of gind
-       if (gt_ginv_send) call gpu_sph_int_gind(gind, int(n, c_int))
+    if (st_dev) then
+       hg_ok = .true.
+       call gpu_tree_send_order(int(n, c_int))
+    else
+       ! (the builder may have needed more node numbers than the estimate of reserve)
+       call nodes_room(gtw%nidmax)
+       call struct_points(n)
+       if (ginv_want) call make_ginv(n)
     end if
+    ! the integration on the device adds the gravity to the accelerations itself and needs the order of the particles in the tree: it keeps the address of gind
+    if (ginv_want .and. gt_ginv_send) call gpu_sph_int_gind(gind, int(n, c_int))
     gt_valid = gt_in_step
     gt_n = n
     gt_nleaf = nleaf
     gt_nbuilt = gt_nbuilt + 1
     gind_n = n
   end subroutine struct_end
+
+!     the positions in tree order
+  subroutine struct_points(n)
+    integer, intent(in) :: n
+    integer :: i
+!$omp parallel do simd schedule(static)
+    do i = 1, n
+       xt(i) = gpos(1,i)
+       yt(i) = gpos(2,i)
+       zt(i) = gpos(3,i)
+    end do
+  end subroutine struct_points
+
+!     the place of each particle in the tree (gind is a permutation of 1..n: the places are written once each)
+  subroutine make_ginv(n)
+    integer, intent(in) :: n
+    integer :: i
+!$omp parallel do schedule(static)
+    do i = 1, n
+       ginv(gind(i)) = i
+    end do
+    ginv_ok = .true.
+  end subroutine make_ginv
 
 !     advance, before the forces of a step: whether the structure of the tree is made in this step.  rebuild: ngravrebuild (1: every step).  dumped: the checkpoint
 !     restartrad.sph was written since the last step (all the ranks are told by the caller): a run that goes on and one that starts from it make the structure at the
@@ -353,11 +484,13 @@ contains
     gt_dumped = .false.
   end subroutine gt_dumped_take_m
 
-!     the counts of the constructions and of the steps that kept the structure, for the report at the end of a run
-  subroutine gt_report_m(nbuilt, nreused)
-    integer, intent(out) :: nbuilt, nreused
+!     the counts of the constructions, of the steps that kept the structure, of the visits on the gpus and of those whose particles the device made, for the report at the end of a run
+  subroutine gt_report_m(nbuilt, nreused, nvisit, ndev)
+    integer, intent(out) :: nbuilt, nreused, nvisit, ndev
     nbuilt = gt_nbuilt
     nreused = gt_nreused
+    nvisit = gt_visits
+    ndev = gt_ndev
   end subroutine gt_report_m
 
 !     The masses, 2h and the flag of a point particle in tree order, and the moments of the nodes (after make_tree_struct).
@@ -407,10 +540,25 @@ contains
 !     gt_start.
   subroutine gt_early(n, x, y, z, am, u, act, blk, ilow, ihigh, nleaf, half)
     integer, intent(in) :: n, ilow, ihigh, nleaf
-    real(dp), intent(in) :: x(n), y(n), z(n), am(n), u(n)
+    real(dp), intent(in) :: x(n), y(n), z(n)
+    real(dp), intent(in), target :: am(n), u(n)
     logical, intent(in) :: act(n), blk, half
+    integer(c_int) :: ok
+    type(c_ptr) :: cpg
     ginv_want = .true.
+    st_dev = .false.
+    if (half .and. .not. blk .and. ilow == 1 .and. ihigh == n) then
+       call gpu_sph_tree_src(int(n, c_int), ok)
+       st_dev = ok > 0
+    end if
+    if (st_dev) then
+       am_p => am
+       u_p => u
+       call gpu_tree_order_buf(int(n, c_int), cpg)
+       call c_f_pointer(cpg, hg, [n])
+    end if
     call make_tree_struct(n, x, y, z, nleaf, half)
+    nullify (am_p, u_p)
     if (half) then
        ! (the rest is made by gt_start: the caller has something for the gpus first)
        st_half = .true.
@@ -495,11 +643,33 @@ contains
 !     the same.  Between the two the positions, the masses, the smoothing lengths and u must not change.
   subroutine gt_start(n, x, y, z, am, hp, u, act, blk, ilow, ihigh, nk, theta, nleaf)
     integer, intent(in) :: n, ilow, ihigh, nk, nleaf
-    real(dp), intent(in) :: x(n), y(n), z(n), am(n), hp(n), u(n), theta
+    real(dp), intent(in) :: x(n), y(n), z(n), hp(n), u(n), theta
+    real(dp), intent(in), target :: am(n)
     logical, intent(in) :: act(n), blk
+    integer(c_int) :: ok
     ginv_want = .true.
     if (st_half .and. st_half_n == n) then
-       if (st_part) call struct_rest(n, nleaf)
+       if (st_part) then
+          am_p => am
+          call struct_rest(n, x, y, z, nleaf)
+          nullify (am_p)
+       end if
+       if (st_dev) then
+          st_dev = .false.
+          ok = 0
+          if (nzero == 0 .and. .not. blk .and. ilow == 1 .and. ihigh == n) call gpu_sph_tree_src(int(n, c_int), ok)
+          if (ok == 2) then
+             st_half = .false.
+             call top_moments()
+             call gpu_visit_pack_nodes(n)
+             call gpu_visit_launch(n, nk, theta*theta)
+             ! (only who collects the results reads it: made when the device has its work)
+             if (.not. ginv_ok) call make_ginv(n)
+             return
+          end if
+          ! the device cannot make the particles of the visit after all
+          if (.not. ginv_ok) call make_ginv(n)
+       end if
        call early_rest(n, am, u, act, blk, ilow, ihigh)
     end if
     st_half = .false.
@@ -561,23 +731,31 @@ contains
 
 !     The moments of all the nodes, from the bottom of the tree up: the subtrees, then the nodes above them.
   subroutine moments()
-    integer :: j, id, k, ntop
-    ntop = gtw%ntop
-!$omp parallel default(shared) private(j,id,k)
-!$omp do schedule(dynamic,1)
+    integer :: j
+!$omp parallel do schedule(dynamic,1)
     do j = 1, gtw%nsub
-       do k = gtw%sub_base(j) + gtw%sub_used(j), gtw%sub_base(j) + 1, -1
-          call node_moments(k)
-       end do
-       call node_moments(gtw%sub_id(j))
+       call sub_moments(j)
     end do
-!$omp end do
-!$omp end parallel
-    ! the nodes made while the big ones were divided: the children have the larger numbers
-    do id = ntop, 1, -1
+    call top_moments()
+  end subroutine moments
+
+!     the nodes of subtree j and its root
+  subroutine sub_moments(j)
+    integer, intent(in) :: j
+    integer :: k
+    do k = gtw%sub_base(j) + gtw%sub_used(j), gtw%sub_base(j) + 1, -1
+       call node_moments(k)
+    end do
+    call node_moments(gtw%sub_id(j))
+  end subroutine sub_moments
+
+!     the nodes made while the big ones were divided (their children have the larger numbers), after those of all the subtrees
+  subroutine top_moments()
+    integer :: id
+    do id = gtw%ntop, 1, -1
        if (gtw%lc(id) /= 0) call node_moments(id)
     end do
-  end subroutine moments
+  end subroutine top_moments
 
 !     the moments of node id: from its particles if it is a leaf, from its two children otherwise
   subroutine node_moments(id)
@@ -955,17 +1133,129 @@ contains
     ps_ihigh = ihigh
     ps_nwork = nwork
     ps_nnode = nnode
+    ps_all = .false.
     ps_needf => needf
     ps_out => out
     vp_pb => pb
     vp_nf => nf
   end subroutine gpu_visit_pack
 
+!     The first half when the device makes the particles (st_dev): the nodes, but for their largest 2h, and the leaves, all of them.
+  subroutine gpu_visit_pack_nodes(n)
+    integer, intent(in) :: n
+    integer :: ntop, nsub, nnode, nwork, j, k, a, b, c, p, id, base, newb
+    real(dp) :: xr, yr, zr
+    type(c_ptr) :: cpa, cpb, cpneed, cpnf, cpni, cpwork, cpout, cpno
+    real(c_float), pointer, contiguous :: nf(:,:)
+    integer(c_int), pointer, contiguous :: ni(:,:), work(:)
+    real(c_double), pointer, contiguous :: out(:,:)
+
+    if (gt_pend) call gpu_visit_discard()
+    ntop = gtw%ntop
+    nsub = gtw%nsub
+    if (allocated(soff)) then
+       if (size(soff) < nsub + 1) deallocate (soff)
+    end if
+    if (.not. allocated(soff)) allocate (soff(nsub+64))
+    if (allocated(wcnt)) then
+       if (size(wcnt) < nsub) deallocate (wcnt)
+    end if
+    if (.not. allocated(wcnt)) allocate (wcnt(nsub+64))
+    if (allocated(wl)) then
+       if (size(wl) < n) deallocate (wl, sat)
+    end if
+    if (.not. allocated(wl)) allocate (wl(n), sat(n))
+    if (allocated(lmark)) then
+       if (size(lmark) < n) deallocate (lmark)
+    end if
+    if (.not. allocated(lmark)) allocate (lmark(n))
+    soff(1) = ntop
+    do j = 1, nsub
+       soff(j+1) = soff(j) + gtw%sub_used(j)
+    end do
+    nnode = soff(nsub+1)
+
+    call gpu_tree_reserve(int(n, c_int), int(nnode, c_int), cpa, cpb, cpneed, cpnf, cpni, cpwork, cpout)
+    call c_f_pointer(cpnf, nf, [16, nnode])
+    call c_f_pointer(cpni, ni, [4, nnode])
+    call c_f_pointer(cpwork, work, [n])
+    call c_f_pointer(cpout, out, [4, n])
+    if (gt_o4) then
+       call gpu_tree_order4(int(nnode, c_int), int(maxnear4, c_int), cpno)
+       call c_f_pointer(cpno, po4, [8, nnode])
+    end if
+    xr = nd(1,1)
+    yr = nd(2,1)
+    zr = nd(3,1)
+
+!$omp parallel default(shared) private(j, k, a, b, c, p, id, base, newb)
+    ! the subtrees with their roots, and the leaves of each in the order of their particles (wl from the first particle of the subtree on)
+!$omp do schedule(dynamic,1)
+    do j = 1, nsub
+       base = gtw%sub_base(j)
+       newb = soff(j) - base - 1
+       id = gtw%sub_id(j)
+       a = gtw%nl(id)
+       b = gtw%nu(id)
+       lmark(a:b) = 0
+       if (gtw%lc(id) /= 0) then
+          call put_node(id, id - 1, gtw%lc(id) + newb, gtw%rc(id) + newb, xr, yr, zr, nf, ni)
+       else
+          call put_node(id, id - 1, -1, -1, xr, yr, zr, nf, ni)
+       end if
+       do k = base + 1, base + gtw%sub_used(j)
+          if (gtw%lc(k) == 0) then
+             call put_node(k, k + newb, -1, -1, xr, yr, zr, nf, ni)
+          else
+             call put_node(k, k + newb, gtw%lc(k) + newb, gtw%rc(k) + newb, xr, yr, zr, nf, ni)
+          end if
+       end do
+       c = 0
+       do p = a, b
+          if (lmark(p) > 0) then
+             wl(a+c) = lmark(p) - 1
+             c = c + 1
+          end if
+       end do
+       wcnt(j) = c
+       sat(a) = j
+    end do
+!$omp end do nowait
+    ! the top nodes whose children are top nodes too
+!$omp do schedule(static)
+    do id = 1, ntop
+       if (gtw%lc(id) /= 0 .and. gtw%lc(id) <= ntop) call put_node(id, id - 1, gtw%lc(id) - 1, gtw%rc(id) - 1, xr, yr, zr, nf, ni)
+    end do
+!$omp end do
+!$omp end parallel
+
+    ! the leaves in the order of their first particle: the subtrees one after the other (the points of all of them are 1..n)
+    nwork = 0
+    p = 1
+    do while (p <= n)
+       j = sat(p)
+       work(nwork+1:nwork+wcnt(j)) = wl(p:p+wcnt(j)-1)
+       nwork = nwork + wcnt(j)
+       p = gtw%nu(gtw%sub_id(j)) + 1
+    end do
+
+    ps_n = n
+    ps_ilow = 1
+    ps_ihigh = n
+    ps_nwork = nwork
+    ps_nnode = nnode
+    ps_all = .true.
+    ps_out => out
+    gt_ndev = gt_ndev + 1
+    call gpu_tree_src([xr, yr, zr])
+  end subroutine gpu_visit_pack_nodes
+
 !     The second half: the visit is queued on the gpus (the call returns before it is done).
   subroutine gpu_visit_launch(n, nk, theta2)
     integer, intent(in) :: n, nk
     real(dp), intent(in) :: theta2
     if (ps_nwork > 0) then
+       if (ps_all) pt_n = 0
        call gpu_tree_points(int(pt_n, c_int), int(pt_i, c_int))
        call gpu_tree_launch(int(n, c_int), int(ps_nnode, c_int), int(ps_nwork, c_int), int(nk, c_int), real(theta2, c_double))
     end if
@@ -1077,12 +1367,17 @@ contains
     end if
     gt_pend = .false.
 
-    if (.not. ginv_ok) then
-!$omp parallel do schedule(static)
-       do i = 1, ps_n
-          ginv(gind(i)) = i
+    if (.not. ginv_ok) call make_ginv(ps_n)
+    if (ps_all) then
+!$omp parallel do schedule(static) private(i, ig)
+       do ig = 1, ps_n
+          i = ginv(ig)
+          gx(ig) = ps_out(1,i)
+          gy(ig) = ps_out(2,i)
+          gz(ig) = ps_out(3,i)
+          gpot(ig) = ps_out(4,i)
        end do
-       ginv_ok = .true.
+       return
     end if
     ! the results back to the order of the particles: each particle ig takes its record in tree order (a read of one record at a place that is
     ! not in order, and the four arrays written in order), the particles of ilow..ihigh that have none get zero
@@ -2242,9 +2537,9 @@ subroutine gt_order(k, theta, nleaf, nnb)
   if (gt_o4 .and. 190*(r/7.33d0)**3*24.d0/nleaf <= 224.d0) maxnear4 = 224
 end subroutine gt_order
 
-subroutine gt_report(nbuilt,nreused)
+subroutine gt_report(nbuilt,nreused,nvisit,ndev)
   use gravtree
-  integer nbuilt,nreused
-  call gt_report_m(nbuilt,nreused)
+  integer nbuilt,nreused,nvisit,ndev
+  call gt_report_m(nbuilt,nreused,nvisit,ndev)
   return
 end subroutine gt_report

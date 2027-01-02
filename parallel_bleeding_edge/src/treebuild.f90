@@ -48,7 +48,7 @@ module treebuild
 !$ use omp_lib
   implicit none
   private
-  public :: tbwork, tb_build, tb_left, tb_rest
+  public :: tbwork, tb_build, tb_left, tb_rest, tb_noxyz
   integer, parameter :: dp = kind(1.d0)
   ! points per chunk of the parallel passes over the big nodes
   integer, parameter :: tbchunk = 2048
@@ -93,9 +93,22 @@ module treebuild
   abstract interface
      logical function tbstop()
      end function tbstop
+     subroutine tbafter(w, j, ind, pos)
+       import :: tbwork, dp
+       type(tbwork), intent(in), target :: w
+       integer, intent(in) :: j, ind(*)
+       real(dp), intent(in) :: pos(3,*)
+     end subroutine tbafter
   end interface
 
 contains
+
+!     true if tb_build with this hint takes the points from x, y and z and does not read xyz (rule 2)
+  logical function tb_noxyz(n, hint)
+    integer, intent(in) :: n
+    logical, intent(in) :: hint
+    tb_noxyz = hint .and. n >= 4*tbtopmin
+  end function tb_noxyz
 
 !     make the arrays of w big enough for n points
   subroutine tb_reserve(w, n)
@@ -128,14 +141,19 @@ contains
 !     nothing of w, ind_out and pos_out may be used until tb_rest has made them.  The tree is the same: a subtree depends on its own points only.
 !     hint: ind_out holds on entry some permutation of 1..n, better if points that are near in it are near in space (the one that the last call
 !     gave, when the points have moved little).  It is used to find the big nodes sooner (see top_bricks, for rule 2) and changes nothing of the tree.
-  subroutine tb_build(w, n, xyz, ind_out, pos_out, leafmax, rule, stop, hint)
-    type(tbwork), intent(inout) :: w
+!     after: what the caller does with a subtree as soon as it is made, on the thread that made it, which has its points in its cache: after(w,j,ind,pos)
+!     is called when the nodes of subtree j and what ind and pos (ind_out and pos_out) hold of its points are final (and with j=0 once, by one thread, before the first of them, when
+!     the numbers of the nodes that will be used are known: nidmax).
+  subroutine tb_build(w, n, xyz, ind_out, pos_out, leafmax, rule, stop, hint, after, x, y, z)
+    type(tbwork), intent(inout), target :: w
     integer, intent(in) :: n, leafmax, rule
     real(dp), intent(in) :: xyz(3,n)
     integer, intent(inout) :: ind_out(n)
     real(dp), intent(inout) :: pos_out(3,n)
     procedure(tbstop), optional :: stop
     logical, intent(in), optional :: hint
+    procedure(tbafter), optional :: after
+    real(dp), intent(in), optional :: x(*), y(*), z(*)
     integer :: nthr, nwk, nnx, nch, nid, nsub, src, nrootch
     integer :: ic, k, a, b, ntot, nl, offl, kl, kr, cntl, cntr, jj
     integer :: lcid, rcid
@@ -145,10 +163,11 @@ contains
     nthr = 1
 !$  if (.not. omp_in_parallel() .and. n >= 4*tbtopmin) nthr = omp_get_max_threads()
     if (present(hint)) then
-       if (hint .and. rule == 2 .and. n >= 4*tbtopmin) then
-          call top_bricks(w, n, xyz, ind_out, leafmax, nthr)
+       if (rule == 2 .and. tb_noxyz(n, hint)) then
+          call top_bricks(w, n, xyz, ind_out, leafmax, nthr, x, y, z)
+          if (present(after)) call after(w, 0, ind_out, pos_out)
 !$omp parallel default(shared) num_threads(nthr)
-          call subtrees(w, leafmax, rule, xyz, ind_out, pos_out, stop)
+          call subtrees(w, leafmax, rule, xyz, ind_out, pos_out, stop, after, x, y, z)
 !$omp end parallel
           return
        end if
@@ -272,9 +291,10 @@ contains
 
 !$omp single
     call number_subs(w, nid, nsub, leafmax)
+    if (present(after)) call after(w, 0, ind_out, pos_out)
 !$omp end single
 
-    call subtrees(w, leafmax, rule, xyz, ind_out, pos_out, stop)
+    call subtrees(w, leafmax, rule, xyz, ind_out, pos_out, stop, after)
 !$omp end parallel
   end subroutine tb_build
 
@@ -395,10 +415,11 @@ contains
 !     others are divided in two bricks by looking at their points.  The boxes and the counts of the halves come from those of the bricks: the smallest and
 !     the largest of the same numbers, whatever the order.  So the tree is the one of the level loop for any ind, which only makes it quick or slow.
 !     Each thread keeps the same bricks at all the levels.
-  subroutine top_bricks(w, n, xyz, ind, leafmax, nthr)
+  subroutine top_bricks(w, n, xyz, ind, leafmax, nthr, x, y, z)
     type(tbwork), intent(inout) :: w
     integer, intent(in) :: n, leafmax, nthr
     real(dp), intent(in) :: xyz(3,n)
+    real(dp), intent(in), optional :: x(*), y(*), z(*)
     integer, intent(inout) :: ind(n)
     integer :: nid, nsub, nnx, nwk, nch, me, nt, p1, p2, nb, k, q, l, nl, ntot, lcode, rcode, b
     real(dp) :: sm(3)
@@ -425,7 +446,7 @@ contains
     p1 = int(int(n,8)*me/nt/tbbrick)*tbbrick + 1
     p2 = int(int(n,8)*(me+1)/nt/tbbrick)*tbbrick
     if (me == nt - 1) p2 = n
-    call bricks_start(w, xyz, ind, p1, p2, nb)
+    call bricks_start(w, xyz, ind, p1, p2, nb, x, y, z)
     w%ac(:,1,me+1) = w%ac(:,2,me+1)
 !$omp barrier
 !$omp single
@@ -525,20 +546,29 @@ contains
   end subroutine top_bricks
 
 !     the places p1..p2 of the order ind to the bricks, which are nb and are numbered from p1; ac(:,2) of the thread gets the box of all of them
-  subroutine bricks_start(w, xyz, ind, p1, p2, nb)
+  subroutine bricks_start(w, xyz, ind, p1, p2, nb, x, y, z)
     type(tbwork), intent(inout) :: w
     real(dp), intent(in) :: xyz(3,*)
+    real(dp), intent(in), optional :: x(*), y(*), z(*)
     integer, intent(in) :: ind(*), p1, p2
     integer, intent(out) :: nb
     integer :: p, i, b, m, t
     real(dp) :: st(9), lo(3), hi(3)
     t = 1
 !$  t = omp_get_thread_num() + 1
-    do p = p1, p2
-       i = ind(p)
-       w%bind(p) = i
-       w%bpos(1,p) = xyz(1,i); w%bpos(2,p) = xyz(2,i); w%bpos(3,p) = xyz(3,i)
-    end do
+    if (present(x)) then
+       do p = p1, p2
+          i = ind(p)
+          w%bind(p) = i
+          w%bpos(1,p) = x(i); w%bpos(2,p) = y(i); w%bpos(3,p) = z(i)
+       end do
+    else
+       do p = p1, p2
+          i = ind(p)
+          w%bind(p) = i
+          w%bpos(1,p) = xyz(1,i); w%bpos(2,p) = xyz(2,i); w%bpos(3,p) = xyz(3,i)
+       end do
+    end if
     lo = huge(1.d0)
     hi = -huge(1.d0)
     nb = 0
@@ -679,26 +709,30 @@ contains
   end function tb_left
 
 !     the subtrees that tb_build left (the other arguments are the ones it had)
-  subroutine tb_rest(w, n, xyz, ind_out, pos_out, leafmax, rule)
-    type(tbwork), intent(inout) :: w
+  subroutine tb_rest(w, n, xyz, ind_out, pos_out, leafmax, rule, after, x, y, z)
+    type(tbwork), intent(inout), target :: w
     integer, intent(in) :: n, leafmax, rule
     real(dp), intent(in) :: xyz(3,n)
     integer, intent(inout) :: ind_out(n)
     real(dp), intent(inout) :: pos_out(3,n)
+    procedure(tbafter), optional :: after
+    real(dp), intent(in), optional :: x(*), y(*), z(*)
     w%halt = 0
 !$omp parallel default(shared)
-    call subtrees(w, leafmax, rule, xyz, ind_out, pos_out)
+    call subtrees(w, leafmax, rule, xyz, ind_out, pos_out, after=after, x=x, y=y, z=z)
 !$omp end parallel
   end subroutine tb_rest
 
 !     the subtrees, each made by the thread that takes it (called by all the threads)
-  subroutine subtrees(w, leafmax, rule, xyz, ind_out, pos_out, stop)
-    type(tbwork), intent(inout) :: w
+  subroutine subtrees(w, leafmax, rule, xyz, ind_out, pos_out, stop, after, x, y, z)
+    type(tbwork), intent(inout), target :: w
     integer, intent(in) :: leafmax, rule
     real(dp), intent(in) :: xyz(3,*)
     integer, intent(inout) :: ind_out(*)
     real(dp), intent(inout) :: pos_out(3,*)
     procedure(tbstop), optional :: stop
+    procedure(tbafter), optional :: after
+    real(dp), intent(in), optional :: x(*), y(*), z(*)
     integer :: j, k, a, b, nidl, me, ih, i, q
     me = 0
 !$  me = omp_get_thread_num()
@@ -723,10 +757,17 @@ contains
        b = w%nu(k)
        if (w%sub_buf(j) == 2) then
           ! (top_bricks has left the numbers of the points only)
-          do q = a, b
-             i = ind_out(q)
-             pos_out(1,q) = xyz(1,i); pos_out(2,q) = xyz(2,i); pos_out(3,q) = xyz(3,i)
-          end do
+          if (present(x)) then
+             do q = a, b
+                i = ind_out(q)
+                pos_out(1,q) = x(i); pos_out(2,q) = y(i); pos_out(3,q) = z(i)
+             end do
+          else
+             do q = a, b
+                i = ind_out(q)
+                pos_out(1,q) = xyz(1,i); pos_out(2,q) = xyz(2,i); pos_out(3,q) = xyz(3,i)
+             end do
+          end if
        end if
        if (w%cdim(k) >= 0) then
           if (w%sub_buf(j) == 1) then
@@ -743,6 +784,7 @@ contains
           ind_out(a:b) = w%indb(a:b)
           pos_out(:,a:b) = w%posb(:,a:b)
        end if
+       if (present(after)) call after(w, j, ind_out, pos_out)
     end do
   end subroutine subtrees
 

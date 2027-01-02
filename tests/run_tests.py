@@ -2764,6 +2764,63 @@ def t_gpu_rebuild(ctx):
     out.append('0 and 17 are refused')
     return 'the structure of the gravity tree made every k steps: ' + '; '.join(out)
 
+def t_gravity_device(ctx):
+    """The device makes the particles of the visit of the gravity tree from what it already holds, and no bit changes.
+
+    When the forces start the gravity (one device, ngpusph=7, ngravtree=2) the CPUs send the order of the particles in the tree, the nodes and the leaves, and the device makes the rest: the
+    positions about the centre of mass, the masses, 2h and the largest 2h of the nodes.  An unrelaxed polytrope is run so and with SPHGPU_NOTREESRC=1 (the CPUs make all of it), and
+    the energies and the dumps must have the same bytes: as it is, with 1 and 4 threads, with the construction of the tree never and always interrupted by the forces (SPHGPU_TREESPLIT), with ngravorder=4, with the structure of the tree kept (ngravrebuild=4)
+    and the gravity found every 4 steps (ngravevery=4), with particles left to the CPU (SPHGPU_FLAGMOD), with heavy leaves (STARSMASHER_TREE_HEAVY) and in a relaxation.  log0.sph counts the visits
+    made this way: some with the default, none with the switch.  Where it cannot be done there are none and the bytes are the same too: with a point particle, whose
+    force is not the visit's alone, with block steps, and with two devices (SPHGPU_NDEV).
+    """
+    if not ctx.exe:
+        raise Fail('no GPU executable')
+    base = dict(POLY, nrelax=0, tf=1, dtout=0.5, n=4000, ngravtree=2, treeacc=0.45, nleafgrav=24, ngpusph=7)
+    names_env = ('SPHGPU_NOTREESRC', 'SPHGPU_TREESPLIT', 'SPHGPU_FLAGMOD', 'SPHGPU_NDEV', 'STARSMASHER_TREE_HEAVY')
+    saved = {k: os.environ.get(k) for k in names_env}
+    out, star = [], []
+    def go(tag, env, th=None, init=None, **kw):
+        for k in names_env:
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        d = ctx.dir('gd_%s' % tag)
+        if init:
+            open(os.path.join(d, 'star.sph'), 'wb').write(star[0])
+            kw['init'] = init
+        p, e = run(ctx.exe, d, np=1, threads=th, **dict(base, **kw))
+        f = sorted(f for f in os.listdir(d) if f.startswith('out') and f.endswith('.sph'))
+        if p.returncode != 0 or not f:
+            raise Fail('%s: return code %d, or no dump\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-800:]))
+        m = re.search(r'the device made the particles of (\d+) of the (\d+) visits', open(os.path.join(d, 'log0.sph'), errors='replace').read())
+        return energies(e), [(x, open(os.path.join(d, x), 'rb').read()) for x in f], (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    hole = dict(init="'hyp'", startfile1="'star.sph'", mbh='2d-1', e0='1d0', rp='0.3d0', sep0='0.6d0', tf=0.2, dtout=0.1)
+    cases = (('plain', {}, {}, True), ('t1', {}, dict(th=1), True), ('t4', {}, dict(th=4), True), ('split0', {'SPHGPU_TREESPLIT': '0'}, {}, True), ('split1', {'SPHGPU_TREESPLIT': '1'}, {}, True),
+             ('order4', {}, dict(ngravorder=4, treeacc=0.6), True), ('rebuild4', {}, dict(ngravrebuild=4), True), ('every4', {}, dict(ngravevery=4), True),
+             ('all', {'SPHGPU_TREESPLIT': '1'}, dict(ngravorder=4, treeacc=0.6, ngravrebuild=3, ngravevery=4, th=3), True),
+             ('fm7', {'SPHGPU_FLAGMOD': '7'}, {}, True), ('fm100', {'SPHGPU_FLAGMOD': '100'}, {}, True), ('heavy', {'STARSMASHER_TREE_HEAVY': '24'}, {}, True),
+             ('relax', {}, dict(nrelax=1, trelax=1.0), True), ('point', {}, hole, False), ('block', {}, dict(nblock=1), False), ('ndev2', {'SPHGPU_NDEV': '2'}, {}, False))
+    try:
+        for tag, env, kw, some in cases:
+            a = go(tag, env, **kw)
+            if not star:
+                star.append(a[1][-1][1])
+            b = go(tag + '_off', dict(env, SPHGPU_NOTREESRC='1'), **kw)
+            if a[0] != b[0] or a[1] != b[1]:
+                raise Fail('%s: the energies or a dump are not those of the visits whose particles the CPUs make' % tag)
+            if b[2][0]:
+                raise Fail('SPHGPU_NOTREESRC=1 did not turn it off')
+            if (a[2][0] > 0) != some:
+                raise Fail('%s: the device made the particles of %d of the %d visits' % ((tag,) + a[2]))
+            out.append('%s: %d of %d' % ((tag,) + a[2]) if some else '%s: none' % tag)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return 'the visits whose particles the device made give the bytes of the others: ' + ', '.join(out)
+
 def t_point_mass(ctx):
     """With the tree the gravity of a point particle (a black hole) is a direct sum over all the particles, on the CPUs and on the GPU.
 
@@ -3250,6 +3307,7 @@ TESTS = {
     'gpu_hostpath':     t_gpu_hostpath,
     'gpu_integ':        t_gpu_integ,
     'gpu_rebuild':      t_gpu_rebuild,
+    'gravity_device':   t_gravity_device,
     'gravity_every':    t_gravity_every,
     'velocity_prediction': t_velocity_prediction,
     'gravity_order':    t_gravity_order,
