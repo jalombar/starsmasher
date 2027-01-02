@@ -450,15 +450,15 @@
 !***********************************************************************
       subroutine get_gravity_active
 !     Gravitational acceleration and potential on the active particles only
-!     (actblk), from all particles: N_active x N pairs.  Same Wendland C4
-!     softened pair formulas as get_gravity_using_cpus (nkernel=2), but each
-!     pair contributes only to the active particle i (no reaction on j), so
-!     inactive particles' gx,gy,gz,grpot are left at zero here.
+!     (actblk), from all particles: N_active x N pairs, each contributing to
+!     the active particle i only (no reaction on j), so inactive particles'
+!     gx,gy,gz,grpot are left at zero here.  The particles are in Morton
+!     order in tiles of 64 (module gravtiles): a tile farther from i than
+!     the softening of i or of anything in it is summed with the Newtonian
+!     force, the others through the softened pair formulas.
+      use gravtiles
       include 'starsmasher.h'
-      integer i,j,kact
-      real*8 dr1,dr2,dr3,r2,rinv,rinv2,amj,twohpi,twohpj,fourhpi2,fourhpj2
-      real*8 mrinv1,mrinv3,invq1,invq2,qq1,qq2,q21,q22
-      real*8 acc1,acc2,pot1,pot2,mj11,mj12,mj21,mj22,g1,g2,gacc,gpot
+      integer i,k,kact,nl,alist(nmax)
       if(nkernel.ne.2 .or. nselfgravity.ne.1) &
            stop 'nblock=1 gravity needs nkernel=2 and nselfgravity=1'
       do i=1,ntot
@@ -467,87 +467,29 @@
          gz(i)=0.d0
          grpot(i)=0.d0
       enddo
+      call tiles_build(ntot,x,y,z,am,hp,u)
 !     the active particles are dealt out round-robin over the gravity ranks,
 !     so the work is even however they are numbered
+      nl=0
       kact=0
       do i=1,ntot
          if(.not.actblk(i)) cycle
          kact=kact+1
          if(mod(kact-1,ngravprocs).ne.myrank) cycle
-         twohpi=2*hp(i)
-         fourhpi2=twohpi*twohpi
-         do j=1,ntot
-            dr1=x(j)-x(i)
-            dr2=y(j)-y(i)
-            dr3=z(j)-z(i)
-            r2=dr1**2+dr2**2+dr3**2
-            amj=am(j)
-            twohpj=2*hp(j)
-            fourhpj2=twohpj*twohpj
-            if(j.ne.i .and. r2.ge.max(fourhpi2,fourhpj2)) then
-               rinv=1/sqrt(r2)
-               mrinv1=rinv*amj
-               mrinv3=rinv*rinv*mrinv1
-               gx(i)=gx(i)+mrinv3*dr1
-               gy(i)=gy(i)+mrinv3*dr2
-               gz(i)=gz(i)+mrinv3*dr3
-               grpot(i)=grpot(i)-mrinv1
-               cycle
-            endif
-            if(r2.gt.0) then
-               rinv=1/sqrt(r2)
-               invq1=rinv*twohpi
-               invq2=rinv*twohpj
-               qq1=1/invq1
-               qq2=1/invq2
-            else
-               rinv=0.d0
-               qq1=0.d0
-               qq2=0.d0
-            endif
-            mrinv1=rinv*amj
-            mrinv3=rinv*rinv*mrinv1
-            q21=qq1*qq1
-            q22=qq2*qq2
-            acc1=20.625d0+q21*((-115.5d0)+q21*(618.75d0+qq1*((-1155.d0)&
-                 +qq1*(962.5d0+qq1*((-396.d0)+65.625d0*qq1)))))
-            acc2=20.625d0+q22*((-115.5d0)+q22*(618.75d0+qq2*((-1155.d0)&
-                 +qq2*(962.5d0+qq2*((-396.d0)+65.625d0*qq2)))))
-            mj11=amj/twohpi
-            mj12=amj/twohpj
-            mj21=mj11/fourhpi2
-            mj22=mj12/fourhpj2
-            if(r2.le.fourhpi2) then
-               g1=1
-               pot1=(-3.4375d0)+q21*(10.3125d0+q21*((-28.875d0)+q21*(103.125d0&
-                    +qq1*((-165.d0)+qq1*(120.3125d0+qq1*((-44.d0)+6.5625d0*qq1))))))
-            else
-               g1=0
-               pot1=0
-            endif
-            if(r2.le.fourhpj2) then
-               g2=1
-               pot2=(-3.4375d0)+q22*(10.3125d0+q22*((-28.875d0)+q22*(103.125d0&
-                    +qq2*((-165.d0)+qq2*(120.3125d0+qq2*((-44.d0)+6.5625d0*qq2))))))
-            else
-               g2=0
-               pot2=0
-            endif
-            if(r2.gt.0) then
-               gacc=0.5d0*(g1*mj21*acc1+(1.0d0-g1)*mrinv3+&
-                    g2*mj22*acc2+(1.0d0-g2)*mrinv3)
-               gpot=0.5d0*(mj11*pot1+(g1-1.0d0)*mrinv1+&
-                    mj12*pot2+(g2-1.0d0)*mrinv1)
-            else
-               gacc=0.d0
-               gpot=0.d0
-               if(j.eq.i .and. u(i).ne.0) gpot=-1.71875d0*(mj11+mj12) ! self term, counted once
-            endif
-            gx(i)=gx(i)+gacc*dr1
-            gy(i)=gy(i)+gacc*dr2
-            gz(i)=gz(i)+gacc*dr3
-            grpot(i)=grpot(i)+gpot
-         enddo
+         nl=nl+1
+         alist(nl)=ipos(i)
+         gxs(alist(nl))=0.d0
+         gys(alist(nl))=0.d0
+         gzs(alist(nl))=0.d0
+         gps(alist(nl))=0.d0
+      enddo
+      call active_list(nl,alist,nkernel)
+      do k=1,nl
+         i=perm(alist(k))
+         gx(i)=gxs(alist(k))
+         gy(i)=gys(alist(k))
+         gz(i)=gzs(alist(k))
+         grpot(i)=gps(alist(k))
       enddo
       return
       end

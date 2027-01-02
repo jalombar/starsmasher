@@ -217,7 +217,7 @@ NNMAX ?= $(DEFAULT_NNMAX)
 NTAB ?= $(DEFAULT_NTAB)
 
 # ---------------------------------------------------------------- objects ----
-FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o eos_table_data.o riemann_data.o kdtree2.o advance.o balAV3.o  \
+FOBJS = omp_utils.o pairbuf.o treebuild.o gravpair.o gravtree.o eos_table_data.o riemann_data.o kdtree2.o cpu_grav_tiles.o advance.o balAV3.o  \
         blockstep.o                                              \
         getderivs.o getTemperature.o                             \
         initialize_hyperbolic.o init.o kernels.o                 \
@@ -288,6 +288,7 @@ gravtree.o: treebuild.o gravpair.o
 # the tree gravity is vectorised for the machine it runs on; nothing else is compiled with these flags (the default gravity keeps
 # its bits).  TREEFLAGS= (empty) for a processor without AVX2
 gravtree.o gravpair.o: FFLAGS += $(TREEFLAGS)
+cpu_grav.o blockstep.o: cpu_grav_tiles.o
 
 # the flags of the C file change with MARCH too, so it follows the same file as the Fortran objects
 hdf5_dump.o: hdf5_dump.c $(LIMITS_FILE)
