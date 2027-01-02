@@ -125,7 +125,9 @@ c     only a run with a negative tf, or with rjump set, is allowed to make.
                call gt_report(nbld,nreu,nvis,ndvis)
                if(ndvis.gt.0) write(69,'(a,i0,a,i0,a)') 'gravity: the device made the particles of ',ndvis,' of the ',nvis,
      $              ' visits of the tree'
-               if(ngravrebuild.gt.1) then
+               call gt_report_dev(ndvis)
+               if(ndvis.gt.0) write(69,'(a,i0,a,i0,a)') 'gravity: the device made the tree of ',ndvis,' of the ',nvis,' visits'
+               if(ngravrebuild.gt.1 .and. ndvis.eq.0) then
                   write(69,*) 'gravity: the structure of the tree was made',nbld,' times and kept for',nreu,' calls (ngravrebuild=',
      $                 ngravrebuild,')'
                endif
@@ -203,12 +205,14 @@ c     called by init,lfstart,setup1em,setup1es,setup2cm,setup2cs
       common/gravworkers/comm_worker
       integer ranks(nprocsmax)
       integer imax,itreeok
-      integer nthrgr,irb,rebuildthr,rebuildk
+      integer nthrgr,irb,rebuildthr,rebuildk,iu
       parameter (rebuildthr=32,rebuildk=16)
       character*120 rebwhy
       character*200 rebmsg
       character*16 rebthr
 !$    integer omp_get_max_threads
+      logical gt_devorder
+      external gt_devorder
       logical alreadyinitialized
       data alreadyinitialized /.false./
       save alreadyinitialized
@@ -273,7 +277,11 @@ c     because the option is faster only with few threads for each gpu and change
          write(rebthr,'(i0)') nthrgr
          irb=1
          rebwhy=trim(rebthr)//' threads for each gpu: not the tree on the gpus, or more than the limit measured'
-         if(ngravtree.eq.2 .and. ngpuperrank.ne.0 .and. nthrgr.le.rebuildthr) then
+         if(gt_devorder() .and. ngpusph.gt.0) then
+c           (its structure is the order in which the gpu searches the neighbours too, and to make it takes time of the gpu: 6% to 10% of the step, whatever the threads)
+            irb=rebuildk
+            rebwhy='the tree is made on the gpu'
+         else if(ngravtree.eq.2 .and. ngpuperrank.ne.0 .and. nthrgr.le.rebuildthr) then
             irb=rebuildk
             rebwhy=trim(rebthr)//' threads for each gpu, the tree on the gpus'
          endif
@@ -310,6 +318,8 @@ c     with the direct sum or with block steps the value is 1, and the log says s
       endif
       if(ngravrebuild.gt.1 .and. myrank.eq.0) then
          write(69,'(a,i0,a)') 'gravity: ngravrebuild=',ngravrebuild,': the structure of the tree is made every that many steps'
+         if(gt_devorder() .and. ngpusph.gt.0) write(69,'(a)')
+     $        'gravity: made by the gpu, that is the order of the particles in which it searches the neighbours too'
       endif
 
 c     nvpred=2 or 3 (velpred.f90) is a prediction for the common step
@@ -363,6 +373,17 @@ c     than one gpu, where it costs a little, and it is off where there is no CUD
             write(69,'(a,i0)') 'gravity: ngravoverlap=-1 (auto) -> ngravoverlap=',ngravoverlap
             write(6,'(a,i0)') 'gravity: ngravoverlap=-1 (auto) -> ngravoverlap=',ngravoverlap
          endif
+      endif
+c     ngravdevtree=1: a process can leave the tree to the gpu where it is alone, with one gpu, the SPH on it and shared steps (gt_devorder).  Elsewhere the CPUs make it,
+c     and the particles go to the gpu and back in every step, which can take several times as long: the run says so
+      if(ngravdevtree.eq.1 .and. ngr.ne.0 .and. myrank.eq.0 .and. .not.alreadyinitialized .and.
+     $     .not.(gt_devorder() .and. ngpusph.gt.0)) then
+         do iu=6,69,63
+            write(iu,'(2a)') 'gravity: ngravdevtree=1 needs ngravtree=2, ngravoverlap=1, the SPH on the gpu (ngpusph), ',
+     $           'shared steps and one process with one gpu (ngpuperrank=1): here the CPUs make the tree'
+            if(nprocs.gt.1) write(iu,'(2a)') 'gravity: a run on one gpu is faster as one process with some threads: ',
+     $           'OMP_NUM_THREADS=8 mpirun -np 1 --bind-to none'
+         enddo
       endif
      
       if(.true.)then

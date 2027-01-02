@@ -99,6 +99,28 @@ c     gpu_tree_available first
       ok=0
       end
 
+      subroutine gpu_sph_tree_held(n, ok)
+      integer n, ok
+      ok=0
+      end
+
+      subroutine gpu_sph_order(step, next)
+      integer step, next
+      end
+
+      subroutine gpu_tree_make(n,nkernel,theta2,lim,order,maxnear,np,ip,
+     $     hp)
+      integer n,nkernel,lim(3),order,maxnear,np,ip(*)
+      real*8 theta2,hp(*)
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
+      subroutine gpu_tree_bring_order(n, pg)
+      integer n
+      integer*8 pg
+      stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
+      end
+
       subroutine gpu_tree_wait(ierr)
       integer ierr
       stop 'ngravtree=2 needs the CUDA (NVIDIA GPU) build'
@@ -240,9 +262,7 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
 
       subroutine gpu_sph_direct_stats(s)
       integer*8 s(*)
-      s(1)=0
-      s(2)=0
-      s(3)=0
+      s(1:5)=0
       end
 
       subroutine gpu_tree_bring
@@ -253,6 +273,13 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
       s(1)=0
       s(2)=0
       s(3)=0
+      return
+      end
+
+      subroutine gpu_sph_order_stats(s)
+      integer*8 s(*)
+      s(1)=0
+      s(2)=0
       return
       end
 
@@ -321,6 +348,10 @@ c     the results straight to the arrays of the CPU (gpusph.f90, gs_direct): the
      $     vqax,vqay,vqaz,nit)
       integer np,kept,nit
       real*8 dt2,vpax(*),vpay(*),vpaz(*),vqax(*),vqay(*),vqaz(*)
+      end
+
+      subroutine gpu_sph_tree_grid(on)
+      integer on
       end
 
       subroutine gpu_sph_hnewton(hnr,hdrift)

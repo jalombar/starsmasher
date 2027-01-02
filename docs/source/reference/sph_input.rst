@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **122** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **123** settings.
 
 
 .. _sph-input-time-and-output:
@@ -457,7 +457,7 @@ Parallelism and GPUs
    * - ``ngravrebuild``
      - ``1``
      - every run
-     - ngravtree=1 or 2: how often the structure of the gravity tree (which particles share a node, and which node is the parent of which) is made, in steps.  1: every step, the default: the option is off unless it is written in sph.input, because it is faster only with few cpu threads for each gpu (see below) and changes the last digits.  k from 2 to 16: every k steps; in between the old structure is used with the positions, masses and smoothing lengths of the step (the sizes and moments of the nodes are made again each step, so the nodes only get less compact: more of them are opened, the accuracy of treeacc is kept).  The steps of a cycle use the structure made in its first one, at most k-1 steps old.  The structure is also made at the first step after the checkpoint restartrad.sph is written (every 1000 steps), so a run that goes on and one that starts from that file give the same bits; the result does not depend on how often out\*.sph are written.  The result differs from k=1 in the last digits of the forces, and does not depend on the number of threads, the gpus or ngravoverlap.  It makes the step of the gpu shorter only where the cpus are what the gpu waits for, that is with few threads for each gpu: the whole collision of two Suns was 19% shorter with 8 threads on an H100 and on an L40S, and the same within 1% with 63 threads on an H100.  -1: automatic, 16 for the tree on the gpus (ngravtree=2) with at most 32 threads for each gpu and 1 otherwise, written in log0.sph; the result then depends on the number of threads only through that limit.  Not used with block steps (nblock=1) or the direct sum (ngravtree=0), which give 1
+     - ngravtree=1 or 2: how often the structure of the gravity tree (which particles share a node, and which node is the parent of which) is made, in steps.  1: every step, the default: the option is off unless it is written in sph.input, because it is faster only with few cpu threads for each gpu (see below) and changes the last digits.  k from 2 to 16: every k steps; in between the old structure is used with the positions, masses and smoothing lengths of the step (the sizes and moments of the nodes are made again each step, so the nodes only get less compact: more of them are opened, the accuracy of treeacc is kept).  The steps of a cycle use the structure made in its first one, at most k-1 steps old.  The structure is also made at the first step after the checkpoint restartrad.sph is written (every 1000 steps), so a run that goes on and one that starts from that file give the same bits; the result does not depend on how often out\*.sph are written.  The result differs from k=1 in the last digits of the forces, and does not depend on the number of threads, the gpus or ngravoverlap.  It makes the step of the gpu shorter only where the cpus are what the gpu waits for, that is with few threads for each gpu: the whole collision of two Suns was 19% shorter with 8 threads on an H100 and on an L40S, and the same within 1% with 63 threads on an H100.  -1: automatic, 16 for the tree on the gpus (ngravtree=2) with at most 32 threads for each gpu and 1 otherwise, written in log0.sph; the result then depends on the number of threads only through that limit.  With the tree made on the gpu (ngravdevtree=1) see there; -1 is then 16.  Not used with block steps (nblock=1) or the direct sum (ngravtree=0), which give 1
    * - ``ngravbal``
      - ``0``
      - every run
@@ -466,6 +466,10 @@ Parallelism and GPUs
      - ``3``
      - every run
      - ngravtree=1 or 2: the order of the expansion of the far field, 3 or 4.  4 adds the octupole of the nodes and one more derivative of the force: for the same treeacc the forces are several times more accurate, so a larger treeacc can be used.  3, the default: as before
+   * - ``ngravdevtree``
+     - ``0``
+     - every run
+     - ngravtree=2 only.  1: the gpu builds the tree as well as walking it, so the time of the gravity does not depend on the number of threads.  This needs the SPH on the gpu (ngpusph above 0), one process with one gpu (ngpuperrank=1), shared steps and ngravoverlap not 0; otherwise the cpus build the tree, and log0.sph says so.  It is a different tree, with a similar accuracy for the same treeacc.  With ngravrebuild=k the gpu sorts the particles every k steps, and ngravrebuild=-1 is 16.  0, the default: the cpus build the tree
    * - ``ngravevery``
      - ``1``
      - every run

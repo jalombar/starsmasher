@@ -228,7 +228,7 @@ The following environment variables are for timing and testing the code.
 * ``SPHGPU_PROF=1`` writes the time spent in each part of the GPU work to the standard
   error of every rank, along with whether the Verlet lists were rebuilt.
   ``SPHGPU_PROF=2`` also gives the time of each kernel.
-* ``SPHGPU_CHUNK`` is the number of particles that the GPU treats at a time (131072 by
+* ``SPHGPU_CHUNK`` is the number of particles that the GPU treats at a time (262144 by
   default).
 * ``SPHGPU_NDEV=K`` divides the SPH among K logical GPUs, whatever the number of real
   ones.  It tests the code for several GPUs on a machine with only one.
@@ -262,5 +262,9 @@ The following environment variables are for timing and testing the code.
 * ``SPHGPU_NOSTATE=1`` makes the CPUs advance the particles at every step.  Otherwise, if the
   GPU has already advanced them and nothing else needs them, the CPUs take the result of the
   GPU.
+* ``SPHGPU_NOGRAVAHEAD=1`` keeps the GPU from building and walking the gravity tree as soon as
+  it has the smoothing lengths.  ``STARSMASHER_TREE_NODES``, ``STARSMASHER_TREE_POOL`` and
+  ``STARSMASHER_TREE_STACK`` limit the memory for the tree, to test what happens when it is
+  not sufficient.
 * ``SPHGPU_FECHECK=1`` stops the run if the velocities and internal energies sent early to
   the GPU are not those that the forces need.
