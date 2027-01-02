@@ -525,7 +525,7 @@ Parallelism and GPUs
    * - ``ngpusphprec``
      - ``0``
      - every run
-     - the precision of the sums over neighbors on the GPU.  0: double.  1: the forces, div v and curl v are made in single precision; the smoothing lengths and the densities stay in double precision.  2: these are in single precision too.  A position is the sum of two floats, so that separations are accurate everywhere.  The integration, the pressure and the energies are in double precision (the temperature is found in another way, on the CPUs too, which changes the last digits).  About 1e-6 of the acceleration of a particle is lost, and the results are not the bits of ngpusphprec=0.  Never the default: qualified with the tolerances (accelerations 1e-4, du/dt 1e-3 of the largest, energy, momentum and angular momentum drifts within 2 times the CPU's)
+     - the precision of the sums over neighbors on the GPU.  0: double.  1: the forces, div v and curl v are made in single precision; the smoothing lengths and the densities stay in double precision.  2: these are in single precision too.  A position is the sum of two floats, so that separations are accurate everywhere.  The integration, the pressure and the energies are in double precision (the temperature is found in another way, on the CPUs too, which changes the last digits).  With 1 or 2, one GPU and ngravdevtree=1 the particles stay on the GPU from one step to the next, and the number of threads hardly matters.  About 1e-6 of the acceleration of a particle is lost, and the results are not the bits of ngpusphprec=0.  Never the default: qualified with the tolerances (accelerations 1e-4, du/dt 1e-3 of the largest, energy, momentum and angular momentum drifts within 2 times the CPU's)
 
 .. _sph-input-units:
 
