@@ -745,7 +745,8 @@ c      end
      $     nblock,nbinmax,dtmaxblk,dtforce,nblockfull,nblimit,
      $     nstartramp,twozone,rtwozone,
      $     gravconst,
-     $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,nvpred,hnewton,computeexclusivemode,ppn,
+     $     cn1,cn2,cn3,cn4,cn5,cn6,cn7,nvpred,hnewton,cnsteep,
+     $     computeexclusivemode,ppn,
      $     omega_spin,neos,nselfgravity,gam,reat,starmass,starradius,
      $     ncooling,teq,tjumpahead,startfile1,startfile2,eosfile,
      $     opacityfile,profilefile,nkernel,ngravhilo,throwaway,
@@ -843,6 +844,7 @@ c     set some default values, so that they don't necessarily have to be set in 
       cn7=4.d0                 ! r_ij=(x_ij^2+y_ij^2+z_ij^2+cn7*h_i^2)^.5
       nvpred=1 ! from how many of the last accelerations (1, 2 or 3) the velocities in the middle of the step, where the forces are calculated, are predicted.  With 2 and 3 the weights are such that the error of first order (with 3 that of second order too) in the work of the predicted velocities cancels, so the energy is conserved better, or as well with a longer step.  1, the default: as before.  Not used with block steps (velpred.f90)
       hnewton=0.d0 ! the smoothing length of a particle is found with Newton's method, which ends with a step shorter than 2.d-6 times the smoothing length.  With hnewton>0 (3.d-4 is a good value, 1.d-3 the largest) it ends with the first step shorter than hnewton times the smoothing length: the error after a step is about the square of the step, so the smoothing lengths are as accurate with fewer sums over the neighbors, and differ in the last digits.  0, the default: off
+      cnsteep=0.d0 ! with cnsteep>0 (0.6d0 is a good value) dt1 is min(cn1,cnsteep/w)*h/v_signal, where w*v_signal/h is the frequency with which a particle oscillates among its neighbors.  In an even density w is about 1 and nothing changes.  A light particle that is much hotter than its neighbors pushes them to the edge of its kernel: w is then several times larger, and with the step of cn1 alone the particle gains energy at every step until the code stops.  w is found from 3+dln(rho)/dln(h) (steepfac in balAV3.f).  0, the default: off
 !     the final timestep dt is the minimum of dt_sph and dt_co for all particles i
       computeexclusivemode=0   ! set this to 1 if on machine like grapefree with gpus in compute exclusive mode; set this to 0 on supercomputers like lincoln
       omega_spin=0.d0 ! angular rotation rate of star, used in nrelax=1 relaxations to give a rigidly rotating model
@@ -989,6 +991,8 @@ c     own range of particles
       if(gravevtol.lt.0.d0) stop 'init: gravevtol must not be negative'
       if(nvpred.lt.1 .or. nvpred.gt.3) stop 'init: nvpred must be 1, 2 or 3'
       if(hnewton.lt.0.d0 .or. hnewton.gt.1.d-3) stop 'init: hnewton must be from 0 to 1.d-3'
+      if(cnsteep.ne.0.d0 .and. cnsteep.lt.0.1d0) stop 'init: cnsteep must be 0 (off) or at least 0.1'
+      if(cnsteep.ne.0.d0 .and. cn4.lt.1.d29) stop 'init: cnsteep does not work with cn4'
 c     ngravtree=-1 (automatic): which of 0, 1 and 2 is used is decided in gravtree_auto, called by the first gravquant, when the number of
 c     particles is known; here only whether there is a gpu that can walk the tree is found (ngravgpuok, in the block below)
       ngravgpuok=0

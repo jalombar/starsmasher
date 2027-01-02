@@ -16,7 +16,7 @@ begins with ``&input`` and ends with ``&end``::
 
    The variables, defaults and descriptions on this page are read directly
    from the namelist declaration and the default-initialisation block in
-   ``parallel_bleeding_edge/src/init.f``.  There are **121** settings.
+   ``parallel_bleeding_edge/src/init.f``.  There are **122** settings.
 
 
 .. _sph-input-time-and-output:
@@ -392,6 +392,10 @@ Timestep control
      - ``0.d0``
      - every run
      - the smoothing length of a particle is found with Newton's method, which ends with a step shorter than 2.d-6 times the smoothing length.  With hnewton>0 (3.d-4 is a good value, 1.d-3 the largest) it ends with the first step shorter than hnewton times the smoothing length: the error after a step is about the square of the step, so the smoothing lengths are as accurate with fewer sums over the neighbors, and differ in the last digits.  0, the default: off
+   * - ``cnsteep``
+     - ``0.d0``
+     - every run
+     - with cnsteep>0 (0.6d0 is a good value) dt1 is min(cn1,cnsteep/w)\*h/v\_signal, where w\*v\_signal/h is the frequency with which a particle oscillates among its neighbors.  In an even density w is about 1 and nothing changes.  A light particle that is much hotter than its neighbors pushes them to the edge of its kernel: w is then several times larger, and with the step of cn1 alone the particle gains energy at every step until the code stops.  w is found from 3+dln(rho)/dln(h) (steepfac in balAV3.f).  0, the default: off
    * - ``nblock``
      - ``0``
      - every run

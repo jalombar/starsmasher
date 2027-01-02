@@ -92,6 +92,7 @@ constexpr int MAXLEV = 24;
 constexpr int NTHR = 128;     // threads of a block of the solve kernel
 constexpr int NBLK = 4;
 static double g_hnr = 1.0, g_hdrift = 2.0e-5;   // (gpu_sph_hnewton)
+static double g_steep[3] = {0.0, 0.0, 0.0};      // the numbers of steepfac (gpu_sph_steep)
 constexpr double GROW = 1.04;      // the first search reaches this factor past the radius asked for (the next ones too)
 #ifndef SPH_RESCUEK
 #define SPH_RESCUEK 3
@@ -1965,7 +1966,16 @@ struct FPar
   int udotother;     // nrelax=0 or t>=treloff
   int ngr;           // the gravity correction is on
   int blocks;        // block steps: only the active particles take part
+  double sk, sc, sf; // the numbers of steepfac (balAV3.f): sf=0 if cnsteep=0
 };
+
+// cnsteep: what uijmax of a particle is multiplied by where its density changes steeply with its place (steepfac of balAV3.f, the same bits)
+__device__ __forceinline__ double steep2(const FPar &P, double h, double om, double rho)
+{
+  if (!(P.sf > 0.0) || !(rho > 0.0)) return 1.0;
+  const double s = 3.0 + h * om / rho;
+  return s > 3.0 ? fmax(1.0, (P.sk + s) * (P.sk + s) * (P.sc - 0.5 / s) * P.sf) : 1.0;
+}
 
 struct FOut
 {
@@ -2211,6 +2221,7 @@ __device__ __forceinline__ void pair_terms(const FView &V, int tl, const double 
   {
     const double uv = (por2i + 0.5 * pmax) * rhoi;
     um = um > uv ? um : uv;
+    um = um * steep2(P, tq.hp, tq.om, tq.rho);
   }
   const size_t n = (size_t)V.n;
   V.acc[0 * n + p] = gx;
@@ -2409,7 +2420,7 @@ __global__ void __launch_bounds__(FTHR, SPH_FMINB) k_fpair_mix(FView V)
   V.acc[4 * n + p] = ggy;
   V.acc[5 * n + p] = ggz;
   FOut o;
-  o.udot = ud; o.uij = um; o.divv = dvv; o.p = p; o.pad = 0;
+  o.udot = ud; o.uij = um * steep2(P, tq.hp, tq.om, tq.rho); o.divv = dvv; o.p = p; o.pad = 0;
   V.out[tl] = o;
 }
 
@@ -4539,7 +4550,7 @@ extern "C"
       memset(&P, 0, sizeof P);
       P.alpha1 = *alpha1; P.beta1 = *beta1; P.hfloor = *hfloor; P.gam = *gam;
       P.nav3 = (*nav == 3); P.nintvar2 = (*nintvar == 2); P.relaxnoheat = *relaxnoheat; P.udotother = *udotother; P.ngr = (*ngr != 0);
-      P.blocks = blocks;
+      P.blocks = blocks; P.sk = g_steep[0]; P.sc = g_steep[1]; P.sf = g_steep[2];
       // the pressure terms and the pair kernel may have been queued already, behind the smoothing lengths (FAhead): they are used if they are what this call would make
       const bool ahead = ahead_usable(P, useb && g_eos.on && ndev == 1 && !prec && p0 == 1 && nt == n && g_fe.valid && g_fe.n == n, n, psrec[0]);
       if (!ahead) ahead_drop();
@@ -5248,6 +5259,9 @@ extern "C"
     g_it.ospin = *ospin;
     g_it.tdrag = *tdrag;
   }
+
+  // the numbers of steepfac (balAV3.f), for the forces made from now on
+  void gpu_sph_steep_(double *sk, double *sc, double *sf) { g_steep[0] = *sk; g_steep[1] = *sc; g_steep[2] = *sf; }
 
   // the smoothing-length solve (rho_and_h): how much longer than the tolerance the Newton step that ends it may be, and the longest step before the root is bracketed
   void gpu_sph_hnewton_(double *hnr, double *hdrift)
