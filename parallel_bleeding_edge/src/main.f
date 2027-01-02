@@ -309,6 +309,22 @@ c     with the direct sum or with block steps the value is 1, and the log says s
          write(69,'(a,i0,a)') 'gravity: ngravrebuild=',ngravrebuild,': the structure of the tree is made every that many steps'
       endif
 
+c     nvpred=2 or 3 (velpred.f90) is a prediction for the common step
+      if(nvpred.ge.2 .and. nblock.eq.1) then
+         nvpred=1
+         if(myrank.eq.0) then
+            write(69,'(a)') 'nvpred>1 is not used with block steps: nvpred=1'
+            write(6,'(a)') 'nvpred>1 is not used with block steps: nvpred=1'
+         endif
+      endif
+      if(nvpred.ge.2 .and. myrank.eq.0) write(69,'(a,i0,a)') 'nvpred=',nvpred,
+     $     ': the velocities are predicted from that many of the last accelerations'
+c     the force of the viscosity depends on the velocity and is predicted too: with more of it the steps must be shorter
+      if(nvpred.ge.2 .and. nav.ge.1 .and. nav.le.3 .and. alpha*cn1.gt.0.36d0 .and. myrank.eq.0) then
+         write(69,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
+         write(6,'(a,f5.3)') 'nvpred>1 keeps the energy worse with alpha*cn1 above 0.36: take cn1=0.3/alpha=',0.3d0/alpha
+      endif
+
 c     ngravevery>1: the gravity is found every ngravevery steps and predicted in between (gravrate.f90).  With block steps the steps have no common clock, and a
 c     corotating relaxation moves the stars by hand in every step (cmadj): the value is 1 there, and the log says so
       if(ngravevery.gt.1 .and. (nblock.eq.1 .or. nrelax.ge.2 .or. ngr.eq.0)) then

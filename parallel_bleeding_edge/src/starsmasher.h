@@ -79,6 +79,9 @@
 !     gravevtol: how large the error of the predicted gravity may become (gravrate.f90)
       real*8 gravevtol
       common/gravevtolpar/gravevtol
+!     nvpred: how many of the last accelerations (1, 2 or 3) the velocities at the half step are predicted from (velpred.f90)
+      integer nvpred
+      common/velpredpar/nvpred
 !     ngravtree=-1: chosen by gravtree_auto (init.f) when the number of particles is known: ngravtreeauto is the number of particles
 !     from which the tree walked on the gpus is taken; ngravgpuok: 0 no gpu, 1 a gpu that can walk the tree, 2 a gpu that cannot
       integer ngravtreeauto,ngravgpuok

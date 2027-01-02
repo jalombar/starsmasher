@@ -207,6 +207,13 @@ something changed.  These tell you whether the answer is right.
        ``gravevtol`` calculates it more often; a run started from a checkpoint gives the
        last dump of the one that went on; the energy is conserved too when a black hole
        swallows gas; block steps turn it off.
+   * - ``velocity_prediction``
+     - ``nvpred`` 2 and 3 predict the velocities from the last two or three
+       accelerations: in a collision of two polytropes the energy error is at least
+       three times smaller than with ``nvpred = 1``; the bytes do not depend on the
+       number of threads or on which of the CPUs and the GPU advances the particles; a
+       run started from a checkpoint gives the last dump of the one that went on; block
+       steps turn it off.
    * - ``point_mass``
      - With the tree (``ngravtree`` 1 and 2) the potential and the acceleration of a
        black hole near a star are the exact sums over the particles, and inside the star

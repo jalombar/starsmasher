@@ -225,6 +225,11 @@ c     the integration on the device (gpusph.f90, gi_*): the CUDA library has it,
       integer on
       real*8 ospin,tdrag
       end
+      subroutine gpu_sph_int_vpred(np,kept,dt2,vpax,vpay,vpaz,
+     $     vqax,vqay,vqaz)
+      integer np,kept
+      real*8 dt2,vpax(*),vpay(*),vpaz(*),vqax(*),vqay(*),vqaz(*)
+      end
 
       subroutine gpu_sph_int_drop
       return

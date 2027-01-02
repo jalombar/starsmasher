@@ -636,10 +636,24 @@
       dthnew=0.5d0*dt
       call gpu_sph_int_grav(ngravevery,gr_nev,gr_a1,gr_a2)
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
+      call gi_vpred
       call gpu_sph_int_go(n,n_lower,n_upper,dt,dth,dthnew,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,status)
       gi_pending=status.eq.0
       end subroutine gi_go
+
+!     nvpred=2 or 3: the predictor that the device makes needs the accelerations that the last two here were made with (velpred.f90)
+      subroutine gi_vpred
+      use velpred_mod, only: vp_on,vp_n,vp_dt2,vpax,vpay,vpaz,vqax,vqay,vqaz
+      include 'starsmasher.h'
+      real*8 none(1)
+      if(vp_on .and. allocated(vpax)) then
+         call gpu_sph_int_vpred(nvpred,vp_n,vp_dt2,vpax,vpay,vpaz,vqax,vqay,vqaz)
+      else
+         none(1)=0.d0
+         call gpu_sph_int_vpred(1,0,0.d0,none,none,none,none,none,none)
+      endif
+      end subroutine gi_vpred
 
 !     at the smoothing lengths: decides, with the sums, what to do with what the device made in advance
       subroutine gi_check(skinarg,skiplist)
@@ -720,6 +734,7 @@
          call gpu_sph_int_grav(ngravevery,gr_nev+1,gr_a1,gr_a2)
       endif
       call gpu_sph_int_drag(nrelax,omega_spin,trelax)
+      call gi_vpred
       call gpu_sph_int_arm(armed,n,n_lower,n_upper,dth,skinarg,skiplist,hfloor,nnopt,nselfgravity,ngrav,cn,dtforce,vxo,vyo,vzo,uo,&
            vxdot,vydot,vzdot,udot,uijmax,divv,cbf)
       end subroutine gi_arm
