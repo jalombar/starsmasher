@@ -131,10 +131,11 @@ something changed.  These tell you whether the answer is right.
    * - ``gpu_many``
      - Particles with too many candidates for one thread, which 32 threads of the GPU
        solve together: with ``ngpusph`` of 1, 3 and 7, block steps, two logical GPUs,
-       and room for few of their lists or for none (``SPHGPU_MANYROOM``), the energies
-       and the dumps are the same bytes as when the CPUs solve them
-       (``SPHGPU_NOMANY = 1``). In single precision the room for the lists grows when
-       they do not fit, and the dumps are the same.
+       and room for few of their lists or for none (``SPHGPU_MANYROOM``), and with a
+       second search in a smaller radius (``SPHGPU_MANYCAP``), the energies and the
+       dumps are the same bytes as when the CPUs solve them (``SPHGPU_NOMANY = 1``). In
+       single precision the room for the lists grows when they do not fit, and the dumps
+       are the same.
    * - ``gpu_forces``
      - ``ngpusph = 3`` (the pair sums of the forces on the GPU too) agrees with
        ``ngpusph = 1`` to the rounding of the sums, with shared and with block
