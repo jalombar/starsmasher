@@ -263,8 +263,9 @@ def t_start_kernel(ctx):
         if p.returncode:
             raise Fail('%s: return code %d\n%s' % (tag, p.returncode, (p.stdout + p.stderr)[-600:]))
         texts = open(os.path.join(d, 'log0.sph'), errors='replace').read(), p.stdout
-        said = [re.findall(r'warning: the densities in .*? are those of nkernel=(\d), and this run has nkernel=(\d)\s+'
-                           r'they change at once by\s+([\d.]+)% in the mean', q) for q in texts]
+        # (on the screen a line of another rank can come between the lines of the warning)
+        said = [re.findall(r'warning: the densities in .*? are those of nkernel=(\d), and this run has nkernel=(\d)\b.*?'
+                           r'they change at once by\s+([\d.]+)% in the mean', q, re.S) for q in texts]
         if said[0] != said[1] or [q[:2] for q in said[0]] != wanted:
             raise Fail('%s: the log says %s and the screen %s, not %s' % (tag, said[0], said[1], wanted))
         return dumps, float(said[0][0][2]) if wanted else 0.0
