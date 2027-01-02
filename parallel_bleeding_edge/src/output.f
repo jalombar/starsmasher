@@ -898,6 +898,13 @@ c     write binary dump file containing complete current results
       integer ndtoutafter
       common/destroyedcom/tfcap,tfrestart,ndtoutafter
 
+c     block steps: after a substep the potential is there for the active
+c     particles only.  A dump written then (the first one of a run or after a
+c     restart, and others when the steps are very short) needs it for all.
+      if(nblock.eq.1 .and. ngr.ne.0) then
+         if(count(actblk(1:ntot)).ne.ntot) call grpot_full
+      endif
+
 c     myrank=0 needs the rho,divv values to make the output file
       mylength=n_upper-n_lower+1
       if(myrank.ne.0)then

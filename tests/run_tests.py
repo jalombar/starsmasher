@@ -582,6 +582,37 @@ def t_block_eat(ctx):
         raise Fail('block and shared steps disagree: ' + what)
     return what
 
+def t_block_potential(ctx):
+    """With block timesteps every dump holds the potential of every particle.
+
+    A dump can be written when only some of the particles are active: the first one
+    of a run, and the one that is written again after a restart.  Half the sum of
+    mass times potential must agree with the potential energy in energy0.sph.
+    """
+    import glob
+    d = ctx.dir('block_potential')
+    s = dict(POLY, n=2000, nrelax=0, nblock=1, tf=0.5, dtout=0.25, ngravprocs=1)
+    run(ctx.exe, d, np=ctx.np, **s)
+    d2 = ctx.dir('block_potential_restart')
+    shutil.copy(os.path.join(d, 'out0001.sph'), os.path.join(d2, 'restartrad.sph'))
+    run(ctx.exe, d2, np=ctx.np, **s)
+    worst, ndump = 0.0, 0
+    for f in sorted(glob.glob(os.path.join(d, 'out*.sph')) + glob.glob(os.path.join(d2, 'out*.sph'))):
+        time_, parts = read_dump(f, True)
+        nzero = sum(1 for p in parts if p[14] == 0.0)
+        where = '%s/%s' % (os.path.basename(os.path.dirname(f)), os.path.basename(f))
+        if nzero:
+            raise Fail('%s: %d of %d particles have no potential' % (where, nzero, len(parts)))
+        rows = [l.split() for l in open(os.path.join(os.path.dirname(f), 'energy0.sph'))]
+        w = min(rows, key=lambda r: abs(float(r[0]) - time_))
+        worst = max(worst, abs(0.5 * sum(p[3] * p[14] for p in parts) / float(w[1]) - 1))
+        ndump += 1
+    if ndump < 4:
+        raise Fail('only %d dumps were written' % ndump)
+    if worst > 1e-2:
+        raise Fail('the potential in a dump and energy0.sph differ by %.1e' % worst)
+    return '%d dumps, W within %.1e of energy0.sph' % (ndump, worst)
+
 def read_log(d):
     path = os.path.join(d, 'log0.sph')
     return open(path).read() if os.path.exists(path) else ''
@@ -1351,6 +1382,7 @@ TESTS = {
     'cpu_gpu':          t_cpu_gpu,
     'block_cpu_gpu':    t_block_cpu_gpu,
     'block_eat':        t_block_eat,
+    'block_potential':  t_block_potential,
     'restart_relax':    t_restart_relax,
     'restart_jump':     t_restart_jump,
     'restart_nintvar':  t_restart_nintvar,

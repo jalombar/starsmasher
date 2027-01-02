@@ -882,3 +882,31 @@
       enddo
       return
       end
+!***********************************************************************
+      subroutine grpot_full
+!     For a dump written when only some of the particles are active (duout):
+!     the potential of every particle, on rank 0.  The accelerations and the
+!     flags of the active particles are put back, so the run goes on as
+!     without this call.
+      include 'starsmasher.h'
+      real*8, allocatable :: sx(:),sy(:),sz(:)
+      logical, allocatable :: sact(:)
+      integer i
+      allocate(sx(ntot),sy(ntot),sz(ntot),sact(ntot))
+      do i=1,ntot
+         sx(i)=gx(i)
+         sy(i)=gy(i)
+         sz(i)=gz(i)
+         sact(i)=actblk(i)
+         actblk(i)=.true.
+      enddo
+      call eatgrav
+      do i=1,ntot
+         gx(i)=sx(i)
+         gy(i)=sy(i)
+         gz(i)=sz(i)
+         actblk(i)=sact(i)
+      enddo
+      deallocate(sx,sy,sz,sact)
+      return
+      end
